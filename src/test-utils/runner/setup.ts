@@ -15,10 +15,14 @@ import { expect, vi } from 'vitest'
 
 import { HAPStorage } from '../../lib/model/HAPStorage.js'
 import { beginRow, endRow } from './afterRow.js'
+import { installAssertBound } from './assertBound.js'
 
 // Characteristic and Service don't load their own definitions, which would make an import cycle, so the static properties like Service.Lightbulb stand once the
 // definitions are loaded, as src/hap.ts loads them first.
 import '../../lib/definitions/index.js'
+// Node copies the names of one of its own modules as the module is first imported. This import comes ahead of the bound below, which leaves a function a spec takes
+// from the module by name Node's own.
+import 'node:assert/strict'
 
 // How long the process may stay open once its file has ended, in seconds, far longer than a spec's sockets and timers take to close.
 const EXIT_LIMIT = 10
@@ -28,13 +32,17 @@ const storageDir = mkdtempSync(join(tmpdir(), 'hap-nodejs-spec-'))
 
 HAPStorage.setCustomStoragePath(storageDir)
 
+// With the bound in place a failing check ends its row and never its machine: without it, one that compares an accessory prints gigabytes and outlasts every timeout.
+installAssertBound()
+
 // Vitest's `expect` asks Vitest's own runner for the file it runs, which `expect.toSatisfy` reads, and throws where that runner is not the one running. The file
 // is stated to it here instead.
 expect.setState({ testPath: process.argv[1] })
 
-// A root `beforeEach` runs ahead of a suite's own. It clears the calls of every mock first, because Node's runner leaves a suite's mock those of the rows before.
-// The row's finishers run through its own context, whose `after` comes once every `afterEach` has run, one a spec writes outside its suites among them, and
-// comes though one of them threw.
+// A root `beforeEach` runs ahead of a suite's own. It first clears the calls of every mock of Vitest's, because Node's runner leaves a suite's mock those of the
+// rows before. A mock of Node's made outside a row keeps them, as Node has no call that clears every mock, and the spec that reads it resets it. The row's
+// finishers run through its own context, whose `after` comes once every `afterEach` has run, one a spec writes outside its suites among them, and comes though
+// one of them threw.
 beforeEach(async (context) => {
   vi.clearAllMocks()
   await beginRow()

@@ -1,5 +1,5 @@
 import type { Server } from 'node:net'
-import type { Mock, MockInstance } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { Deferred } from '../test-utils/settle.js'
 import type { HeldWrites } from '../test-utils/storeFixtures.js'
@@ -26,14 +26,15 @@ import type { Controller, ControllerAccessoryContext, ControllerIdentifier, Cont
 import type { IdentifyCallback } from './HAPServer.js'
 import type { PairingInformation } from './model/AccessoryInfo.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../test-utils/callArguments.js'
 import {
   bufferCamera,
   capabilitiesCameraOptions,
@@ -50,7 +51,9 @@ import { setupWrite } from '../test-utils/dataStreamClient.js'
 import { captureDebug } from '../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
 import { hubWrite, unreadableWriteSentence } from '../test-utils/hubWrite.js'
+import { onlyArgument } from '../test-utils/onlyArgument.js'
 import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
+import { publishOnLoopback } from '../test-utils/publishOnLoopback.js'
 import { afterRow } from '../test-utils/runner/afterRow.js'
 import { waitFor } from '../test-utils/runner/waitFor.js'
 import { deferred, settle, until } from '../test-utils/settle.js'
@@ -85,6 +88,15 @@ import { awaitEventOnce, PromiseTimeout } from './util/promise-utils.js'
 import * as uuid from './util/uuid.js'
 import { toShortForm } from './util/uuid.js'
 
+type AnyMock = Mock<(...args: any[]) => any>
+
+// The private methods the rows mock on an accessory, which the class's own type lets no mock name.
+interface PrivateMethods {
+  enqueueConfigurationUpdate: Accessory['enqueueConfigurationUpdate']
+  handleAccessoryUnpairedForControllers: Accessory['handleAccessoryUnpairedForControllers']
+  validateAccessory: Accessory['validateAccessory']
+}
+
 describe('Accessory', () => {
   const TEST_DISPLAY_NAME = 'Test Accessory'
   const TEST_UUID = uuid.generate('HAP-NODEJS-TEST-ACCESSORY!')
@@ -100,13 +112,24 @@ describe('Accessory', () => {
 
   let accessoryInfoUnpaired: AccessoryInfo
   let accessoryInfoPaired: AccessoryInfo
-  const saveMock: Mock = vi.fn()
+  let saveMock: AnyMock
 
-  let callback: Mock
+  let callback: AnyMock
   // a void promise to wait for the above callback to be called!
   let callbackPromise: Promise<void>
+  let settleCallbackPromise: () => void
+
+  // Takes the callback's calls off and makes a new promise of its next one.
+  function resetCallback(): void {
+    callback.mock.resetCalls()
+    callbackPromise = new Promise((resolve) => {
+      settleCallbackPromise = resolve
+    })
+  }
 
   beforeEach(() => {
+    saveMock = mock.fn()
+
     clientPublicKey0 = crypto.randomBytes(32)
     clientPublicKey1 = crypto.randomBytes(32)
 
@@ -136,19 +159,9 @@ describe('Accessory', () => {
 
     } as any
 
-    callback = vi.fn()
-    const originalReset = callback.mockReset
-    callback.mockReset = () => {
-      const resetResult = originalReset()
-      callbackPromise = new Promise((resolve) => {
-        callback.mockImplementationOnce(() => resolve())
-      })
-      return resetResult
-    }
-
-    callback.mockReset()
-
-    saveMock.mockReset()
+    // Each call settles the promise that stands as it is made, and a call after the first settles nothing more.
+    callback = mock.fn(() => settleCallbackPromise())
+    resetCallback()
   })
 
   afterEach(async () => {
@@ -158,28 +171,24 @@ describe('Accessory', () => {
 
   describe('constructor', () => {
     it('fail to load with no display name', () => {
-      expect(() => new Accessory('', ''))
-        .toThrow('non-empty displayName')
+      assert.throws(() => new Accessory('', ''), (error: Error) => error.message.includes('non-empty displayName'))
     })
 
     it('fail to load with no UUID', () => {
-      expect(() => new Accessory('Test', ''))
-        .toThrow('valid UUID')
+      assert.throws(() => new Accessory('Test', ''), (error: Error) => error.message.includes('valid UUID'))
     })
 
     it('fail to load with an invalid UUID', () => {
-      expect(() => new Accessory('Test', 'test'))
-        .toThrow('not a valid UUID')
+      assert.throws(() => new Accessory('Test', 'test'), (error: Error) => error.message.includes('not a valid UUID'))
     })
 
     it('controllerStorage is constructed with the accessory UUID (homebridge#3928)', () => {
-      // Regression: prior to the fix, `controllerStorage` was a class-field
-      // initialiser that ran before `this.UUID` was assigned (under
-      // target: ES2022 / native class fields), so the storage object
-      // captured `undefined` as its accessory UUID. Constructing it in
-      // the constructor body, after UUID validation, prevents this.
+      // The constructor body builds `controllerStorage` once the UUID is
+      // validated. A class-field initializer would run before `this.UUID`
+      // is assigned (under target: ES2022 / native class fields), and the
+      // storage object would hold `undefined` as its accessory UUID.
       // @ts-expect-error: private access
-      expect(accessory.controllerStorage.accessoryUUID).toBe(TEST_UUID)
+      assert.equal(accessory.controllerStorage.accessoryUUID, TEST_UUID)
     })
   })
 
@@ -188,37 +197,32 @@ describe('Accessory', () => {
       const existingCount = 1 // accessoryInformation service; protocolInformation is only added on publish
 
       const instance = new Service.Switch('Switch')
-      expect(accessory.services.length).toEqual(existingCount)
+      assert.deepEqual(accessory.services.length, existingCount)
 
       const switchService = accessory.addService(instance)
-      expect(accessory.services.length).toEqual(existingCount + 1)
-      expect(accessory.services.includes(instance)).toBeTruthy()
-      expect(switchService).toBe(instance)
+      assert.deepEqual(accessory.services.length, existingCount + 1)
+      assert.ok(accessory.services.includes(instance))
+      assert.equal(switchService, instance)
 
       const outletService = accessory.addService(Service.Outlet, 'Outlet')
-      expect(outletService.displayName).toEqual('Outlet')
-      expect(accessory.services.length).toEqual(existingCount + 2)
-      expect(accessory.services.includes(outletService)).toBeTruthy()
+      assert.deepEqual(outletService.displayName, 'Outlet')
+      assert.deepEqual(accessory.services.length, existingCount + 2)
+      assert.ok(accessory.services.includes(outletService))
 
       // CHECKING DUPLICATES
       const instance0 = new Service.Switch('Switch1')
-      expect(() => accessory.addService(instance0)).toThrow()
+      assert.throws(() => accessory.addService(instance0))
 
       const instance1 = accessory.addService(Service.Switch, 'Switch2', 'subtype')
-      expect(instance1.displayName).toEqual('Switch2')
-      expect(() => accessory.addService(Service.Switch, 'Switch3', 'subtype')).toThrow()
+      assert.deepEqual(instance1.displayName, 'Switch2')
+      assert.throws(() => accessory.addService(Service.Switch, 'Switch3', 'subtype'))
 
-      expect(accessory.getService(Service.Switch))
-        .toBe(instance)
-      expect(accessory.getService('Switch'))
-        .toBe(instance)
+      assert.equal(accessory.getService(Service.Switch), instance)
+      assert.equal(accessory.getService('Switch'), instance)
 
-      expect(accessory.getServiceById(Service.Switch, 'subtype'))
-        .toBe(instance1)
-      expect(accessory.getServiceById('Switch2', 'subtype'))
-        .toBe(instance1)
-      expect(accessory.getServiceById('Switch3', 'subtype'))
-        .toBeUndefined()
+      assert.equal(accessory.getServiceById(Service.Switch, 'subtype'), instance1)
+      assert.equal(accessory.getServiceById('Switch2', 'subtype'), instance1)
+      assert.equal(accessory.getServiceById('Switch3', 'subtype'), undefined)
     })
 
     it('removeService', () => {
@@ -226,24 +230,24 @@ describe('Accessory', () => {
 
       const instance = new Service.Switch('Switch')
       instance.setPrimaryService()
-      expect(accessory.services.length).toEqual(existingCount)
+      assert.deepEqual(accessory.services.length, existingCount)
 
       accessory.addService(instance)
-      expect(accessory.services.length).toEqual(existingCount + 1)
+      assert.deepEqual(accessory.services.length, existingCount + 1)
 
       const outlet = accessory.addService(Service.Outlet)
       outlet.addLinkedService(instance)
-      expect(accessory.services.length).toEqual(existingCount + 2)
+      assert.deepEqual(accessory.services.length, existingCount + 2)
 
       accessory.removeService(instance)
-      expect(accessory.services.length).toEqual(existingCount + 1)
-      expect(accessory.services.includes(instance)).toBeFalsy()
+      assert.deepEqual(accessory.services.length, existingCount + 1)
+      assert.ok(!accessory.services.includes(instance))
 
       // HANDLING PRIMARY AND LINKED SERVICES
       // @ts-expect-error: private access
-      expect(accessory.primaryService).toBe(undefined)
-      expect(instance.isPrimaryService).toBeTruthy()
-      expect(outlet.linkedServices.length).toEqual(0)
+      assert.equal(accessory.primaryService, undefined)
+      assert.ok(instance.isPrimaryService)
+      assert.deepEqual(outlet.linkedServices.length, 0)
     })
 
     it('primary service handling', () => {
@@ -252,28 +256,28 @@ describe('Accessory', () => {
       accessory.addService(instance)
 
       // @ts-expect-error: private access
-      expect(accessory.primaryService).toBe(instance)
+      assert.equal(accessory.primaryService, instance)
 
       const outlet = new Service.Outlet('Outlet')
       outlet.setPrimaryService()
       accessory.addService(outlet)
 
       // @ts-expect-error: private access
-      expect(accessory.primaryService).toBe(outlet)
-      expect(instance.isPrimaryService).toBeFalsy()
-      expect(outlet.isPrimaryService).toBeTruthy()
+      assert.equal(accessory.primaryService, outlet)
+      assert.ok(!instance.isPrimaryService)
+      assert.ok(outlet.isPrimaryService)
 
       instance.setPrimaryService()
       // @ts-expect-error: private access
-      expect(accessory.primaryService).toBe(instance)
-      expect(instance.isPrimaryService).toBeTruthy()
-      expect(outlet.isPrimaryService).toBeFalsy()
+      assert.equal(accessory.primaryService, instance)
+      assert.ok(instance.isPrimaryService)
+      assert.ok(!outlet.isPrimaryService)
 
       instance.setPrimaryService(false)
       // @ts-expect-error: private access
-      expect(accessory.primaryService).toBe(undefined)
-      expect(instance.isPrimaryService).toBeFalsy()
-      expect(outlet.isPrimaryService).toBeFalsy()
+      assert.equal(accessory.primaryService, undefined)
+      assert.ok(!instance.isPrimaryService)
+      assert.ok(!outlet.isPrimaryService)
     })
   })
 
@@ -281,19 +285,19 @@ describe('Accessory', () => {
     it('should keep the listeners of the plugin when a bridged accessory is removed', () => {
       const bridge = new Bridge('TestBridge', uuid.generate('bridge listener test'))
       const bridged = new Accessory('Bridged', uuid.generate('bridged with listeners'))
-      const identify = vi.fn()
+      const identify = mock.fn()
       bridged.on(AccessoryEventTypes.IDENTIFY, identify)
 
       bridge.addBridgedAccessory(bridged)
       const whileBridged = bridged.listenerCount(AccessoryEventTypes.SERVICE_CONFIGURATION_CHANGE)
       bridge.removeBridgedAccessory(bridged)
 
-      expect(bridged.listenerCount(AccessoryEventTypes.IDENTIFY)).toBe(1)
+      assert.equal(bridged.listenerCount(AccessoryEventTypes.IDENTIFY), 1)
       // what the bridge added itself is gone again, also after it was bridged a second time
-      expect(bridged.listenerCount(AccessoryEventTypes.SERVICE_CONFIGURATION_CHANGE)).toBe(whileBridged - 1)
+      assert.equal(bridged.listenerCount(AccessoryEventTypes.SERVICE_CONFIGURATION_CHANGE), whileBridged - 1)
       bridge.addBridgedAccessory(bridged)
-      expect(bridged.listenerCount(AccessoryEventTypes.SERVICE_CONFIGURATION_CHANGE)).toBe(whileBridged)
-      expect(bridged.listenerCount(AccessoryEventTypes.CHARACTERISTIC_WARNING)).toBe(1)
+      assert.equal(bridged.listenerCount(AccessoryEventTypes.SERVICE_CONFIGURATION_CHANGE), whileBridged)
+      assert.equal(bridged.listenerCount(AccessoryEventTypes.CHARACTERISTIC_WARNING), 1)
     })
 
     it('should refuse a second bridged accessory with the same UUID', () => {
@@ -301,43 +305,44 @@ describe('Accessory', () => {
       const sharedUUID = uuid.generate('bridged twice')
       bridge.addBridgedAccessory(new Accessory('One', sharedUUID))
 
-      expect(() => bridge.addBridgedAccessory(new Accessory('Two', sharedUUID)))
-        .toThrow(/Cannot bridge Two: an accessory with the same UUID .* is already bridged/)
-      expect(bridge.bridgedAccessories).toHaveLength(1)
+      assert.throws(
+        () => bridge.addBridgedAccessory(new Accessory('Two', sharedUUID)),
+        { message: /Cannot bridge Two: an accessory with the same UUID .* is already bridged/ },
+      )
+      assert.equal(bridge.bridgedAccessories.length, 1)
     })
 
     it('addBridgedAccessory', () => {
       const bridge = new Bridge('TestBridge', uuid.generate('bridge test'))
 
       bridge.addBridgedAccessories([accessory])
-      expect(bridge.bridged).toBeFalsy()
-      expect(bridge.bridge).toBeUndefined()
-      expect(accessory.bridged).toBeTruthy()
-      expect(accessory.bridge).toBe(bridge)
+      assert.ok(!bridge.bridged)
+      assert.equal(bridge.bridge, undefined)
+      assert.ok(accessory.bridged)
+      assert.equal(accessory.bridge, bridge)
 
-      expect(bridge.getPrimaryAccessory()).toBe(bridge)
-      expect(accessory.getPrimaryAccessory()).toBe(bridge)
+      assert.equal(bridge.getPrimaryAccessory(), bridge)
+      assert.equal(accessory.getPrimaryAccessory(), bridge)
 
-      expect(bridge.bridgedAccessories.includes(accessory)).toBeTruthy()
+      assert.ok(bridge.bridgedAccessories.includes(accessory))
 
-      expect(() => bridge.addBridgedAccessory(accessory)).toThrow()
-      expect(() => bridge.addBridgedAccessory(new Bridge('asdf', uuid.generate('asdf'))))
-        .toThrow()
+      assert.throws(() => bridge.addBridgedAccessory(accessory))
+      assert.throws(() => bridge.addBridgedAccessory(new Bridge('asdf', uuid.generate('asdf'))))
     })
 
     it('removeBridgedAccessory', () => {
       const bridge = new Bridge('TestBridge', uuid.generate('bridge test'))
 
       const validate = () => {
-        expect(bridge.bridged).toBeFalsy()
-        expect(bridge.bridge).toBeUndefined()
-        expect(accessory.bridged).toBeFalsy()
-        expect(accessory.bridge).toBeUndefined()
+        assert.ok(!bridge.bridged)
+        assert.equal(bridge.bridge, undefined)
+        assert.ok(!accessory.bridged)
+        assert.equal(accessory.bridge, undefined)
 
-        expect(bridge.getPrimaryAccessory()).toBe(bridge)
-        expect(accessory.getPrimaryAccessory()).toBe(accessory)
+        assert.equal(bridge.getPrimaryAccessory(), bridge)
+        assert.equal(accessory.getPrimaryAccessory(), accessory)
 
-        expect(bridge.bridgedAccessories.includes(accessory)).toBeFalsy()
+        assert.ok(!bridge.bridgedAccessories.includes(accessory))
       }
 
       bridge.addBridgedAccessories([accessory])
@@ -352,7 +357,7 @@ describe('Accessory', () => {
       bridge.removeAllBridgedAccessories()
       validate()
 
-      expect(() => bridge.removeBridgedAccessory(accessory)).toThrow()
+      assert.throws(() => bridge.removeBridgedAccessory(accessory))
     })
 
     it('getAccessoryByAID', () => {
@@ -363,11 +368,11 @@ describe('Accessory', () => {
       bridge._assignIDs(bridge._identifierCache)
 
       // @ts-expect-error: private access
-      expect(bridge.getAccessoryByAID(1)).toBe(bridge)
+      assert.equal(bridge.getAccessoryByAID(1), bridge)
       // @ts-expect-error: private access
-      expect(bridge.getAccessoryByAID(2)).toBe(accessory)
+      assert.equal(bridge.getAccessoryByAID(2), accessory)
       // @ts-expect-error: private access
-      expect(accessory.getAccessoryByAID(2)).toBe(accessory)
+      assert.equal(accessory.getAccessoryByAID(2), accessory)
     })
 
     it('removing a bridged accessory drops the event registrations of connected clients', async () => {
@@ -386,37 +391,37 @@ describe('Accessory', () => {
       } as unknown as HAPServer
 
       const subscribe = async (target: Accessory, characteristic: Characteristic) => {
-        const done = vi.fn()
+        const done = mock.fn()
         // @ts-expect-error: private access
         bridge.handleSetCharacteristics(client, {
           characteristics: [
             { aid: target.aid!, iid: characteristic.iid!, ev: true },
           ],
         }, done)
-        await waitFor(() => expect(done).toHaveBeenCalled())
+        await waitFor(() => assert.ok(done.mock.callCount() > 0))
       }
 
       const on = accessory.addService(Service.Switch, 'Switch').getCharacteristic(Characteristic.On)
       bridge.addBridgedAccessory(accessory)
       bridge._assignIDs(bridge._identifierCache)
-      const unsubscribed = vi.fn()
+      const unsubscribed = mock.fn()
       on.on(CharacteristicEventTypes.UNSUBSCRIBE, unsubscribed)
       await subscribe(accessory, on)
 
       bridge.removeBridgedAccessory(accessory)
-      expect(registeredEvents.size).toBe(0)
-      expect(unsubscribed).toHaveBeenCalledTimes(1)
+      assert.equal(registeredEvents.size, 0)
+      assert.equal(unsubscribed.mock.callCount(), 1)
 
       // a replacement under the same UUID gets the same ids, and must see the client subscribe again
       const replacement = new Accessory(TEST_DISPLAY_NAME, TEST_UUID)
       const replacementOn = replacement.addService(Service.Switch, 'Switch').getCharacteristic(Characteristic.On)
       bridge.addBridgedAccessory(replacement)
       bridge._assignIDs(bridge._identifierCache)
-      expect(replacementOn.iid).toBe(on.iid)
-      const subscribed = vi.fn()
+      assert.equal(replacementOn.iid, on.iid)
+      const subscribed = mock.fn()
       replacementOn.on(CharacteristicEventTypes.SUBSCRIBE, subscribed)
       await subscribe(replacement, replacementOn)
-      expect(subscribed).toHaveBeenCalledTimes(1)
+      assert.equal(subscribed.mock.callCount(), 1)
     })
 
     it('slow and timed out handlers are reported through the bridged accessory', async () => {
@@ -448,22 +453,22 @@ describe('Accessory', () => {
           includeEvent: false,
           includeType: false,
           includePerms: false,
-        }, vi.fn())
+        }, mock.fn())
         // @ts-expect-error: private access
         bridge.handleSetCharacteristics(connection, {
           characteristics: [
             { aid: accessory.aid!, iid: on.iid!, value: true },
           ],
-        }, vi.fn())
+        }, mock.fn())
         fakeTime.advance(9000)
 
-        expect(accessoryWarnings.map(([type]) => type)).toEqual([
+        assert.deepEqual(accessoryWarnings.map(([type]) => type), [
           CharacteristicWarningType.SLOW_READ,
           CharacteristicWarningType.SLOW_WRITE,
           CharacteristicWarningType.TIMEOUT_READ,
           CharacteristicWarningType.TIMEOUT_WRITE,
         ])
-        expect(accessoryWarnings[0][1]).toContain(accessory.displayName)
+        assert.ok(accessoryWarnings[0][1].includes(accessory.displayName))
       } finally {
         fakeTime.uninstall()
       }
@@ -474,10 +479,10 @@ describe('Accessory', () => {
     const setUp = (target: Accessory) => {
       target._identifierCache = new IdentifierCache(serverUsername)
       target._accessoryInfo = AccessoryInfo.create(serverUsername)
-      const updateAdvertisement = vi.fn()
+      const updateAdvertisement = mock.fn()
       target._advertiser = {
         updateAdvertisement,
-        destroy: vi.fn(),
+        destroy: mock.fn(),
       } as unknown as BonjourHAPAdvertiser
       // @ts-expect-error: private access
       target._accessoryInfo.checkForCurrentConfigurationNumberIncrement(target.internalHAPRepresentation(), true) // what publish() does
@@ -494,17 +499,17 @@ describe('Accessory', () => {
         const updateAdvertisement = setUp(light)
         const configVersion = light._accessoryInfo!.getConfigVersion()
         fakeTime.advance(1000) // the update queued by adding the service changes nothing
-        expect(light._accessoryInfo!.getConfigVersion()).toBe(configVersion)
+        assert.equal(light._accessoryInfo!.getConfigVersion(), configVersion)
 
         brightness.setProps({ minValue: 0, maxValue: 100 }) // the defaults: nothing changes
         fakeTime.advance(1000)
-        expect(light._accessoryInfo!.getConfigVersion()).toBe(configVersion)
-        expect(updateAdvertisement).not.toHaveBeenCalled()
+        assert.equal(light._accessoryInfo!.getConfigVersion(), configVersion)
+        assert.equal(updateAdvertisement.mock.callCount(), 0)
 
         brightness.setProps({ maxValue: 50 })
         fakeTime.advance(1000)
-        expect(light._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
-        expect(updateAdvertisement).toHaveBeenCalledTimes(1)
+        assert.equal(light._accessoryInfo!.getConfigVersion(), configVersion + 1)
+        assert.equal(updateAdvertisement.mock.callCount(), 1)
       } finally {
         fakeTime.uninstall()
       }
@@ -521,12 +526,12 @@ describe('Accessory', () => {
         const updateAdvertisement = setUp(bridge)
         const configVersion = bridge._accessoryInfo!.getConfigVersion()
         fakeTime.advance(1000) // the update queued by adding the accessory changes nothing
-        expect(bridge._accessoryInfo!.getConfigVersion()).toBe(configVersion)
+        assert.equal(bridge._accessoryInfo!.getConfigVersion(), configVersion)
 
         brightness.setProps({ minStep: 5 })
         fakeTime.advance(1000)
-        expect(bridge._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
-        expect(updateAdvertisement).toHaveBeenCalledTimes(1)
+        assert.equal(bridge._accessoryInfo!.getConfigVersion(), configVersion + 1)
+        assert.equal(updateAdvertisement.mock.callCount(), 1)
       } finally {
         fakeTime.uninstall()
       }
@@ -545,15 +550,15 @@ describe('Accessory', () => {
           const host = bridged
             ? new Bridge('TestBridge', uuid.generate('bridge of a configuration value'))
             : camera
-          const passes = vi.spyOn(host, 'enqueueConfigurationUpdate')
+          const passes = mock.method(host as unknown as PrivateMethods, 'enqueueConfigurationUpdate')
           const data = camera.addService(Service.CameraCapabilities, 'Capabilities').getCharacteristic(Characteristic.CameraCapabilitiesData)
           const brightness = camera.addService(Service.Lightbulb, 'Light').getCharacteristic(Characteristic.Brightness)
           // What a change asks for and what it leads to: the passes it asks for, and by how much the pass raises the number.
           const outcomeOf = (change: () => void) => {
             const configVersion = host._accessoryInfo!.getConfigVersion()
-            passes.mockClear()
+            passes.mock.resetCalls()
             change()
-            const asked = passes.mock.calls.length
+            const asked = passes.mock.callCount()
             fakeTime.advance(1000)
 
             return { asked, raised: host._accessoryInfo!.getConfigVersion() - configVersion }
@@ -569,14 +574,14 @@ describe('Accessory', () => {
           fakeTime.advance(1000) // the update queued by adding the services changes nothing
 
           // As while a publish waits for its server.
-          expect(outcomeOf(() => data.updateValue('AQEC'))).toEqual({ asked: 1, raised: 1 })
+          assert.deepEqual(outcomeOf(() => data.updateValue('AQEC')), { asked: 1, raised: 1 })
 
           host._server = new HAPServer(host._accessoryInfo!)
 
-          expect(outcomeOf(() => data.updateValue('AQED'))).toEqual({ asked: 1, raised: 1 })
-          expect(outcomeOf(() => data.updateValue('AQEE', { omitEventUpdate: true }))).toEqual({ asked: 1, raised: 1 })
-          expect(outcomeOf(() => data.updateValue('AQEE'))).toEqual({ asked: 0, raised: 0 })
-          expect(outcomeOf(() => brightness.updateValue(40))).toEqual({ asked: 0, raised: 0 })
+          assert.deepEqual(outcomeOf(() => data.updateValue('AQED')), { asked: 1, raised: 1 })
+          assert.deepEqual(outcomeOf(() => data.updateValue('AQEE', { omitEventUpdate: true })), { asked: 1, raised: 1 })
+          assert.deepEqual(outcomeOf(() => data.updateValue('AQEE')), { asked: 0, raised: 0 })
+          assert.deepEqual(outcomeOf(() => brightness.updateValue(40)), { asked: 0, raised: 0 })
         } finally {
           fakeTime.uninstall()
         }
@@ -603,11 +608,11 @@ describe('Accessory', () => {
 
         fakeTime.advance(1000) // the update queued by adding the services changes nothing
         light.removeService(removed)
-        expect(reporting).toEqual([linking])
+        assert.deepEqual(reporting, [linking])
 
         fakeTime.advance(1000)
-        expect(light._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
-        expect(updateAdvertisement).toHaveBeenCalledTimes(1)
+        assert.equal(light._accessoryInfo!.getConfigVersion(), configVersion + 1)
+        assert.equal(updateAdvertisement.mock.callCount(), 1)
       } finally {
         fakeTime.uninstall()
       }
@@ -620,8 +625,8 @@ describe('Accessory', () => {
       // The stand-in for such a characteristic: whether its type states a camera's configuration is a question it has no member to answer.
       Object.defineProperty(data, 'statesConfiguration', { value: undefined })
 
-      expect(() => data.updateValue('AQEB')).not.toThrow()
-      expect(data.value).toBe('AQEB')
+      assert.doesNotThrow(() => data.updateValue('AQEB'))
+      assert.equal(data.value, 'AQEB')
     })
 
     it('a changed value increments the configuration number once where its characteristic is of the base class and its UUID alone names a type that '
@@ -638,12 +643,12 @@ describe('Accessory', () => {
         const updateAdvertisement = setUp(camera)
         const configVersion = camera._accessoryInfo!.getConfigVersion()
         fakeTime.advance(1000) // the update queued by adding the service changes nothing
-        expect(camera._accessoryInfo!.getConfigVersion()).toBe(configVersion)
+        assert.equal(camera._accessoryInfo!.getConfigVersion(), configVersion)
 
         data.updateValue('AQEB')
         fakeTime.advance(1000)
-        expect(camera._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
-        expect(updateAdvertisement).toHaveBeenCalledTimes(1)
+        assert.equal(camera._accessoryInfo!.getConfigVersion(), configVersion + 1)
+        assert.equal(updateAdvertisement.mock.callCount(), 1)
       } finally {
         fakeTime.uninstall()
       }
@@ -659,13 +664,13 @@ describe('Accessory', () => {
       const restoredAccessory = Accessory.deserialize(serialized)
       restoredAccessory.configureController(new TestController()) // restore Controller;
 
-      expect(restoredAccessory.services).toBeDefined()
-      expect(restoredAccessory.services.length).toEqual(3) // accessory information, light sensor, outlet
+      assert.notEqual(restoredAccessory.services, undefined)
+      assert.deepEqual(restoredAccessory.services.length, 3) // accessory information, light sensor, outlet
 
-      expect(restoredAccessory.getService(Service.Lightbulb)).toBeUndefined()
-      expect(restoredAccessory.getService(Service.LightSensor)).toBeDefined()
-      expect(restoredAccessory.getService(Service.Outlet)).toBeDefined()
-      expect(restoredAccessory.getService(Service.Switch)).toBeUndefined()
+      assert.equal(restoredAccessory.getService(Service.Lightbulb), undefined)
+      assert.notEqual(restoredAccessory.getService(Service.LightSensor), undefined)
+      assert.notEqual(restoredAccessory.getService(Service.Outlet), undefined)
+      assert.equal(restoredAccessory.getService(Service.Switch), undefined)
     })
 
     it('should remove a service a restored controller drops from the accessory and from every link to it, though another of its services linked it', () => {
@@ -674,9 +679,9 @@ describe('Accessory', () => {
       const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
       restoredAccessory.configureController(new LinkedDropController())
 
-      expect(restoredAccessory.getService(Service.LightSensor)).toBeUndefined()
-      expect(restoredAccessory.getService(Service.Lightbulb)!.linkedServices).toEqual([])
-      expect(restoredAccessory.getService(Service.Switch)).toBeUndefined()
+      assert.equal(restoredAccessory.getService(Service.LightSensor), undefined)
+      assert.deepEqual(restoredAccessory.getService(Service.Lightbulb)!.linkedServices, [])
+      assert.equal(restoredAccessory.getService(Service.Switch), undefined)
     })
 
     it('should keep a cached camera sensor which the plugin supplies as its own, linked to the recording management', () => {
@@ -689,8 +694,8 @@ describe('Accessory', () => {
       const controller = new CameraController(options)
       restoredAccessory.configureController(controller)
 
-      expect(restoredAccessory.services).toContain(cached)
-      expect(controller.recordingManagement!.recordingManagementService.linkedServices).toContain(cached)
+      assert.ok(restoredAccessory.services.includes(cached))
+      assert.ok(controller.recordingManagement!.recordingManagementService.linkedServices.includes(cached))
     })
 
     it('should remove a cached camera sensor which the plugin replaces with a new one, linking the new one to the recording management', () => {
@@ -705,10 +710,10 @@ describe('Accessory', () => {
       restoredAccessory.configureController(controller)
 
       const linked = controller.recordingManagement!.recordingManagementService.linkedServices
-      expect(restoredAccessory.services).not.toContain(cached)
-      expect(restoredAccessory.services).toContain(replacement)
-      expect(linked).toContain(replacement)
-      expect(linked).not.toContain(cached)
+      assert.ok(!restoredAccessory.services.includes(cached))
+      assert.ok(restoredAccessory.services.includes(replacement))
+      assert.ok(linked.includes(replacement))
+      assert.ok(!linked.includes(cached))
     })
 
     it('should keep a cached camera occupancy sensor the plugin supplies as its own, alone or beside the motion sensor, each linked to the recording management', () => {
@@ -730,8 +735,8 @@ describe('Accessory', () => {
         restoredAccessory.configureController(controller)
 
         const linked = controller.recordingManagement!.recordingManagementService.linkedServices
-        expect(restoredAccessory.services).toEqual(expect.arrayContaining([motion, occupancy]))
-        expect(linked).toEqual(expect.arrayContaining([motion, occupancy]))
+        assert.ok([motion, occupancy].every(sensor => restoredAccessory.services.includes(sensor)))
+        assert.ok([motion, occupancy].every(sensor => linked.includes(sensor)))
       }
     })
 
@@ -745,20 +750,20 @@ describe('Accessory', () => {
         externalDoorbellService: cached,
       }))
 
-      expect(restoredAccessory.services).toContain(cached)
-      expect(cached.isPrimaryService).toBe(true)
+      assert.ok(restoredAccessory.services.includes(cached))
+      assert.equal(cached.isPrimaryService, true)
       // @ts-expect-error: private access
-      expect(restoredAccessory.primaryService).toBe(cached)
+      assert.equal(restoredAccessory.primaryService, cached)
     })
 
     it('resets each controller and then purges its data, controller by controller, at an unpairing whose first reset throws, logging that once', () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const log: string[] = []
       const target = new Accessory('Lights', uuid.generate('unpaired controller resets'))
 
       target.configureController(new LoggedController('first', log, true))
       target.configureController(new LoggedController('second', log))
-      vi.spyOn(target.controllerStorage, 'purgeControllerData').mockImplementation((controller) => {
+      mock.method(target.controllerStorage, 'purgeControllerData').mock.mockImplementation((controller) => {
         log.push(`purge ${controller.controllerId()}`)
       })
 
@@ -766,16 +771,16 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         target.handleAccessoryUnpairedForControllers()
 
-        expect(log).toEqual([
+        assert.deepEqual(log, [
           'reset first',
           'purge first',
           'reset second',
           'purge second',
         ])
-        expect(error).toHaveBeenCalledOnce()
-        expect(error.mock.calls[0][0]).toContain('[Lights] A controller failed its factory reset')
+        assert.equal(error.mock.callCount(), 1)
+        assert.ok(error.mock.calls[0].arguments[0].includes('[Lights] A controller failed its factory reset'))
       } finally {
-        error.mockRestore()
+        error.mock.restore()
       }
     })
   })
@@ -818,7 +823,7 @@ describe('Accessory', () => {
 
   describe('a controller\'s accessory context', () => {
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
     })
 
     // A camera whose every handed context is recorded as its UUID, whether it reads published and its username, the method itself still running.
@@ -827,7 +832,7 @@ describe('Accessory', () => {
       const contexts: { accessoryUUID: string, published: boolean, username?: string }[] = []
       const handle = camera.handleAccessoryContext.bind(camera)
 
-      vi.spyOn(camera, 'handleAccessoryContext').mockImplementation((context) => {
+      mock.method(camera, 'handleAccessoryContext').mock.mockImplementation((context) => {
         contexts.push({ accessoryUUID: context.accessoryUUID, published: context.published, username: context.username })
         handle(context)
       })
@@ -862,7 +867,7 @@ describe('Accessory', () => {
       const { camera, contexts } = recordedCamera()
       const restore = camera.deserialize.bind(camera)
       const handedBeforeRestore: number[] = []
-      vi.spyOn(camera, 'deserialize').mockImplementation((state) => {
+      mock.method(camera, 'deserialize').mock.mockImplementation((state) => {
         handedBeforeRestore.push(contexts.length)
         restore(state)
       })
@@ -870,13 +875,13 @@ describe('Accessory', () => {
 
       await publish(target, name)
 
-      expect(contexts).toEqual([
+      assert.deepEqual(contexts, [
         { accessoryUUID: target.UUID, published: false, username: undefined },
         { accessoryUUID: target.UUID, published: false, username: name },
         { accessoryUUID: target.UUID, published: true, username: name },
       ])
-      expect(handedBeforeRestore).toEqual([1])
-      expect(heldContext(camera)).toEqual({
+      assert.deepEqual(handedBeforeRestore, [1])
+      assert.deepEqual(heldContext(camera), {
         accessoryInformation: target.getService(Service.AccessoryInformation),
         accessoryUUID: target.UUID,
         published: true,
@@ -890,7 +895,7 @@ describe('Accessory', () => {
 
       target.configureController(camera)
 
-      expect(contexts).toEqual([
+      assert.deepEqual(contexts, [
         { accessoryUUID: target.UUID, published: false, username: undefined },
       ])
     })
@@ -906,7 +911,7 @@ describe('Accessory', () => {
       bridge.addBridgedAccessory(target)
       bridge.removeBridgedAccessory(target)
 
-      expect(contexts).toEqual([
+      assert.deepEqual(contexts, [
         { accessoryUUID: target.UUID, published: false, username: undefined },
         { accessoryUUID: target.UUID, published: true, username: name },
         { accessoryUUID: target.UUID, published: false, username: undefined },
@@ -924,7 +929,7 @@ describe('Accessory', () => {
 
       await publish(target, second)
 
-      expect(contexts.map(context => context.username)).toEqual([
+      assert.deepEqual(contexts.map(context => context.username), [
         undefined,
         first,
         first,
@@ -932,25 +937,25 @@ describe('Accessory', () => {
         second,
         second,
       ])
-      expect((heldContext(camera) as { username: string }).username).toBe(second)
+      assert.equal((heldContext(camera) as { username: string }).username, second)
     })
 
     it('hands a controller that is not serializable no context', async () => {
       const target = new Accessory('Switch', uuid.generate('context plain'))
       const controller = Object.assign(new TestController(), {
-        handleAccessoryContext: vi.fn(),
+        handleAccessoryContext: mock.fn(),
       })
       target.configureController(controller)
 
       await publish(target, username(5))
 
-      expect(controller.handleAccessoryContext).not.toHaveBeenCalled()
+      assert.equal(controller.handleAccessoryContext.mock.callCount(), 0)
     })
 
     it('hands a camera the same context again at a second publish, alone and behind a bridge, holding one equal to the first and loading or writing no '
       + 'record', async () => {
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
-      const load = vi.spyOn(RecordingProvisioning, 'load')
+      const setItem = mock.method(HAPStorage.storage(), 'setItem')
+      const load = mock.method(RecordingProvisioning, 'load')
       const name = username(6)
       const target = new Accessory('Camera', uuid.generate('context repeated'))
       const { camera, contexts } = recordedCamera()
@@ -973,7 +978,7 @@ describe('Accessory', () => {
       await bridge.unpublish()
       await publish(bridge, bridgeName)
 
-      expect(contexts.map(context => context.username)).toEqual([
+      assert.deepEqual(contexts.map(context => context.username), [
         undefined,
         name,
         name,
@@ -981,9 +986,9 @@ describe('Accessory', () => {
         name,
         name,
       ])
-      expect(heldContext(camera)).toEqual(held)
-      expect(heldContext(camera)).not.toBe(held)
-      expect(behind.contexts.map(context => context.username)).toEqual([
+      assert.deepEqual(heldContext(camera), held)
+      assert.notEqual(heldContext(camera), held)
+      assert.deepEqual(behind.contexts.map(context => context.username), [
         undefined,
         undefined,
         bridgeName,
@@ -992,10 +997,10 @@ describe('Accessory', () => {
         bridgeName,
         bridgeName,
       ])
-      expect(heldContext(behind.camera)).toEqual(heldBehind)
-      expect(heldContext(behind.camera)).not.toBe(heldBehind)
-      expect(setItem.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
-      expect(load).not.toHaveBeenCalled()
+      assert.deepEqual(heldContext(behind.camera), heldBehind)
+      assert.notEqual(heldContext(behind.camera), heldBehind)
+      assert.deepEqual(callArguments(setItem).filter(([key]) => key.startsWith('RecordingProvisioning.')), [])
+      assert.equal(load.mock.callCount(), 0)
     })
 
     it('hands a standalone accessory\'s camera a context reading not published at its configure and after its first publish\'s restore, published at '
@@ -1008,7 +1013,7 @@ describe('Accessory', () => {
       await publish(target, name)
       await target.unpublish()
 
-      expect(contexts).toEqual([
+      assert.deepEqual(contexts, [
         { accessoryUUID: target.UUID, published: false, username: undefined },
         { accessoryUUID: target.UUID, published: false, username: name },
         { accessoryUUID: target.UUID, published: true, username: name },
@@ -1032,7 +1037,7 @@ describe('Accessory', () => {
       await publish(bridge, name)
 
       // The configure, the link, the unlink, the link again, the bridge's unpublish, and the bridge's publish after its restore and at its end.
-      expect(contexts).toEqual([
+      assert.deepEqual(contexts, [
         { accessoryUUID: target.UUID, published: false, username: undefined },
         { accessoryUUID: target.UUID, published: true, username: name },
         { accessoryUUID: target.UUID, published: false, username: undefined },
@@ -1072,15 +1077,15 @@ describe('Accessory', () => {
 
       // A destroy unpublishes first, and then hands its own context once its data is removed. A bridged accessory's own destroy takes it off its bridge
       // before that, and its controllers are handed the context the removal hands, reading no username, once at the removal and again at the destroy.
-      expect(leftAtOwnDestroy).toEqual([
+      assert.deepEqual(leftAtOwnDestroy, [
         { accessoryUUID: leaving.UUID, published: false, username: undefined },
         { accessoryUUID: leaving.UUID, published: false, username: undefined },
       ])
-      expect(own.contexts.slice(ownHanded)).toEqual([
+      assert.deepEqual(own.contexts.slice(ownHanded), [
         { accessoryUUID: target.UUID, published: false, username: name },
         { accessoryUUID: target.UUID, published: false, username: undefined },
       ])
-      expect(behind.contexts.slice(behindHanded)).toEqual([
+      assert.deepEqual(behind.contexts.slice(behindHanded), [
         { accessoryUUID: bridged.UUID, published: false, username: bridgeName },
         { accessoryUUID: bridged.UUID, published: false, username: undefined },
       ])
@@ -1097,8 +1102,8 @@ describe('Accessory', () => {
 
       await publish(bridge, username(24))
 
-      expect(bridge.bridgedAccessories).toEqual([])
-      expect(contexts.slice(handed)).toEqual([])
+      assert.deepEqual(bridge.bridgedAccessories, [])
+      assert.deepEqual(contexts.slice(handed), [])
     })
 
     it('hands a camera being removed a context reading not published, after its untrack and before its factory reset', async () => {
@@ -1107,18 +1112,27 @@ describe('Accessory', () => {
       const { camera, contexts } = recordedCamera()
       target.configureController(camera)
       await publish(target, name)
-      const untrack = vi.spyOn(ControllerStorage.prototype, 'untrackController')
-      const reset = vi.spyOn(camera, 'handleFactoryReset')
-      const handle = vi.mocked(camera.handleAccessoryContext)
+      // The untrack and the reset stand in the list of the contexts, each where it begins.
+      const order: unknown[] = contexts
+      const { untrackController } = ControllerStorage.prototype
+      const reset = camera.handleFactoryReset.bind(camera)
+      mock.method(ControllerStorage.prototype, 'untrackController').mock.mockImplementation(function (this: ControllerStorage, ...args) {
+        order.push('untrack')
+        untrackController.apply(this, args)
+      })
+      mock.method(camera, 'handleFactoryReset', () => {
+        order.push('reset')
+        reset()
+      })
       const handed = contexts.length
 
       target.removeController(camera)
 
-      expect(contexts.slice(handed)).toEqual([
+      assert.deepEqual(order.slice(handed), [
+        'untrack',
         { accessoryUUID: target.UUID, published: false, username: name },
+        'reset',
       ])
-      expect(untrack.mock.invocationCallOrder[0]).toBeLessThan(handle.mock.invocationCallOrder[handed])
-      expect(handle.mock.invocationCallOrder[handed]).toBeLessThan(reset.mock.invocationCallOrder[0])
     })
 
     it('replaces the context a camera holds with one differing in whether it reads published alone, its clip path loading and writing no provisioning '
@@ -1132,19 +1146,19 @@ describe('Accessory', () => {
       target.configureController(camera)
       await publish(target, name)
       const held = heldContext(camera) as ControllerAccessoryContext
-      const load = vi.spyOn(RecordingProvisioning, 'load')
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
-      const removeItem = vi.spyOn(HAPStorage.storage(), 'removeItem')
+      const load = mock.method(RecordingProvisioning, 'load')
+      const setItem = mock.method(HAPStorage.storage(), 'setItem')
+      const removeItem = mock.method(HAPStorage.storage(), 'removeItem')
       const moved = { ...held, published: !held.published }
 
       camera.handleAccessoryContext(moved)
 
-      expect(heldContext(camera)).toBe(moved)
+      assert.equal(heldContext(camera), moved)
       // @ts-expect-error: private access
-      expect(camera.cmafRecordingManagement.identity).toEqual({ accessoryUUID: target.UUID, username: name })
-      expect(load).not.toHaveBeenCalled()
-      expect(setItem.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
-      expect(removeItem.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
+      assert.deepEqual(camera.cmafRecordingManagement.identity, { accessoryUUID: target.UUID, username: name })
+      assert.equal(load.mock.callCount(), 0)
+      assert.deepEqual(callArguments(setItem).filter(([key]) => key.startsWith('RecordingProvisioning.')), [])
+      assert.deepEqual(callArguments(removeItem).filter(([key]) => key.startsWith('RecordingProvisioning.')), [])
     })
 
     it('logs a controller\'s failure to take its accessory\'s context and goes on with the hand and its caller, a bridge\'s unpublish destroying its '
@@ -1157,14 +1171,14 @@ describe('Accessory', () => {
       const after = recordedCamera()
       const thrower = new CameraController(createCameraControllerOptions())
       const handle = thrower.handleAccessoryContext.bind(thrower)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       // The first line of each logged failure: the accessory's name, the sentence and the thrown error's own first line.
-      const failures = (): string[] => error.mock.calls.map(([line]) => String(line).split('\n')[0])
+      const failures = (): string[] => callArguments(error).map(([line]) => String(line).split('\n')[0])
       const FAILED = '[Failing Camera] A controller failed to take its accessory\'s context: Error: A listener of the plugin\'s failed.'
       let throwing = false
 
       // Once armed, the controller throws out of its handler, as a listener a plugin attached to a characteristic the handler writes would.
-      vi.spyOn(thrower, 'handleAccessoryContext').mockImplementation((context) => {
+      mock.method(thrower, 'handleAccessoryContext').mock.mockImplementation((context) => {
         if (throwing) {
           throw new Error('A listener of the plugin\'s failed.')
         }
@@ -1179,51 +1193,59 @@ describe('Accessory', () => {
       bridge.addBridgedAccessory(later)
       await publish(bridge, name)
 
-      const destroy = vi.spyOn(bridge._advertiser!, 'destroy')
+      const destroy = mock.method(bridge._advertiser!, 'destroy')
       const ownHanded = own.contexts.length
       const laterHanded = after.contexts.length
 
       throwing = true
 
-      await expect(bridge.unpublish()).resolves.toBeUndefined()
-      expect(destroy).toHaveBeenCalledOnce()
-      expect(own.contexts.slice(ownHanded)).toEqual([
+      assert.equal(await bridge.unpublish(), undefined)
+      assert.equal(destroy.mock.callCount(), 1)
+      assert.deepEqual(own.contexts.slice(ownHanded), [
         { accessoryUUID: bridge.UUID, published: false, username: name },
       ])
-      expect(after.contexts.slice(laterHanded)).toEqual([
+      assert.deepEqual(after.contexts.slice(laterHanded), [
         { accessoryUUID: later.UUID, published: false, username: name },
       ])
-      expect(failures()).toEqual([FAILED])
+      assert.deepEqual(failures(), [FAILED])
 
-      error.mockClear()
+      error.mock.resetCalls()
       await publish(bridge, name)
 
       // A publish hands its context once its controller storage has restored what it holds and again at its end, and the controller fails at each.
-      expect(after.contexts.at(-1)).toEqual({ accessoryUUID: later.UUID, published: true, username: name })
-      expect(failures()).toEqual([FAILED, FAILED])
+      assert.deepEqual(after.contexts.at(-1), { accessoryUUID: later.UUID, published: true, username: name })
+      assert.deepEqual(failures(), [FAILED, FAILED])
 
-      error.mockClear()
+      error.mock.resetCalls()
       bridge.removeBridgedAccessory(failing)
 
-      expect(bridge.bridgedAccessories).toEqual([later])
-      expect(failures()).toEqual([FAILED])
+      assert.deepEqual(bridge.bridgedAccessories, [later])
+      assert.deepEqual(failures(), [FAILED])
 
-      const reset = vi.spyOn(thrower, 'handleFactoryReset')
-      const removed = vi.spyOn(thrower, 'handleControllerRemoved')
+      const removal: string[] = []
+      const reset = thrower.handleFactoryReset.bind(thrower)
+      const remove = thrower.handleControllerRemoved.bind(thrower)
+      mock.method(thrower, 'handleFactoryReset', () => {
+        removal.push('handleFactoryReset')
+        reset()
+      })
+      mock.method(thrower, 'handleControllerRemoved', () => {
+        removal.push('handleControllerRemoved')
+        remove()
+      })
 
-      error.mockClear()
+      error.mock.resetCalls()
       failing.removeController(thrower)
 
       // The removal's own factory reset, its one reset of the camera, runs before handleControllerRemoved.
-      expect(removed).toHaveBeenCalledOnce()
-      expect(reset.mock.invocationCallOrder[0]).toBeLessThan(removed.mock.invocationCallOrder[0])
-      expect(failures()).toEqual([FAILED])
+      assert.deepEqual(removal, ['handleFactoryReset', 'handleControllerRemoved'])
+      assert.deepEqual(failures(), [FAILED])
     })
   })
 
   describe('the recording provisioning record', () => {
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
     })
 
     const CAMERA_KEY = {
@@ -1250,19 +1272,19 @@ describe('Accessory', () => {
     }
 
     it('clears the camera\'s entry to its marks at the last pairing\'s removal before the camera resets', async () => {
-      vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+      mock.method(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair', () => undefined)
       const name = username(16)
       const target = new Accessory('Camera', uuid.generate('record unpaired'))
       const camera = new CameraController(createCameraControllerOptions())
       target.configureController(camera)
       const pairings = AccessoryInfo.create(name)
       pairings.addPairedClient(clientUsername0, clientPublicKey0, PermissionTypes.ADMIN)
-      pairings.save = vi.fn()
+      pairings.save = mock.fn()
       target._accessoryInfo = pairings
       provisioned(name, target.UUID)
       const readAtReset: unknown[] = []
       const reset = camera.handleFactoryReset.bind(camera)
-      vi.spyOn(camera, 'handleFactoryReset').mockImplementation(() => {
+      mock.method(camera, 'handleFactoryReset', () => {
         readAtReset.push(RecordingProvisioning.load(name, target.UUID))
         reset()
       })
@@ -1271,15 +1293,15 @@ describe('Accessory', () => {
       target.handleRemovePairing(connection, clientUsername0, callback)
       await settle()
 
-      expect(callback).toHaveBeenCalledWith(0)
-      expect(readAtReset).toEqual([
+      assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [0])))
+      assert.deepEqual(readAtReset, [
         { clipMark: 9n, sequenceMark: 5n },
       ])
-      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+      assert.deepEqual(RecordingProvisioning.load(name, target.UUID), { clipMark: 9n, sequenceMark: 5n })
     })
 
     it('clears every bridged camera\'s entry to its marks at the bridge\'s last pairing\'s removal before the camera resets', async () => {
-      vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+      mock.method(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair', () => undefined)
       const name = username(19)
       const bridge = new Bridge('Bridge', uuid.generate('record unpaired bridge'))
       const target = new Accessory('Camera', uuid.generate('record unpaired bridged'))
@@ -1291,7 +1313,7 @@ describe('Accessory', () => {
       provisioned(name, target.UUID)
       const readAtReset: unknown[] = []
       const reset = camera.handleFactoryReset.bind(camera)
-      vi.spyOn(camera, 'handleFactoryReset').mockImplementation(() => {
+      mock.method(camera, 'handleFactoryReset', () => {
         readAtReset.push(RecordingProvisioning.load(name, target.UUID))
         reset()
       })
@@ -1301,16 +1323,16 @@ describe('Accessory', () => {
       // the removal is answered once the bridge's pairing record is on disk
       await HAPStorage.storage().idle()
 
-      expect(callback).toHaveBeenCalledWith(0)
-      expect(readAtReset).toEqual([
+      assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [0])))
+      assert.deepEqual(readAtReset, [
         { clipMark: 9n, sequenceMark: 5n },
       ])
-      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+      assert.deepEqual(RecordingProvisioning.load(name, target.UUID), { clipMark: 9n, sequenceMark: 5n })
     })
 
     it('keeps the record as stored and warns once per failed write at a bridged camera\'s removal, a first publish and the last pairing\'s removal', async () => {
-      vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair', () => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const removedName = username(20)
       const removedBridge = new Bridge('Front Bridge', uuid.generate('record failed removal bridge'))
       const removed = new Accessory('Front Camera', uuid.generate('record failed removal'))
@@ -1328,7 +1350,7 @@ describe('Accessory', () => {
       earlyBridge.addBridgedAccessory(early)
       earlyBridge.removeBridgedAccessory(early)
       pairings.addPairedClient(clientUsername0, clientPublicKey0, PermissionTypes.ADMIN)
-      pairings.save = vi.fn()
+      pairings.save = mock.fn()
       unpaired._accessoryInfo = pairings
       RecordingProvisioning.save(unpairedName, unpaired.UUID, keyOnly)
       await HAPStorage.storage().idle()
@@ -1342,21 +1364,25 @@ describe('Accessory', () => {
 
       try {
         failing = failWrites(keys, 'ENOSPC')
-        expect(() => removedBridge.removeBridgedAccessory(removed)).not.toThrow()
-        await expect(publish(earlyBridge, earlyName)).resolves.toBeUndefined()
+        assert.doesNotThrow(() => removedBridge.removeBridgedAccessory(removed))
+        assert.equal(await publish(earlyBridge, earlyName), undefined)
         // @ts-expect-error: private access
-        expect(() => unpaired.handleRemovePairing(connection, clientUsername0, callback)).not.toThrow()
+        assert.doesNotThrow(() => unpaired.handleRemovePairing(connection, clientUsername0, callback))
         await settle()
         await HAPStorage.storage().idle()
 
-        expect(callback).toHaveBeenCalledWith(0)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [0])))
         // Each failed write is the store's to warn of, once for its record, naming its file.
-        expect(warn.mock.calls).toEqual(keys.map((key, index) => [
-          expect.stringContaining(`${failedWriteWarning(key, acts[index])}ENOSPC: `),
-        ]))
+        const lines = callArguments(warn).map(([line]) => line)
+
+        assert.deepEqual(callArguments(warn), lines.map(line => [line]))
+        assert.equal(lines.length, keys.length)
+        for (const [index, key] of keys.entries()) {
+          assert.ok(lines[index].includes(`${failedWriteWarning(key, acts[index])}ENOSPC: `))
+        }
         // Each file keeps the record as stored, the hubs' Camera Key and publishing point beside the marks.
-        expect(keys.map(key => storedText(key))).toEqual(stored)
-        expect([removed, early, unpaired].map((camera, index) => Object.keys(JSON.parse(stored[index]!).accessories[camera.UUID]).sort())).toEqual([
+        assert.deepEqual(keys.map(key => storedText(key)), stored)
+        assert.deepEqual([removed, early, unpaired].map((camera, index) => Object.keys(JSON.parse(stored[index]!).accessories[camera.UUID]).sort()), [
           [
             'cameraKey',
             'clipMark',
@@ -1381,9 +1407,9 @@ describe('Accessory', () => {
           ],
         ])
         // Memory holds each failed clear's wanted state: the removed and the early camera's entries cleared to their marks, the unpaired camera's gone.
-        expect(RecordingProvisioning.load(removedName, removed.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
-        expect(RecordingProvisioning.load(earlyName, early.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
-        expect(RecordingProvisioning.load(unpairedName, unpaired.UUID)).toBeUndefined()
+        assert.deepEqual(RecordingProvisioning.load(removedName, removed.UUID), { clipMark: 9n, sequenceMark: 5n })
+        assert.deepEqual(RecordingProvisioning.load(earlyName, early.UUID), { clipMark: 9n, sequenceMark: 5n })
+        assert.equal(RecordingProvisioning.load(unpairedName, unpaired.UUID), undefined)
       } finally {
         failing?.restore()
         await Promise.all(keys.map(key => HAPStorage.storage().settled(key)))
@@ -1402,8 +1428,8 @@ describe('Accessory', () => {
 
       bridge.removeBridgedAccessory(target)
 
-      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
-      expect(RecordingProvisioning.load(name, neighbor)).toStrictEqual({
+      assert.deepEqual(RecordingProvisioning.load(name, target.UUID), { clipMark: 9n, sequenceMark: 5n })
+      assert.deepEqual(RecordingProvisioning.load(name, neighbor), {
         cameraKey: CAMERA_KEY,
         clipMark: 9n,
         publishingPoint: PUBLISHING_POINT,
@@ -1424,17 +1450,17 @@ describe('Accessory', () => {
 
       await target.destroy()
 
-      expect(bridge.bridgedAccessories).toEqual([])
-      expect(target.bridged).toBe(false)
-      expect(target.bridge).toBeUndefined()
+      assert.deepEqual(bridge.bridgedAccessories, [])
+      assert.equal(target.bridged, false)
+      assert.equal(target.bridge, undefined)
       // @ts-expect-error: private access
-      expect(bridge.bridgedAccessoryListeners.has(target)).toBe(false)
+      assert.equal(bridge.bridgedAccessoryListeners.has(target), false)
       // @ts-expect-error: private access
-      expect(bridge.controllerStorage.linkedAccessories).toEqual([])
+      assert.deepEqual(bridge.controllerStorage.linkedAccessories, [])
       // @ts-expect-error: private access
-      expect(target.controllerStorage.parent).toBeUndefined()
-      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
-      expect(RecordingProvisioning.load(name, neighbor)).toStrictEqual({
+      assert.equal(target.controllerStorage.parent, undefined)
+      assert.deepEqual(RecordingProvisioning.load(name, target.UUID), { clipMark: 9n, sequenceMark: 5n })
+      assert.deepEqual(RecordingProvisioning.load(name, neighbor), {
         cameraKey: CAMERA_KEY,
         clipMark: 9n,
         publishingPoint: PUBLISHING_POINT,
@@ -1454,7 +1480,7 @@ describe('Accessory', () => {
       bridge.addBridgedAccessory(target)
       bridge.removeBridgedAccessory(target)
 
-      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({
+      assert.deepEqual(RecordingProvisioning.load(name, target.UUID), {
         cameraKey: CAMERA_KEY,
         clipMark: 9n,
         publishingPoint: PUBLISHING_POINT,
@@ -1463,18 +1489,29 @@ describe('Accessory', () => {
 
       // The camera is added back before the publish: the publish hands it the username, which it must hear only after its entry is cleared.
       bridge.addBridgedAccessory(target)
-      const load = vi.spyOn(bridge.controllerStorage, 'load')
-      const clearProvisioning = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
-      const handleAccessoryContext = vi.spyOn(camera, 'handleAccessoryContext')
+      const order: unknown[] = []
+      const load = bridge.controllerStorage.load.bind(bridge.controllerStorage)
+      const clear = RecordingProvisioning.clearProvisioning.bind(RecordingProvisioning)
+      const hear = camera.handleAccessoryContext.bind(camera)
+      mock.method(bridge.controllerStorage, 'load').mock.mockImplementation((username) => {
+        order.push('load')
+        load(username)
+      })
+      mock.method(RecordingProvisioning, 'clearProvisioning').mock.mockImplementation((...cleared) => {
+        order.push(['clear', ...cleared])
+
+        return clear(...cleared)
+      })
+      // The first context alone is listed, as the row holds where it stands and not how many follow it.
+      mock.method(camera, 'handleAccessoryContext').mock.mockImplementationOnce((context) => {
+        order.push(['hear', context.username])
+        hear(context)
+      })
 
       await publish(bridge, name)
 
-      const heard = handleAccessoryContext.mock.calls.findIndex(([context]) => context.username === name)
-
-      expect(handleAccessoryContext.mock.invocationCallOrder[heard]).toBeGreaterThan(clearProvisioning.mock.invocationCallOrder[0])
-
-      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
-      expect(RecordingProvisioning.load(name, neighbor)).toStrictEqual({
+      assert.deepEqual(RecordingProvisioning.load(name, target.UUID), { clipMark: 9n, sequenceMark: 5n })
+      assert.deepEqual(RecordingProvisioning.load(name, neighbor), {
         cameraKey: CAMERA_KEY,
         clipMark: 9n,
         publishingPoint: PUBLISHING_POINT,
@@ -1483,12 +1520,12 @@ describe('Accessory', () => {
 
       // The accessory's clear comes first, and the camera, which starts without the capabilities block, then clears its own entry inside the context it
       // hears, finding it cleared already and writing nothing.
-      expect(clearProvisioning.mock.calls).toEqual([
-        [name, target.UUID],
-        [name, target.UUID],
+      assert.deepEqual(order, [
+        'load',
+        ['clear', name, target.UUID],
+        ['hear', name],
+        ['clear', name, target.UUID],
       ])
-      expect(clearProvisioning.mock.invocationCallOrder[1]).toBeGreaterThan(handleAccessoryContext.mock.invocationCallOrder[heard])
-      expect(clearProvisioning.mock.invocationCallOrder[0]).toBeGreaterThan(load.mock.invocationCallOrder[0])
     })
   })
 
@@ -1506,22 +1543,20 @@ describe('Accessory', () => {
         category: Categories.SWITCH,
       }
 
-      await expect(accessory.publish(publishInfo)).rejects.toThrow(
-        /Test Accessory.*Switch.*On.*invalid permissions/,
-      )
+      await assert.rejects(accessory.publish(publishInfo), { message: /Test Accessory.*Switch.*On.*invalid permissions/ })
       // @ts-expect-error: verify publication stopped before internal initialization
-      expect(accessory.initialized).toBe(false)
+      assert.equal(accessory.initialized, false)
     })
 
     it('should report a service without characteristics added after publish instead of throwing from the timer', () => {
       fakeTime.install()
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       try {
         accessory = new Accessory(TEST_DISPLAY_NAME, TEST_UUID)
         fakeTime.advance(1500) // the configuration update queued by the constructor
         const advertiser = {
-          updateAdvertisement: vi.fn(),
-          destroy: vi.fn(),
+          updateAdvertisement: mock.fn(),
+          destroy: mock.fn(),
         }
         const internals = accessory as any
         internals._accessoryInfo = accessoryInfoUnpaired
@@ -1530,11 +1565,12 @@ describe('Accessory', () => {
 
         accessory.addService(emptyService())
 
-        expect(() => fakeTime.advance(1500)).not.toThrow()
-        expect(error).toHaveBeenCalledWith(expect.stringMatching(/\[Test Accessory\].*does not have any characteristics/))
-        expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
+        assert.doesNotThrow(() => fakeTime.advance(1500))
+        assert.ok(callArguments(error).some(([line, ...rest]) => (typeof line === 'string')
+          && /\[Test Accessory\].*does not have any characteristics/.test(line) && (rest.length === 0)))
+        assert.equal(advertiser.updateAdvertisement.mock.callCount(), 0)
       } finally {
-        error.mockRestore()
+        error.mock.restore()
         fakeTime.uninstall()
       }
     })
@@ -1555,9 +1591,9 @@ describe('Accessory', () => {
       await accessory.publish({ ...publishInfo, pincode: '876-54-321', setupID: 'WXYZ' })
       const second = accessory.setupURI()
 
-      expect(first).toMatch(/^X-HM:\/\/.*ABCD$/)
-      expect(second).toMatch(/^X-HM:\/\/.*WXYZ$/)
-      expect(second).not.toEqual(first)
+      assert.match(first, /^X-HM:\/\/.*ABCD$/)
+      assert.match(second, /^X-HM:\/\/.*WXYZ$/)
+      assert.notDeepEqual(second, first)
     })
 
     it('should add the identifying tag to the name once when a publish that failed after adding it is called again', async () => {
@@ -1569,21 +1605,22 @@ describe('Accessory', () => {
         category: Categories.SWITCH,
         advertiser: MDNSAdvertiser.BONJOUR,
       }
-      const load = vi.spyOn(AccessoryInfo, 'load').mockImplementationOnce(() => {
+      const load = mock.method(AccessoryInfo, 'load')
+      load.mock.mockImplementationOnce(() => {
         throw new Error('the stored record could not be read')
       })
 
       try {
-        await expect(accessory.publish(publishInfo)).rejects.toThrow('the stored record could not be read')
+        await assert.rejects(accessory.publish(publishInfo), (error: Error) => error.message.includes('the stored record could not be read'))
         const tagged = accessory.displayName
-        expect(tagged).toMatch(new RegExp(`^${TEST_DISPLAY_NAME} [0-9A-F]{4}$`))
+        assert.match(tagged, new RegExp(`^${TEST_DISPLAY_NAME} [0-9A-F]{4}$`))
 
         await accessory.publish(publishInfo)
 
-        expect(accessory.displayName).toEqual(tagged)
-        expect(accessory.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Name).value).toEqual(tagged)
+        assert.deepEqual(accessory.displayName, tagged)
+        assert.deepEqual(accessory.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Name).value, tagged)
       } finally {
-        load.mockRestore()
+        load.mock.restore()
       }
     })
 
@@ -1600,27 +1637,27 @@ describe('Accessory', () => {
           category: Categories.SWITCH,
           advertiser: MDNSAdvertiser.BONJOUR,
         }
-        const read = vi.spyOn(HAPStorage.storage(), 'getItem')
+        const read = mock.method(HAPStorage.storage(), 'getItem')
 
         try {
           const stopped = accessory.publish(publishInfo)
 
           await accessory.unpublish()
-          await expect(stopped).resolves.toBeUndefined()
-          expect(accessory._server).toBeUndefined()
+          assert.equal(await stopped, undefined)
+          assert.equal(accessory._server, undefined)
 
           await accessory.publish({ ...publishInfo, username })
           await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
 
           // The controller storage was read under the first publish's username, once, and under no other.
-          const loads = read.mock.calls.map(([key]) => key).filter(key => key.startsWith('ControllerStorage.'))
+          const loads = callArguments(read).map(([key]) => key).filter(key => key.startsWith('ControllerStorage.'))
 
-          expect(accessory._server).toBeDefined()
-          expect(loads).toEqual([
+          assert.notEqual(accessory._server, undefined)
+          assert.deepEqual(loads, [
             ControllerStorage.persistKey(serverUsername),
           ])
         } finally {
-          read.mockRestore()
+          read.mock.restore()
         }
       })
     }
@@ -1638,13 +1675,13 @@ describe('Accessory', () => {
         const key = IdentifierCache.persistKey(username)
         const store = HAPStorage.storage()
         await store.setItem(key, value)
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         let warnings: string[]
 
         try {
-          expect(IdentifierCache.load(username)).toBeNull()
-          expect(IdentifierCache.load(username)).toBeNull()
-          expect(warn).toHaveBeenCalledOnce()
+          assert.equal(IdentifierCache.load(username), null)
+          assert.equal(IdentifierCache.load(username), null)
+          assert.equal(warn.mock.callCount(), 1)
 
           await accessory.publish({
             username,
@@ -1654,25 +1691,24 @@ describe('Accessory', () => {
           })
           await store.idle()
         } finally {
-          warnings = warn.mock.calls.map(([message]) => String(message)).filter(message => message.includes(key))
-          warn.mockRestore()
+          warnings = callArguments(warn).map(([message]) => String(message)).filter(message => message.includes(key))
+          warn.mock.restore()
         }
 
         const asideNames = fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.corrupt-`))
-        expect(asideNames).toHaveLength(1)
-        expect(storedText(asideNames[0])).toBe(JSON.stringify(value))
-        expect(warnings).toEqual([
-          expect.stringContaining(`'${path.join(storeDirectory(), key)}' holds no record HAP-NodeJS can use and was ignored.`),
-          expect.stringContaining(`was kept as '${path.join(storeDirectory(), asideNames[0])}'.`),
-        ])
+        assert.equal(asideNames.length, 1)
+        assert.equal(storedText(asideNames[0]), JSON.stringify(value))
+        assert.equal(warnings.length, 2)
+        assert.ok(warnings[0].includes(`'${path.join(storeDirectory(), key)}' holds no record HAP-NodeJS can use and was ignored.`))
+        assert.ok(warnings[1].includes(`was kept as '${path.join(storeDirectory(), asideNames[0])}'.`))
 
         // the publish handed out fresh ids, one after another from the first, and the file holds the cache it saved
         const iids = accessory.services.flatMap(service => [
           service.iid!,
           ...service.characteristics.map(characteristic => characteristic.iid!),
         ])
-        expect(iids.toSorted((a, b) => a - b)).toEqual(iids.map((_, index) => index + 1))
-        expect(JSON.parse(storedText(key)!)).toEqual({ cache: accessory._identifierCache!._cache })
+        assert.deepEqual(iids.toSorted((a, b) => a - b), iids.map((_, index) => index + 1))
+        assert.deepEqual(JSON.parse(storedText(key)!), { cache: accessory._identifierCache!._cache })
       })
     }
 
@@ -1696,25 +1732,25 @@ describe('Accessory', () => {
           await held.reached
           await settle()
 
-          expect(target._server).toBeUndefined()
+          assert.equal(target._server, undefined)
 
           held.release()
           await publishing
 
-          expect(target._server).toBeDefined()
+          assert.notEqual(target._server, undefined)
         } finally {
           held.restore()
         }
 
         const failedName = username(41)
         const failing = failWrites(AccessoryInfo.persistKey(failedName), 'EIO')
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
 
         try {
-          await expect(publish(new Accessory('Identity', uuid.generate('identity failed')), failedName)).rejects.toMatchObject({ code: 'EIO' })
+          await assert.rejects(publish(new Accessory('Identity', uuid.generate('identity failed')), failedName), { code: 'EIO' })
         } finally {
           failing.restore()
-          warn.mockRestore()
+          warn.mock.restore()
           await HAPStorage.storage().settled(AccessoryInfo.persistKey(failedName))
         }
       })
@@ -1731,7 +1767,7 @@ describe('Accessory', () => {
           destroyed = target.destroy()
           held.release()
 
-          await expect(publishing).rejects.toThrow('The accessory was destroyed while it was being published')
+          await assert.rejects(publishing, (error: Error) => error.message.includes('The accessory was destroyed while it was being published'))
           await destroyed
         } finally {
           held.restore()
@@ -1739,8 +1775,8 @@ describe('Accessory', () => {
 
         await HAPStorage.storage().idle()
 
-        expect(target._server).toBeUndefined()
-        expect(recordKeys(name).map(key => storedText(key))).toEqual([
+        assert.equal(target._server, undefined)
+        assert.deepEqual(recordKeys(name).map(key => storedText(key)), [
           undefined,
           undefined,
           undefined,
@@ -1757,14 +1793,14 @@ describe('Accessory', () => {
         await new IdentifierCache(previous).save()
         await store.setItem(ControllerStorage.persistKey(previous), { accessories: {} })
         await store.setItem(RecordingProvisioning.persistKey(previous), { accessories: {} })
-        expect(keys.map(key => storedText(key) === undefined)).toEqual([false, false, false, false])
+        assert.deepEqual(keys.map(key => storedText(key) === undefined), [false, false, false, false])
 
         const target = new Accessory('Renamed', uuid.generate('username changed'))
         target.lastKnownUsername = previous
         await publish(target, username(44))
         await store.idle()
 
-        expect(keys.map(key => storedText(key))).toEqual([
+        assert.deepEqual(keys.map(key => storedText(key)), [
           undefined,
           undefined,
           undefined,
@@ -1789,7 +1825,7 @@ describe('Accessory', () => {
           })
           await settle()
 
-          expect(unpublished).toBe(false)
+          assert.equal(unpublished, false)
 
           held.release()
           await unpublishing
@@ -1797,20 +1833,20 @@ describe('Accessory', () => {
           held.restore()
         }
 
-        expect(JSON.parse(storedText(key)!)).toMatchObject({ displayName: 'Renamed' })
+        assert.partialDeepStrictEqual(JSON.parse(storedText(key)!), { displayName: 'Renamed' })
 
         const failing = failWrites(key, 'EIO')
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
 
         try {
           target._accessoryInfo!.displayName = 'Renamed again'
           void target._accessoryInfo!.save()
 
-          await expect(target.unpublish()).resolves.toBeUndefined()
-          expect(failing.attempts()).toBe(1)
+          assert.equal(await target.unpublish(), undefined)
+          assert.equal(failing.attempts(), 1)
         } finally {
           failing.restore()
-          warn.mockRestore()
+          warn.mock.restore()
           await HAPStorage.storage().settled(key)
         }
       })
@@ -1821,9 +1857,11 @@ describe('Accessory', () => {
         const key = AccessoryInfo.persistKey(name)
         const failure = new Error('The goodbye could not be sent.')
         await publish(target, name)
-        const goodbye = vi.spyOn(target._advertiser!, 'destroy').mockRejectedValue(failure)
+        const goodbye = mock.method(target._advertiser!, 'destroy', async () => {
+          throw failure
+        })
         const held = holdWrites(key)
-        const outcome = vi.fn()
+        const outcome = mock.fn()
 
         try {
           target._accessoryInfo!.displayName = 'Renamed'
@@ -1832,19 +1870,19 @@ describe('Accessory', () => {
           const unpublishing = target.unpublish().catch(outcome)
           await settle()
 
-          expect(outcome).not.toHaveBeenCalled()
+          assert.equal(outcome.mock.callCount(), 0)
 
           held.release()
           await unpublishing
         } finally {
           held.restore()
-          goodbye.mockRestore()
+          goodbye.mock.restore()
         }
 
-        expect(outcome.mock.calls).toEqual([
+        assert.deepEqual(callArguments(outcome), [
           [failure],
         ])
-        expect(JSON.parse(storedText(key)!)).toMatchObject({ displayName: 'Renamed' })
+        assert.partialDeepStrictEqual(JSON.parse(storedText(key)!), { displayName: 'Renamed' })
       })
 
       it('should reject a destroy over an advertiser whose goodbye fails with that failure only once the store is idle', async () => {
@@ -1855,12 +1893,12 @@ describe('Accessory', () => {
         // a record never saved: the destroy's removals find nothing on disk, which leaves the store's idle as what the destroy waits for
         internals._accessoryInfo = AccessoryInfo.create(username(47))
         internals._advertiser = {
-          destroy: vi.fn(async () => {
+          destroy: mock.fn(async () => {
             throw failure
           }),
         }
         const held = holdWrites('unrelated.json')
-        const outcome = vi.fn()
+        const outcome = mock.fn()
 
         try {
           const unrelated = store.setItem('unrelated.json', 1)
@@ -1868,7 +1906,7 @@ describe('Accessory', () => {
           const destroying = target.destroy().catch(outcome)
           await settle()
 
-          expect(outcome).not.toHaveBeenCalled()
+          assert.equal(outcome.mock.callCount(), 0)
 
           held.release()
           await Promise.all([destroying, unrelated])
@@ -1877,7 +1915,7 @@ describe('Accessory', () => {
           await store.removeItem('unrelated.json')
         }
 
-        expect(outcome.mock.calls).toEqual([
+        assert.deepEqual(callArguments(outcome), [
           [failure],
         ])
       })
@@ -1891,12 +1929,12 @@ describe('Accessory', () => {
         await store.setItem(ControllerStorage.persistKey(name), { accessories: {} })
         await store.setItem(RecordingProvisioning.persistKey(name), { accessories: {} })
         await store.idle()
-        expect(keys.map(key => storedText(key) === undefined)).toEqual([false, false, false, false])
+        assert.deepEqual(keys.map(key => storedText(key) === undefined), [false, false, false, false])
 
         await target.unpublish()
         await target.destroy()
 
-        expect(keys.map(key => storedText(key))).toEqual([
+        assert.deepEqual(keys.map(key => storedText(key)), [
           undefined,
           undefined,
           undefined,
@@ -1919,6 +1957,7 @@ describe('Accessory', () => {
       afterEach(() => {
         held.restore()
         fakeTime.uninstall()
+        mock.reset()
       })
 
       /* An accessory's second publish, held at its wait for the identity record's write, which it makes only where the record changed: a new display name
@@ -1967,13 +2006,13 @@ describe('Accessory', () => {
           held.release()
           await publishing
 
-          expect(raised()).toBe(1)
+          assert.equal(raised(), 1)
 
-          const updateAdvertisement = vi.spyOn(camera._advertiser!, 'updateAdvertisement')
+          const updateAdvertisement = mock.method(camera._advertiser!, 'updateAdvertisement')
           fakeTime.advance(1000)
 
-          expect(raised()).toBe(1)
-          expect(updateAdvertisement).not.toHaveBeenCalled()
+          assert.equal(raised(), 1)
+          assert.equal(updateAdvertisement.mock.callCount(), 0)
         })
       }
 
@@ -2007,16 +2046,16 @@ describe('Accessory', () => {
           change(bridge, light)
           fakeTime.advance(1000)
 
-          expect(raised()).toBe(0)
+          assert.equal(raised(), 0)
 
           held.release()
           await publishing
 
-          expect(raised()).toBe(1)
+          assert.equal(raised(), 1)
 
           fakeTime.advance(1000)
 
-          expect(raised()).toBe(1)
+          assert.equal(raised(), 1)
         })
       }
 
@@ -2030,24 +2069,22 @@ describe('Accessory', () => {
         await publishing
         fakeTime.advance(1000)
 
-        expect(raised()).toBe(1)
+        assert.equal(raised(), 1)
       })
 
       it('should be in the number the first advertisement carries', async () => {
         const { publishing, raised } = await secondPublish(camera, { advertiser: MDNSAdvertiser.CIAO })
-        const createTxt = vi.spyOn(CiaoAdvertiser, 'createTxt')
+        const createTxt = mock.method(CiaoAdvertiser, 'createTxt')
 
         try {
           camera.addService(Service.MotionSensor, 'Motion')
           held.release()
           await publishing
 
-          expect(raised()).toBe(1)
-          expect(createTxt.mock.results[0].value).toMatchObject({
-            'c#': camera._accessoryInfo!.getConfigVersion(),
-          })
+          assert.equal(raised(), 1)
+          assert.equal(createTxt.mock.calls[0].result!['c#'], camera._accessoryInfo!.getConfigVersion())
         } finally {
-          createTxt.mockRestore()
+          createTxt.mock.restore()
         }
       })
 
@@ -2056,26 +2093,26 @@ describe('Accessory', () => {
 
         held.release()
         await publishing
-        const updateAdvertisement = vi.spyOn(camera._advertiser!, 'updateAdvertisement')
+        const updateAdvertisement = mock.method(camera._advertiser!, 'updateAdvertisement')
         fakeTime.advance(1000)
 
-        expect(raised()).toBe(0)
-        expect(updateAdvertisement).not.toHaveBeenCalled()
+        assert.equal(raised(), 0)
+        assert.equal(updateAdvertisement.mock.callCount(), 0)
       })
 
       it('should raise and save nothing, and leave no pass armed, where an unpublish came in the wait as well', async () => {
         const { publishing, raised } = await secondPublish(camera)
-        const save = vi.spyOn(camera._accessoryInfo!, 'save')
+        const save = mock.method(camera._accessoryInfo!, 'save')
 
         camera.addService(Service.MotionSensor, 'Motion')
         const unpublishing = camera.unpublish()
         held.release()
         await Promise.all([publishing, unpublishing])
 
-        expect(raised()).toBe(0)
-        expect(save).not.toHaveBeenCalled()
-        expect(camera._advertiser).toBeUndefined()
-        expect(fakeTime.pending).toBe(0)
+        assert.equal(raised(), 0)
+        assert.equal(save.mock.callCount(), 0)
+        assert.equal(camera._advertiser, undefined)
+        assert.equal(fakeTime.pending, 0)
       })
 
       it('should reject the publish, with no advertiser and no server, where it adds a service with no characteristics, and publish once that is gone', async () => {
@@ -2084,14 +2121,14 @@ describe('Accessory', () => {
 
         held.release()
 
-        await expect(publishing).rejects.toThrow(/does not have any characteristics/)
-        expect([camera._advertiser, camera._server]).toEqual([undefined, undefined])
+        await assert.rejects(publishing, { message: /does not have any characteristics/ })
+        assert.deepEqual([camera._advertiser, camera._server], [undefined, undefined])
 
         camera.removeService(empty)
         await publish(camera, name)
 
-        expect(camera._advertiser).toBeDefined()
-        expect(camera._server).toBeDefined()
+        assert.notEqual(camera._advertiser, undefined)
+        assert.notEqual(camera._server, undefined)
       })
     })
 
@@ -2099,8 +2136,8 @@ describe('Accessory', () => {
       const target = new Accessory('Empty', uuid.generate('empty at the call'))
       target.addService(emptyService())
 
-      await expect(publish(target, username(50))).rejects.toThrow(/does not have any characteristics/)
-      expect([target._advertiser, target._server]).toEqual([undefined, undefined])
+      await assert.rejects(publish(target, username(50)), { message: /does not have any characteristics/ })
+      assert.deepEqual([target._advertiser, target._server], [undefined, undefined])
     })
 
     it('should raise nothing and ask for no pass of its own at a second publish of an unchanged accessory', async () => {
@@ -2112,9 +2149,9 @@ describe('Accessory', () => {
       const lastRun = target._accessoryInfo!.getConfigVersion()
       await publish(target, name)
 
-      expect(target._accessoryInfo!.getConfigVersion()).toBe(lastRun)
+      assert.equal(target._accessoryInfo!.getConfigVersion(), lastRun)
       // @ts-expect-error: private access
-      expect(target.configurationChangeDebounceTimeout).toBeUndefined()
+      assert.equal(target.configurationChangeDebounceTimeout, undefined)
     })
 
     it('should raise the number where another version of HAP-NodeJS stored the record', async () => {
@@ -2128,26 +2165,26 @@ describe('Accessory', () => {
       await HAPStorage.storage().setItem(key, { ...stored, lastFirmwareVersion: '0.0.1' })
       await publish(target, name)
 
-      expect(target._accessoryInfo!.getConfigVersion()).toBe(stored.configVersion + 1)
+      assert.equal(target._accessoryInfo!.getConfigVersion(), stored.configVersion + 1)
     })
 
     describe('a configuration change that is still pending at destroy', () => {
       // an advertiser whose goodbye takes longer than the one second the configuration update waits
-      function publishedWithSlowAdvertiser(): { updateAdvertisement: Mock } {
+      function publishedWithSlowAdvertiser(): { updateAdvertisement: AnyMock } {
         // made after the timers were faked: the constructor already queues the first configuration update
         accessory = new Accessory(TEST_DISPLAY_NAME, TEST_UUID)
         fakeTime.advance(1500)
 
         const advertiser = {
-          updateAdvertisement: vi.fn(),
-          destroy: vi.fn(() => new Promise<void>(resolve => setTimeout(resolve, 5000))),
+          updateAdvertisement: mock.fn(),
+          destroy: mock.fn(() => new Promise<void>(resolve => setTimeout(resolve, 5000))),
         }
         const internals = accessory as any
         internals._accessoryInfo = accessoryInfoUnpaired
         internals._identifierCache = new IdentifierCache(serverUsername)
         internals._advertiser = advertiser
         internals._server = {
-          destroy: vi.fn(),
+          destroy: mock.fn(),
         }
         return advertiser
       }
@@ -2163,8 +2200,8 @@ describe('Accessory', () => {
         accessory.addService(Service.Switch)
         const destroyed = accessory.destroy()
 
-        expect(() => fakeTime.advance(1500)).not.toThrow()
-        expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
+        assert.doesNotThrow(() => fakeTime.advance(1500))
+        assert.equal(advertiser.updateAdvertisement.mock.callCount(), 0)
 
         await fakeTime.advanceAsync(5000)
         await destroyed
@@ -2177,8 +2214,8 @@ describe('Accessory', () => {
         const destroyed = accessory.destroy()
         accessory.addService(Service.Switch)
 
-        expect(() => fakeTime.advance(1500)).not.toThrow()
-        expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
+        assert.doesNotThrow(() => fakeTime.advance(1500))
+        assert.equal(advertiser.updateAdvertisement.mock.callCount(), 0)
 
         await fakeTime.advanceAsync(5000)
         await destroyed
@@ -2189,8 +2226,8 @@ describe('Accessory', () => {
       let name: string
       let target: Accessory
       let ending: Deferred
-      let end: MockInstance
-      let updateAdvertisement: MockInstance
+      let end: AnyMock
+      let updateAdvertisement: AnyMock
 
       // A published accessory whose advertisement ends only once the row settles its end, its advertiser refusing an update as one that is ending does.
       beforeEach(async () => {
@@ -2198,8 +2235,9 @@ describe('Accessory', () => {
         target = new Accessory('Unpublished', uuid.generate('an advertisement that takes its time to end'))
         await publish(target, name)
         ending = deferred()
-        end = vi.spyOn(target._advertiser!, 'destroy').mockReturnValue(ending.promise)
-        updateAdvertisement = vi.spyOn(target._advertiser!, 'updateAdvertisement').mockImplementation(() => {
+        const { promise } = ending
+        end = mock.method(target._advertiser!, 'destroy', () => promise)
+        updateAdvertisement = mock.method(target._advertiser!, 'updateAdvertisement', () => {
           throw new Error('Cannot update destroyed service!')
         })
       })
@@ -2207,7 +2245,7 @@ describe('Accessory', () => {
       afterEach(() => {
         ending.resolve()
         fakeTime.uninstall()
-        vi.restoreAllMocks()
+        mock.reset()
       })
 
       // Settles once the records are saved and every call that waits for nothing else has settled.
@@ -2217,18 +2255,18 @@ describe('Accessory', () => {
       }
 
       it('should end it once and settle with that end, the accessory left with no advertiser', async () => {
-        const settled = vi.fn()
+        const settled = mock.fn()
         const unpublishing = target.unpublish().then(settled)
         await recordsSaved()
 
-        expect(end).toHaveBeenCalledOnce()
-        expect(settled).not.toHaveBeenCalled()
+        assert.equal(end.mock.callCount(), 1)
+        assert.equal(settled.mock.callCount(), 0)
 
         ending.resolve()
         await unpublishing
 
-        expect(end).toHaveBeenCalledOnce()
-        expect(target._advertiser).toBeUndefined()
+        assert.equal(end.mock.callCount(), 1)
+        assert.equal(target._advertiser, undefined)
       })
 
       it('should leave a publish begun meanwhile the advertiser it made, and announce a later change on it', async () => {
@@ -2240,22 +2278,22 @@ describe('Accessory', () => {
         const unpublishing = target.unpublish()
         await publish(target, name)
         const own = target._advertiser
-        const ownEnd = vi.spyOn(own!, 'destroy')
+        const ownEnd = mock.method(own!, 'destroy')
 
         ending.resolve()
         await unpublishing
 
-        expect(own).toBeInstanceOf(BonjourHAPAdvertiser)
-        expect(own).not.toBe(ended)
-        expect(target._advertiser).toBe(own)
-        expect(ownEnd).not.toHaveBeenCalled()
+        assert.ok(own instanceof BonjourHAPAdvertiser)
+        assert.notEqual(own, ended)
+        assert.equal(target._advertiser, own)
+        assert.equal(ownEnd.mock.callCount(), 0)
 
-        const announced = vi.spyOn(own!, 'updateAdvertisement')
+        const announced = mock.method(own!, 'updateAdvertisement')
         target.addService(Service.MotionSensor, 'Motion')
         fakeTime.advance(1000)
 
-        expect(announced).toHaveBeenCalledOnce()
-        expect(updateAdvertisement).not.toHaveBeenCalled()
+        assert.equal(announced.mock.callCount(), 1)
+        assert.equal(updateAdvertisement.mock.callCount(), 0)
       })
 
       for (const call of ['destroy', 'unpublish'] as const) {
@@ -2264,7 +2302,7 @@ describe('Accessory', () => {
             fake: ['setTimeout'],
           })
 
-          const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+          const error = mock.method(console, 'error', () => undefined)
           const record = target._accessoryInfo!
           const configVersion = record.getConfigVersion()
           const made = target[call]()
@@ -2272,11 +2310,11 @@ describe('Accessory', () => {
 
           fakeTime.advance(1000)
 
-          expect(updateAdvertisement).not.toHaveBeenCalled()
-          expect(error).not.toHaveBeenCalled()
-          expect(record.getConfigVersion()).toBe(configVersion)
+          assert.equal(updateAdvertisement.mock.callCount(), 0)
+          assert.equal(error.mock.callCount(), 0)
+          assert.equal(record.getConfigVersion(), configVersion)
           // a pass that reads the configuration assigns an ID to what was added since the last one
-          expect(added.iid).toBeNull()
+          assert.equal(added.iid, null)
 
           ending.resolve()
           await made
@@ -2285,19 +2323,19 @@ describe('Accessory', () => {
 
       for (const call of ['destroy', 'unpublish'] as const) {
         it(`should settle a call of ${call} made meanwhile before that end`, async () => {
-          const first = vi.fn()
-          const second = vi.fn()
+          const first = mock.fn()
+          const second = mock.fn()
           const unpublishing = target.unpublish().then(first)
           const made = target[call]().then(second)
           await recordsSaved()
 
-          expect(second).toHaveBeenCalledOnce()
-          expect(first).not.toHaveBeenCalled()
+          assert.equal(second.mock.callCount(), 1)
+          assert.equal(first.mock.callCount(), 0)
 
           ending.resolve()
           await Promise.all([made, unpublishing])
 
-          expect(end).toHaveBeenCalledOnce()
+          assert.equal(end.mock.callCount(), 1)
         })
       }
 
@@ -2305,9 +2343,9 @@ describe('Accessory', () => {
         const failure = new Error('The goodbye could not be sent.')
         ending.reject(failure)
 
-        await expect(target.unpublish()).rejects.toBe(failure)
-        await expect(target.unpublish()).resolves.toBeUndefined()
-        expect(end).toHaveBeenCalledOnce()
+        await assert.rejects(target.unpublish(), (reason: unknown) => reason === failure)
+        assert.equal(await target.unpublish(), undefined)
+        assert.equal(end.mock.callCount(), 1)
       })
     })
 
@@ -2323,8 +2361,8 @@ describe('Accessory', () => {
         bridge.addBridgedAccessory(light)
         await publish(bridge, username(54))
         fakeTime.advance(1000)
-        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-        const updateAdvertisement = vi.spyOn(bridge._advertiser!, 'updateAdvertisement')
+        const error = mock.method(console, 'error', () => undefined)
+        const updateAdvertisement = mock.method(bridge._advertiser!, 'updateAdvertisement')
         const record = bridge._accessoryInfo!
         const configVersion = record.getConfigVersion()
         let made: Promise<void> | undefined
@@ -2337,14 +2375,14 @@ describe('Accessory', () => {
           bridge.addService(Service.MotionSensor, 'Motion')
           fakeTime.advance(1000)
 
-          expect(made).toBeDefined()
-          expect(updateAdvertisement).not.toHaveBeenCalled()
-          expect(record.getConfigVersion()).toBe(configVersion)
-          expect(error.mock.calls.filter(([line]) => String(line).includes('was not announced'))).toEqual([])
+          assert.notEqual(made, undefined)
+          assert.equal(updateAdvertisement.mock.callCount(), 0)
+          assert.equal(record.getConfigVersion(), configVersion)
+          assert.deepEqual(callArguments(error).filter(([line]) => String(line).includes('was not announced')), [])
 
           await made
         } finally {
-          error.mockRestore()
+          error.mock.restore()
           fakeTime.uninstall()
         }
       })
@@ -2360,7 +2398,7 @@ describe('Accessory', () => {
       let switchService: Service
 
       const subscribe = async (target: Accessory, characteristic: Characteristic) => {
-        const done = vi.fn()
+        const done = mock.fn()
         // @ts-expect-error: private access
         bridge.handleSetCharacteristics(client, {
           characteristics: [
@@ -2368,7 +2406,7 @@ describe('Accessory', () => {
           ],
         }, done)
         await fakeTime.advanceAsync(0)
-        expect(done).toHaveBeenCalled()
+        assert.ok(done.mock.callCount() > 0)
       }
 
       beforeEach(() => {
@@ -2394,8 +2432,8 @@ describe('Accessory', () => {
         internals._accessoryInfo = accessoryInfoUnpaired
         internals._identifierCache = new IdentifierCache(serverUsername)
         internals._advertiser = {
-          updateAdvertisement: vi.fn(),
-          destroy: vi.fn(),
+          updateAdvertisement: mock.fn(),
+          destroy: mock.fn(),
         }
         internals._server = server
         bridge._assignIDs(bridge._identifierCache!)
@@ -2409,17 +2447,17 @@ describe('Accessory', () => {
       })
 
       it('drops the registration for a removed service and tells its characteristic nobody listens anymore', async () => {
-        const unsubscribed = vi.fn()
+        const unsubscribed = mock.fn()
         on.on(CharacteristicEventTypes.UNSUBSCRIBE, unsubscribed)
         await subscribe(accessory, on)
         await subscribe(accessory, lightOn)
-        expect([...registeredEvents]).toEqual([`${accessory.aid}.${on.iid}`, `${accessory.aid}.${lightOn.iid}`])
+        assert.deepEqual([...registeredEvents], [`${accessory.aid}.${on.iid}`, `${accessory.aid}.${lightOn.iid}`])
 
         accessory.removeService(switchService)
         fakeTime.advance(1500) // the configuration update
 
-        expect([...registeredEvents]).toEqual([`${accessory.aid}.${lightOn.iid}`]) // the others are untouched
-        expect(unsubscribed).toHaveBeenCalledTimes(1)
+        assert.deepEqual([...registeredEvents], [`${accessory.aid}.${lightOn.iid}`]) // the others are untouched
+        assert.equal(unsubscribed.mock.callCount(), 1)
       })
 
       it('drops the registration for a removed characteristic', async () => {
@@ -2428,11 +2466,11 @@ describe('Accessory', () => {
         switchService.removeCharacteristic(on)
         fakeTime.advance(1500) // the configuration update
 
-        expect(registeredEvents.size).toBe(0)
+        assert.equal(registeredEvents.size, 0)
       })
 
       it('keeps the registration for a service which is removed and added back with the same ids', async () => {
-        const unsubscribed = vi.fn()
+        const unsubscribed = mock.fn()
         on.on(CharacteristicEventTypes.UNSUBSCRIBE, unsubscribed)
         await subscribe(accessory, on)
 
@@ -2440,8 +2478,8 @@ describe('Accessory', () => {
         accessory.addService(switchService)
         fakeTime.advance(1500) // the configuration update
 
-        expect([...registeredEvents]).toEqual([`${accessory.aid}.${on.iid}`])
-        expect(unsubscribed).not.toHaveBeenCalled()
+        assert.deepEqual([...registeredEvents], [`${accessory.aid}.${on.iid}`])
+        assert.equal(unsubscribed.mock.callCount(), 0)
       })
 
       it('keeps the registration while unused ids are not purged, as the service can come back under the same ids', async () => {
@@ -2451,12 +2489,12 @@ describe('Accessory', () => {
 
         accessory.removeService(switchService)
         fakeTime.advance(1500) // the configuration update
-        expect([...registeredEvents]).toEqual([`${accessory.aid}.${iid}`])
+        assert.deepEqual([...registeredEvents], [`${accessory.aid}.${iid}`])
 
         const back = accessory.addService(Service.Switch, 'Switch').getCharacteristic(Characteristic.On)
         fakeTime.advance(1500)
-        expect(back.iid).toBe(iid)
-        expect([...registeredEvents]).toEqual([`${accessory.aid}.${iid}`])
+        assert.equal(back.iid, iid)
+        assert.deepEqual([...registeredEvents], [`${accessory.aid}.${iid}`])
       })
     })
 
@@ -2466,12 +2504,12 @@ describe('Accessory', () => {
       bridgedAccessory.addService(Service.Switch)
       bridge.addBridgedAccessory(bridgedAccessory)
 
-      const validateSpy = vi.spyOn(bridgedAccessory, 'validateAccessory')
+      const validateSpy = mock.method(bridgedAccessory as unknown as PrivateMethods, 'validateAccessory')
       // @ts-expect-error: private access
       bridge.validateAccessory(true)
 
-      expect(validateSpy).toHaveBeenCalledTimes(1)
-      validateSpy.mockRestore()
+      assert.equal(validateSpy.mock.callCount(), 1)
+      validateSpy.mock.restore()
     })
 
     describe('quarantine of bridged accessories with invalid characteristic permissions', () => {
@@ -2480,19 +2518,19 @@ describe('Accessory', () => {
       let offendingAccessory: Accessory
       let offendingService: Service
       let offendingCharacteristic: Characteristic
-      let warningHandler: Mock
-      let consoleErrorSpy: MockInstance
-      let enqueueSpy: MockInstance
+      let warningHandler: AnyMock
+      let consoleErrorSpy: AnyMock
+      let enqueueSpy: AnyMock
 
       // Serves the /accessories route the way a controller would and reports the aids that came back, which is everything HomeKit gets to see.
       const servedAids = async (): Promise<number[]> => {
-        callback.mockReset()
+        resetCallback()
 
         // @ts-expect-error: private access
         bridge.handleAccessories(connection, callback)
         await callbackPromise
 
-        const response = callback.mock.calls[0][1] as AccessoriesResponse
+        const response = callback.mock.calls[0].arguments[1] as AccessoriesResponse
         return response.accessories.map(served => served.aid)
       }
 
@@ -2514,16 +2552,16 @@ describe('Accessory', () => {
         bridge.addBridgedAccessories([validAccessory, offendingAccessory])
         bridge._identifierCache = new IdentifierCache(serverUsername)
 
-        warningHandler = vi.fn()
+        warningHandler = mock.fn()
         offendingAccessory.on(AccessoryEventTypes.CHARACTERISTIC_WARNING, warningHandler)
 
-        consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-        enqueueSpy = vi.spyOn(bridge, 'enqueueConfigurationUpdate')
+        consoleErrorSpy = mock.method(console, 'error', () => {})
+        enqueueSpy = mock.method(bridge as unknown as PrivateMethods, 'enqueueConfigurationUpdate')
       })
 
       afterEach(() => {
-        consoleErrorSpy.mockRestore()
-        enqueueSpy.mockRestore()
+        consoleErrorSpy.mock.restore()
+        enqueueSpy.mock.restore()
       })
 
       it('serves the bridge and its valid accessories only, attributing the fault once', async () => {
@@ -2531,54 +2569,54 @@ describe('Accessory', () => {
 
         const aids = await servedAids()
 
-        expect(aids).toEqual([bridge.aid, validAccessory.aid])
-        expect(aids).not.toContain(offendingAccessory.aid)
+        assert.deepEqual(aids, [bridge.aid, validAccessory.aid])
+        assert.ok(!aids.includes(offendingAccessory.aid!))
 
         // the exclusion is presentation-level: the accessory is still bridged, and only what we serve changed
-        expect(bridge.bridgedAccessories).toContain(offendingAccessory)
-        expect(offendingAccessory.bridged).toBe(true)
-        expect(offendingAccessory.bridge).toBe(bridge)
+        assert.ok(bridge.bridgedAccessories.includes(offendingAccessory))
+        assert.equal(offendingAccessory.bridged, true)
+        assert.equal(offendingAccessory.bridge, bridge)
 
-        expect(warningHandler).toHaveBeenCalledTimes(1)
-        expect(warningHandler).toHaveBeenCalledWith(expect.objectContaining({
-          characteristic: offendingCharacteristic,
-          type: CharacteristicWarningType.ERROR_MESSAGE,
-          message: expect.stringMatching(/Invalid Accessory.*excluded from the accessory database.*Switch.*On.*contains invalid permissions/),
-        }))
+        assert.equal(warningHandler.mock.callCount(), 1)
+
+        const warning = onlyArgument(warningHandler)
+        assert.equal(warning.characteristic, offendingCharacteristic)
+        assert.equal(warning.type, CharacteristicWarningType.ERROR_MESSAGE)
+        assert.match(warning.message, /Invalid Accessory.*excluded from the accessory database.*Switch.*On.*contains invalid permissions/)
       })
 
       it('excludes an accessory whose permissions are corrupted after it was already served', async () => {
-        expect(await servedAids()).toEqual([bridge.aid, validAccessory.aid, offendingAccessory.aid])
+        assert.deepEqual(await servedAids(), [bridge.aid, validAccessory.aid, offendingAccessory.aid])
 
         corruptPermissions()
 
-        expect(await servedAids()).toEqual([bridge.aid, validAccessory.aid])
+        assert.deepEqual(await servedAids(), [bridge.aid, validAccessory.aid])
       })
 
       it('serves the accessory again once its permissions are corrected, under the same aid', async () => {
         corruptPermissions()
-        expect(await servedAids()).not.toContain(offendingAccessory.aid)
+        assert.ok(!(await servedAids()).includes(offendingAccessory.aid!))
 
         const quarantinedAid = offendingAccessory.aid
-        warningHandler.mockClear()
+        warningHandler.mock.resetCalls()
         ;(offendingCharacteristic.props as { perms: unknown }).perms = [Perms.PAIRED_READ, Perms.NOTIFY]
 
-        expect(await servedAids()).toEqual([bridge.aid, validAccessory.aid, offendingAccessory.aid])
-        expect(offendingAccessory.aid).toEqual(quarantinedAid)
-        expect(warningHandler).not.toHaveBeenCalled()
+        assert.deepEqual(await servedAids(), [bridge.aid, validAccessory.aid, offendingAccessory.aid])
+        assert.deepEqual(offendingAccessory.aid, quarantinedAid)
+        assert.equal(warningHandler.mock.callCount(), 0)
       })
 
       it('enqueues a configuration update on entering and on leaving quarantine', async () => {
         await servedAids()
-        enqueueSpy.mockClear()
+        enqueueSpy.mock.resetCalls()
 
         corruptPermissions()
         await servedAids()
-        expect(enqueueSpy).toHaveBeenCalledTimes(1)
+        assert.equal(enqueueSpy.mock.callCount(), 1)
 
         ;(offendingCharacteristic.props as { perms: unknown }).perms = [Perms.PAIRED_READ, Perms.NOTIFY]
         await servedAids()
-        expect(enqueueSpy).toHaveBeenCalledTimes(2)
+        assert.equal(enqueueSpy.mock.callCount(), 2)
       })
 
       it('settles while the accessory stays quarantined, without repeating itself', async () => {
@@ -2588,19 +2626,19 @@ describe('Accessory', () => {
         await servedAids()
         await servedAids()
 
-        expect(warningHandler).toHaveBeenCalledTimes(1)
-        expect(enqueueSpy).toHaveBeenCalledTimes(1)
+        assert.equal(warningHandler.mock.callCount(), 1)
+        assert.equal(enqueueSpy.mock.callCount(), 1)
       })
 
       it('quarantines an accessory whose permissions cannot be JSON-serialized, without failing the request', async () => {
         (offendingCharacteristic.props as { perms: unknown }).perms = [1n]
 
-        expect(await servedAids()).toEqual([bridge.aid, validAccessory.aid])
-        expect(warningHandler).toHaveBeenCalledTimes(1)
+        assert.deepEqual(await servedAids(), [bridge.aid, validAccessory.aid])
+        assert.equal(warningHandler.mock.callCount(), 1)
       })
 
       it('quarantines an accessory carrying a characteristic that was constructed with invalid permissions', async () => {
-        const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+        const consoleWarnSpy = mock.method(console, 'warn', () => {})
 
         const malformedCharacteristic = new Characteristic('Malformed', uuid.generate('characteristic constructed with invalid permissions'), {
           format: Formats.BOOL,
@@ -2608,28 +2646,28 @@ describe('Accessory', () => {
         })
 
         // Construction is where a plugin hands us its own props, and a bare characteristic has nobody subscribed to it, so the console carries the warning.
-        expect(consoleWarnSpy).toHaveBeenCalledTimes(1)
-        expect(consoleWarnSpy.mock.calls[0][0]).toMatch(/Malformed.*contains invalid permissions/)
+        assert.equal(consoleWarnSpy.mock.callCount(), 1)
+        assert.match(consoleWarnSpy.mock.calls[0].arguments[0], /Malformed.*contains invalid permissions/)
 
         offendingService.addCharacteristic(malformedCharacteristic)
 
-        expect(await servedAids()).toEqual([bridge.aid, validAccessory.aid])
-        expect(warningHandler).toHaveBeenCalledTimes(1)
-        expect(warningHandler).toHaveBeenCalledWith(expect.objectContaining({
-          characteristic: malformedCharacteristic,
-          type: CharacteristicWarningType.ERROR_MESSAGE,
-        }))
+        assert.deepEqual(await servedAids(), [bridge.aid, validAccessory.aid])
+        assert.equal(warningHandler.mock.callCount(), 1)
 
-        consoleWarnSpy.mockRestore()
+        const warning = onlyArgument(warningHandler)
+        assert.equal(warning.characteristic, malformedCharacteristic)
+        assert.equal(warning.type, CharacteristicWarningType.ERROR_MESSAGE)
+
+        consoleWarnSpy.mock.restore()
       })
 
       it('answers a read of an excluded accessory like a read of an id which does not exist', async () => {
         const name = offendingService.getCharacteristic(Characteristic.Name)
-        const getHandler = vi.fn(() => 'Secret Name')
+        const getHandler = mock.fn(() => 'Secret Name')
         name.onGet(getHandler)
 
         const read = async (): Promise<CharacteristicsReadResponse> => {
-          callback.mockReset()
+          resetCallback()
           // @ts-expect-error: private access
           bridge.handleGetCharacteristics(connection, {
             ids: [
@@ -2642,31 +2680,35 @@ describe('Accessory', () => {
             includePerms: false,
           }, callback)
           await callbackPromise
-          return callback.mock.calls[0][1]
+          return callback.mock.calls[0].arguments[1]
         }
 
         await servedAids() // assigns the ids
-        expect((await read()).characteristics).toContainEqual({ aid: offendingAccessory.aid, iid: name.iid, value: 'Secret Name' })
-        getHandler.mockClear()
+        assert.ok((await read()).characteristics.some(item => isDeepStrictEqual(item, { aid: offendingAccessory.aid, iid: name.iid, value: 'Secret Name' })))
+        getHandler.mock.resetCalls()
 
         corruptPermissions()
-        expect(await servedAids()).not.toContain(offendingAccessory.aid)
+        assert.ok(!(await servedAids()).includes(offendingAccessory.aid!))
 
         const response = await read()
-        expect(response.characteristics).toContainEqual({ aid: offendingAccessory.aid, iid: name.iid, status: HAPStatus.INVALID_VALUE_IN_REQUEST })
-        expect(getHandler).not.toHaveBeenCalled()
+        assert.ok(response.characteristics.some(item => isDeepStrictEqual(item, {
+          aid: offendingAccessory.aid,
+          iid: name.iid,
+          status: HAPStatus.INVALID_VALUE_IN_REQUEST,
+        })))
+        assert.equal(getHandler.mock.callCount(), 0)
 
         // back in the accessory database, back in reach
         ;(offendingCharacteristic.props as { perms: unknown }).perms = [Perms.PAIRED_READ, Perms.NOTIFY]
-        expect((await read()).characteristics).toContainEqual({ aid: offendingAccessory.aid, iid: name.iid, value: 'Secret Name' })
+        assert.ok((await read()).characteristics.some(item => isDeepStrictEqual(item, { aid: offendingAccessory.aid, iid: name.iid, value: 'Secret Name' })))
       })
 
       it('answers a write or a subscription to an excluded accessory like one for an id which does not exist', async () => {
-        const setHandler = vi.fn()
+        const setHandler = mock.fn()
         offendingCharacteristic.onSet(setHandler)
-        const subscribeHandler = vi.fn()
+        const subscribeHandler = mock.fn()
         offendingCharacteristic.on(CharacteristicEventTypes.SUBSCRIBE, subscribeHandler)
-        const enableEventNotifications = vi.fn()
+        const enableEventNotifications = mock.fn()
         const writer = {
           username: clientUsername0,
           hasEventNotifications: () => false,
@@ -2674,7 +2716,7 @@ describe('Accessory', () => {
         } as unknown as HAPConnection
 
         const write = async (data: { value?: CharacteristicValue, ev?: boolean }): Promise<CharacteristicsWriteResponse> => {
-          callback.mockReset()
+          resetCallback()
           // @ts-expect-error: private access
           bridge.handleSetCharacteristics(writer, {
             characteristics: [
@@ -2682,40 +2724,40 @@ describe('Accessory', () => {
             ],
           }, callback)
           await callbackPromise
-          return callback.mock.calls[0][1]
+          return callback.mock.calls[0].arguments[1]
         }
 
         await servedAids() // assigns the ids
 
         // the fault is on another characteristic, so this one is still well-formed and would take the write
         ;(offendingService.getCharacteristic(Characteristic.Name).props as { perms: unknown }).perms = [null]
-        expect(await servedAids()).not.toContain(offendingAccessory.aid)
+        assert.ok(!(await servedAids()).includes(offendingAccessory.aid!))
 
         const failed = { aid: offendingAccessory.aid, iid: offendingCharacteristic.iid, status: HAPStatus.INVALID_VALUE_IN_REQUEST }
-        expect((await write({ value: true })).characteristics).toEqual([failed])
-        expect(setHandler).not.toHaveBeenCalled()
+        assert.deepEqual((await write({ value: true })).characteristics, [failed])
+        assert.equal(setHandler.mock.callCount(), 0)
 
-        expect((await write({ ev: true })).characteristics).toEqual([failed])
-        expect(enableEventNotifications).not.toHaveBeenCalled()
-        expect(subscribeHandler).not.toHaveBeenCalled()
+        assert.deepEqual((await write({ ev: true })).characteristics, [failed])
+        assert.equal(enableEventNotifications.mock.callCount(), 0)
+        assert.equal(subscribeHandler.mock.callCount(), 0)
       })
 
       it('still ends the subscriptions to an excluded accessory when the connection closes', async () => {
-        const unsubscribeHandler = vi.fn()
+        const unsubscribeHandler = mock.fn()
         offendingCharacteristic.on(CharacteristicEventTypes.UNSUBSCRIBE, unsubscribeHandler)
 
         await servedAids() // assigns the ids
         offendingCharacteristic.subscribe()
         corruptPermissions()
-        expect(await servedAids()).not.toContain(offendingAccessory.aid)
+        assert.ok(!(await servedAids()).includes(offendingAccessory.aid!))
 
         // @ts-expect-error: private access
         bridge.handleHAPConnectionClosed({
           getRegisteredEvents: () => new Set([`${offendingAccessory.aid}.${offendingCharacteristic.iid}`]),
-          clearRegisteredEvents: vi.fn(),
+          clearRegisteredEvents: mock.fn(),
         } as unknown as HAPConnection)
 
-        expect(unsubscribeHandler).toHaveBeenCalledTimes(1)
+        assert.equal(unsubscribeHandler.mock.callCount(), 1)
       })
 
       it('excludes the same accessory from the configuration that determines the configuration number', async () => {
@@ -2725,7 +2767,7 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         const configuration = bridge.internalHAPRepresentation()
 
-        expect(configuration.map(entry => entry.aid)).toEqual(aids)
+        assert.deepEqual(configuration.map(entry => entry.aid), aids)
       })
     })
 
@@ -2748,8 +2790,8 @@ describe('Accessory', () => {
 
         await accessory.publish(publishInfo)
 
-        expect(accessory.displayName.startsWith(TEST_DISPLAY_NAME)).toBe(true)
-        expect(accessory.displayName.length).toEqual(TEST_DISPLAY_NAME.length + 1 + 4) // added hash!
+        assert.equal(accessory.displayName.startsWith(TEST_DISPLAY_NAME), true)
+        assert.deepEqual(accessory.displayName.length, TEST_DISPLAY_NAME.length + 1 + 4) // added hash!
 
         await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
 
@@ -2767,48 +2809,48 @@ describe('Accessory', () => {
         await accessory.publish(publishInfo)
 
         // ensure unification isn't done twice!
-        expect(accessory.displayName).toEqual(displayNameWithIdentifyingMaterial)
+        assert.deepEqual(accessory.displayName, displayNameWithIdentifyingMaterial)
 
         await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
       })
     }
 
     it('leaves the advertiser of the publish info of the caller as it was given', async () => {
-      const warn = vi.spyOn(console, 'error').mockImplementation(() => {})
-      const available = vi.spyOn(AvahiAdvertiser, 'isAvailable').mockResolvedValue(false)
+      const warn = mock.method(console, 'error', () => {})
+      const available = mock.method(AvahiAdvertiser, 'isAvailable', async () => false)
       try {
         accessory.addService(new Service.Switch('My Example Switch'))
 
         const defaulted: PublishInfo = { username: serverUsername, pincode: '000-00-000', category: Categories.SWITCH }
         await accessory.publish(defaulted)
-        expect(accessory._advertiser).toBeInstanceOf(CiaoAdvertiser)
-        expect(defaulted).toEqual({ username: serverUsername, pincode: '000-00-000', category: Categories.SWITCH })
+        assert.ok(accessory._advertiser instanceof CiaoAdvertiser)
+        assert.deepEqual(defaulted, { username: serverUsername, pincode: '000-00-000', category: Categories.SWITCH })
         await accessory.unpublish()
 
         // avahi is not available, so ciao is used instead: the caller still asked for avahi
         const fallback: PublishInfo = { ...defaulted, advertiser: MDNSAdvertiser.AVAHI }
         await accessory.publish(fallback)
-        expect(accessory._advertiser).toBeInstanceOf(CiaoAdvertiser)
-        expect(fallback.advertiser).toBe(MDNSAdvertiser.AVAHI)
+        assert.ok(accessory._advertiser instanceof CiaoAdvertiser)
+        assert.equal(fallback.advertiser, MDNSAdvertiser.AVAHI)
       } finally {
-        available.mockRestore()
-        warn.mockRestore()
+        available.mock.restore()
+        warn.mock.restore()
       }
     })
 
     describe('an unpublish or destroy while publish checks the advertiser', () => {
       let release: (available: boolean) => void
-      let available: MockInstance
+      let available: AnyMock
 
       beforeEach(() => {
-        available = vi.spyOn(AvahiAdvertiser, 'isAvailable').mockImplementation(() => new Promise((resolve) => {
+        available = mock.method(AvahiAdvertiser, 'isAvailable', () => new Promise((resolve) => {
           release = resolve
         }))
         accessory.addService(new Service.Switch('My Example Switch'))
       })
 
       afterEach(() => {
-        available.mockRestore()
+        available.mock.restore()
       })
 
       const publishInfo = (): PublishInfo => ({
@@ -2823,9 +2865,9 @@ describe('Accessory', () => {
         await accessory.unpublish()
         release(false) // unavailable: without the check, publish would go on with ciao
 
-        await expect(publishing).resolves.toBeUndefined()
-        expect(accessory._server).toBeUndefined()
-        expect(accessory._advertiser).toBeUndefined()
+        assert.equal(await publishing, undefined)
+        assert.equal(accessory._server, undefined)
+        assert.equal(accessory._advertiser, undefined)
       })
 
       it('rejects the publish with a clear message after a destroy', async () => {
@@ -2833,9 +2875,9 @@ describe('Accessory', () => {
         await accessory.destroy()
         release(false) // unavailable: without the check, publish would go on with ciao
 
-        await expect(publishing).rejects.toThrow('The accessory was destroyed while it was being published')
-        expect(accessory._server).toBeUndefined()
-        expect(accessory._advertiser).toBeUndefined()
+        await assert.rejects(publishing, (error: Error) => error.message.includes('The accessory was destroyed while it was being published'))
+        assert.equal(accessory._server, undefined)
+        assert.equal(accessory._advertiser, undefined)
       })
     })
 
@@ -2852,22 +2894,22 @@ describe('Accessory', () => {
 
       await accessory.publish(publishInfo)
 
-      expect(accessory.displayName.startsWith(TEST_DISPLAY_NAME)).toBe(true)
-      expect(accessory.displayName.length).toEqual(TEST_DISPLAY_NAME.length + 1 + 4) // added hash!
+      assert.equal(accessory.displayName.startsWith(TEST_DISPLAY_NAME), true)
+      assert.deepEqual(accessory.displayName.length, TEST_DISPLAY_NAME.length + 1 + 4) // added hash!
 
       await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
     })
   })
 
   describe('accessory and Service naming checks', () => {
-    let consoleWarnSpy: MockInstance
+    let consoleWarnSpy: AnyMock
 
     beforeEach(() => {
-      consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      consoleWarnSpy = mock.method(console, 'warn', () => {})
     })
 
     afterEach(() => {
-      consoleWarnSpy.mockRestore()
+      consoleWarnSpy.mock.restore()
     })
 
     it('accessory Name ending with !', async () => {
@@ -2881,9 +2923,9 @@ describe('Accessory', () => {
       }
 
       await accessoryBadName.publish(publishInfo)
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(1)
+      assert.equal(consoleWarnSpy.mock.callCount(), 1)
 
-      expect(consoleWarnSpy).toHaveBeenCalledWith('HAP-NodeJS WARNING: The accessory \'Bad Name!\' has an invalid \'Name\' characteristic (\'Bad Name!\'). Please ensure the name starts and ends with a letter or number. Only letters, numbers, spaces, apostrophes, and common punctuation are supported. Avoid emojis or unsupported symbols. This may prevent the accessory from being added in the Home App or cause unresponsiveness.')
+      assert.ok(callArguments(consoleWarnSpy).some(given => isDeepStrictEqual(given, ['HAP-NodeJS WARNING: The accessory \'Bad Name!\' has an invalid \'Name\' characteristic (\'Bad Name!\'). Please ensure the name starts and ends with a letter or number. Only letters, numbers, spaces, apostrophes, and common punctuation are supported. Avoid emojis or unsupported symbols. This may prevent the accessory from being added in the Home App or cause unresponsiveness.'])))
 
       await awaitEventOnce(accessoryBadName, AccessoryEventTypes.ADVERTISED)
       await accessoryBadName?.unpublish()
@@ -2901,7 +2943,7 @@ describe('Accessory', () => {
       }
 
       await accessoryBadName.publish(publishInfo)
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(0)
+      assert.equal(consoleWarnSpy.mock.callCount(), 0)
 
       await awaitEventOnce(accessoryBadName, AccessoryEventTypes.ADVERTISED)
       await accessoryBadName?.unpublish()
@@ -2919,7 +2961,7 @@ describe('Accessory', () => {
       }
 
       await accessoryBadName.publish(publishInfo)
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(0)
+      assert.equal(consoleWarnSpy.mock.callCount(), 0)
 
       await awaitEventOnce(accessoryBadName, AccessoryEventTypes.ADVERTISED)
       await accessoryBadName?.unpublish()
@@ -2937,9 +2979,9 @@ describe('Accessory', () => {
       }
 
       await accessoryBadName.publish(publishInfo)
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(2)
+      assert.equal(consoleWarnSpy.mock.callCount(), 2)
 
-      expect(consoleWarnSpy).toHaveBeenCalledWith('HAP-NodeJS WARNING: The accessory \'\'Bad Name\' has an invalid \'Name\' characteristic (\'\'Bad Name\'). Please ensure the name starts and ends with a letter or number. Only letters, numbers, spaces, apostrophes, and common punctuation are supported. Avoid emojis or unsupported symbols. This may prevent the accessory from being added in the Home App or cause unresponsiveness.')
+      assert.ok(callArguments(consoleWarnSpy).some(given => isDeepStrictEqual(given, ['HAP-NodeJS WARNING: The accessory \'\'Bad Name\' has an invalid \'Name\' characteristic (\'\'Bad Name\'). Please ensure the name starts and ends with a letter or number. Only letters, numbers, spaces, apostrophes, and common punctuation are supported. Avoid emojis or unsupported symbols. This may prevent the accessory from being added in the Home App or cause unresponsiveness.'])))
 
       await awaitEventOnce(accessoryBadName, AccessoryEventTypes.ADVERTISED)
       await accessoryBadName?.unpublish()
@@ -2959,7 +3001,7 @@ describe('Accessory', () => {
       }
 
       await accessoryBadName.publish(publishInfo)
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(0)
+      assert.equal(consoleWarnSpy.mock.callCount(), 0)
 
       await awaitEventOnce(accessoryBadName, AccessoryEventTypes.ADVERTISED)
       await accessoryBadName?.unpublish()
@@ -2979,9 +3021,9 @@ describe('Accessory', () => {
       }
 
       await accessoryBadName.publish(publishInfo)
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(1)
+      assert.equal(consoleWarnSpy.mock.callCount(), 1)
 
-      expect(consoleWarnSpy).toHaveBeenCalledWith('HAP-NodeJS WARNING: The accessory \'My Bad Switch!\' has an invalid \'Name\' characteristic (\'My Bad Switch!\'). Please ensure the name starts and ends with a letter or number. Only letters, numbers, spaces, apostrophes, and common punctuation are supported. Avoid emojis or unsupported symbols. This may prevent the accessory from being added in the Home App or cause unresponsiveness.')
+      assert.ok(callArguments(consoleWarnSpy).some(given => isDeepStrictEqual(given, ['HAP-NodeJS WARNING: The accessory \'My Bad Switch!\' has an invalid \'Name\' characteristic (\'My Bad Switch!\'). Please ensure the name starts and ends with a letter or number. Only letters, numbers, spaces, apostrophes, and common punctuation are supported. Avoid emojis or unsupported symbols. This may prevent the accessory from being added in the Home App or cause unresponsiveness.'])))
 
       await awaitEventOnce(accessoryBadName, AccessoryEventTypes.ADVERTISED)
       await accessoryBadName?.unpublish()
@@ -3001,7 +3043,7 @@ describe('Accessory', () => {
       }
 
       await accessoryBadName.publish(publishInfo)
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(0)
+      assert.equal(consoleWarnSpy.mock.callCount(), 0)
 
       await awaitEventOnce(accessoryBadName, AccessoryEventTypes.ADVERTISED)
       await accessoryBadName?.unpublish()
@@ -3021,9 +3063,9 @@ describe('Accessory', () => {
       }
 
       await accessoryBadName.publish(publishInfo)
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(1)
+      assert.equal(consoleWarnSpy.mock.callCount(), 1)
 
-      expect(consoleWarnSpy).toHaveBeenCalledWith('HAP-NodeJS WARNING: The accessory \'My Bad Switch\'\' has an invalid \'Name\' characteristic (\'My Bad Switch\'\'). Please ensure the name starts and ends with a letter or number. Only letters, numbers, spaces, apostrophes, and common punctuation are supported. Avoid emojis or unsupported symbols. This may prevent the accessory from being added in the Home App or cause unresponsiveness.')
+      assert.ok(callArguments(consoleWarnSpy).some(given => isDeepStrictEqual(given, ['HAP-NodeJS WARNING: The accessory \'My Bad Switch\'\' has an invalid \'Name\' characteristic (\'My Bad Switch\'\'). Please ensure the name starts and ends with a letter or number. Only letters, numbers, spaces, apostrophes, and common punctuation are supported. Avoid emojis or unsupported symbols. This may prevent the accessory from being added in the Home App or cause unresponsiveness.'])))
 
       await awaitEventOnce(accessoryBadName, AccessoryEventTypes.ADVERTISED)
       await accessoryBadName?.unpublish()
@@ -3043,9 +3085,9 @@ describe('Accessory', () => {
       }
 
       await accessoryBadName.publish(publishInfo)
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(1)
+      assert.equal(consoleWarnSpy.mock.callCount(), 1)
 
-      expect(consoleWarnSpy).toHaveBeenCalledWith('HAP-NodeJS WARNING: The accessory \'\'My Bad Switch\' has an invalid \'Name\' characteristic (\'\'My Bad Switch\'). Please ensure the name starts and ends with a letter or number. Only letters, numbers, spaces, apostrophes, and common punctuation are supported. Avoid emojis or unsupported symbols. This may prevent the accessory from being added in the Home App or cause unresponsiveness.')
+      assert.ok(callArguments(consoleWarnSpy).some(given => isDeepStrictEqual(given, ['HAP-NodeJS WARNING: The accessory \'\'My Bad Switch\' has an invalid \'Name\' characteristic (\'\'My Bad Switch\'). Please ensure the name starts and ends with a letter or number. Only letters, numbers, spaces, apostrophes, and common punctuation are supported. Avoid emojis or unsupported symbols. This may prevent the accessory from being added in the Home App or cause unresponsiveness.'])))
 
       await awaitEventOnce(accessoryBadName, AccessoryEventTypes.ADVERTISED)
       await accessoryBadName?.unpublish()
@@ -3073,7 +3115,7 @@ describe('Accessory', () => {
       switchService.getCharacteristic(Characteristic.ConfiguredName).updateValue('Leave Home + 1')
       switchService.getCharacteristic(Characteristic.ConfiguredName).updateValue('\'Bad Name')
 
-      expect(consoleWarnSpy).not.toHaveBeenCalled()
+      assert.equal(consoleWarnSpy.mock.callCount(), 0)
 
       await awaitEventOnce(accessoryConfiguredName, AccessoryEventTypes.ADVERTISED)
       await accessoryConfiguredName?.unpublish()
@@ -3090,24 +3132,26 @@ describe('Accessory', () => {
 
     it('handleInitialPairSetupFinished', async () => {
       const advertiser = new BonjourHAPAdvertiser(accessoryInfoUnpaired)
-      advertiser.updateAdvertisement = vi.fn()
+      const updateAdvertisement = mock.fn()
+      advertiser.updateAdvertisement = updateAdvertisement
       accessory._advertiser = advertiser
 
-      accessoryInfoUnpaired.addPairedClient = vi.fn()
+      const addPairedClient = mock.fn()
+      accessoryInfoUnpaired.addPairedClient = addPairedClient
       accessory._accessoryInfo = accessoryInfoUnpaired
 
       const publicKey = crypto.randomBytes(32)
-      const callback = vi.fn()
+      const callback = mock.fn()
       // @ts-expect-error: private access
       accessory.handleInitialPairSetupFinished(clientUsername0, publicKey, callback)
       await settle()
 
-      expect(accessoryInfoUnpaired.addPairedClient).toHaveBeenCalledTimes(1)
-      expect(accessoryInfoUnpaired.addPairedClient).toHaveBeenCalledWith(clientUsername0, publicKey, PermissionTypes.ADMIN)
+      assert.equal(addPairedClient.mock.callCount(), 1)
+      assert.ok(callArguments(addPairedClient).some(given => isDeepStrictEqual(given, [clientUsername0, publicKey, PermissionTypes.ADMIN])))
 
-      expect(saveMock).toHaveBeenCalledTimes(1)
+      assert.equal(saveMock.mock.callCount(), 1)
 
-      expect(advertiser.updateAdvertisement).toHaveBeenCalledTimes(1)
+      assert.equal(updateAdvertisement.mock.callCount(), 1)
 
       await advertiser.destroy()
     })
@@ -3117,7 +3161,7 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.USER, callback)
         await settle()
-        expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNAVAILABLE)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [TLVErrorCode.UNAVAILABLE])))
       })
 
       it('missing admin permissions', async () => {
@@ -3125,7 +3169,7 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.USER, callback)
         await settle()
-        expect(callback).toHaveBeenCalledWith(TLVErrorCode.AUTHENTICATION)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [TLVErrorCode.AUTHENTICATION])))
       })
 
       for (const type of [PermissionTypes.USER, PermissionTypes.ADMIN]) {
@@ -3135,20 +3179,19 @@ describe('Accessory', () => {
           // @ts-expect-error: private access
           accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, type, callback)
           await settle()
-          expect(callback).toHaveBeenCalledWith(0)
+          assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [0])))
 
           const expectedPairings: PairingInformation[] = [
             defaultPairingInfo,
             { username: clientUsername1, publicKey: clientPublicKey1, permission: type },
           ]
-          expect(accessoryInfoPaired.listPairings()).toEqual(expectedPairings)
+          assert.deepEqual(accessoryInfoPaired.listPairings(), expectedPairings)
 
-          expect(accessoryInfoPaired.pairedAdminClients)
-            .toEqual(type === PermissionTypes.ADMIN
-              ? 2
-              : 1)
+          assert.deepEqual(accessoryInfoPaired.pairedAdminClients, type === PermissionTypes.ADMIN
+            ? 2
+            : 1)
 
-          expect(saveMock).toHaveBeenCalledTimes(1)
+          assert.equal(saveMock.mock.callCount(), 1)
         })
       }
 
@@ -3161,28 +3204,26 @@ describe('Accessory', () => {
         it('update pairing: %p', async () => {
           accessory._accessoryInfo = accessoryInfoPaired
           accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, type.previous)
-          expect(accessoryInfoPaired.pairedAdminClients)
-            .toEqual(type.previous === PermissionTypes.ADMIN
-              ? 2
-              : 1)
+          assert.deepEqual(accessoryInfoPaired.pairedAdminClients, type.previous === PermissionTypes.ADMIN
+            ? 2
+            : 1)
 
           // @ts-expect-error: private access
           accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, type.update, callback)
           await settle()
-          expect(callback).toHaveBeenCalledWith(0)
+          assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [0])))
 
           const expectedPairings: PairingInformation[] = [
             defaultPairingInfo,
             { username: clientUsername1, publicKey: clientPublicKey1, permission: type.update },
           ]
-          expect(accessoryInfoPaired.listPairings()).toEqual(expectedPairings)
+          assert.deepEqual(accessoryInfoPaired.listPairings(), expectedPairings)
 
-          expect(accessoryInfoPaired.pairedAdminClients)
-            .toEqual(type.update === PermissionTypes.ADMIN
-              ? 2
-              : 1)
+          assert.deepEqual(accessoryInfoPaired.pairedAdminClients, type.update === PermissionTypes.ADMIN
+            ? 2
+            : 1)
 
-          expect(saveMock).toHaveBeenCalledTimes(1)
+          assert.equal(saveMock.mock.callCount(), 1)
         })
       }
 
@@ -3193,7 +3234,7 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, crypto.randomBytes(32), PermissionTypes.ADMIN, callback)
         await settle()
-        expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNKNOWN)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [TLVErrorCode.UNKNOWN])))
       })
 
       it('update permission with a public key which only differs in bytes that are not valid UTF-8', async () => {
@@ -3205,17 +3246,19 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, Buffer.alloc(32, 0x81), PermissionTypes.ADMIN, callback)
         await settle()
-        expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNKNOWN)
-        expect(accessoryInfoPaired.pairedClients[clientUsername1].permission).toBe(PermissionTypes.USER)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [TLVErrorCode.UNKNOWN])))
+        assert.equal(accessoryInfoPaired.pairedClients[clientUsername1].permission, PermissionTypes.USER)
       })
     })
 
     describe('handleRemovePairing', () => {
       let storage: typeof EventedHTTPServer.destroyExistingConnectionsAfterUnpair
+      let closed: AnyMock
 
       beforeEach(() => {
         storage = EventedHTTPServer.destroyExistingConnectionsAfterUnpair
-        EventedHTTPServer.destroyExistingConnectionsAfterUnpair = vi.fn()
+        closed = mock.fn()
+        EventedHTTPServer.destroyExistingConnectionsAfterUnpair = closed
       })
 
       afterEach(() => {
@@ -3226,7 +3269,7 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         accessory.handleRemovePairing(connection, clientUsername1, callback)
         await settle()
-        expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNAVAILABLE)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [TLVErrorCode.UNAVAILABLE])))
       })
 
       it('missing admin permissions', async () => {
@@ -3234,7 +3277,7 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         accessory.handleRemovePairing(connection, clientUsername1, callback)
         await settle()
-        expect(callback).toHaveBeenCalledWith(TLVErrorCode.AUTHENTICATION)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [TLVErrorCode.AUTHENTICATION])))
       })
 
       for (const type of [PermissionTypes.ADMIN, PermissionTypes.USER]) {
@@ -3244,20 +3287,18 @@ describe('Accessory', () => {
             : 1
           accessory._accessoryInfo = accessoryInfoPaired
           accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, type)
-          expect(accessoryInfoPaired.pairedAdminClients).toEqual(count)
+          assert.deepEqual(accessoryInfoPaired.pairedAdminClients, count)
 
           // @ts-expect-error: private access
           accessory.handleRemovePairing(connection, clientUsername1, callback)
           await settle()
-          expect(callback).toHaveBeenCalledWith(0)
+          assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [0])))
 
-          expect(accessoryInfoPaired.listPairings())
-            .toEqual([defaultPairingInfo])
-          expect(accessoryInfoPaired.pairedAdminClients).toEqual(1)
+          assert.deepEqual(accessoryInfoPaired.listPairings(), [defaultPairingInfo])
+          assert.deepEqual(accessoryInfoPaired.pairedAdminClients, 1)
 
-          expect(EventedHTTPServer.destroyExistingConnectionsAfterUnpair).toHaveBeenCalledTimes(1)
-          expect(EventedHTTPServer.destroyExistingConnectionsAfterUnpair)
-            .toHaveBeenCalledWith(connection, clientUsername1)
+          assert.equal(closed.mock.callCount(), 1)
+          assert.ok(callArguments(closed).some(given => isDeepStrictEqual(given, [connection, clientUsername1])))
         })
       }
 
@@ -3266,41 +3307,40 @@ describe('Accessory', () => {
         accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, PermissionTypes.USER)
 
         // a mock which just forwards to the normal function call, so that data integrity is ensured
-        const _removePairedClient0Mock = vi.fn()
+        const _removePairedClient0Mock = mock.fn()
         // @ts-expect-error: private access
-        _removePairedClient0Mock.mockImplementation(accessoryInfoPaired._removePairedClient0)
+        _removePairedClient0Mock.mock.mockImplementation(accessoryInfoPaired._removePairedClient0)
         // @ts-expect-error: private access
         accessoryInfoPaired._removePairedClient0 = _removePairedClient0Mock
 
-        expect(accessoryInfoPaired.pairedAdminClients).toEqual(1)
+        assert.deepEqual(accessoryInfoPaired.pairedAdminClients, 1)
 
         // after we removed pairing we also expect that the accessory is advertised as unpaired
         const advertiser = new BonjourHAPAdvertiser(accessoryInfoUnpaired)
-        advertiser.updateAdvertisement = vi.fn()
+        const updateAdvertisement = mock.fn()
+        advertiser.updateAdvertisement = updateAdvertisement
         accessory._advertiser = advertiser
-        const eventMock = vi.fn()
+        const eventMock = mock.fn()
         accessory.on(AccessoryEventTypes.UNPAIRED, eventMock)
 
         // @ts-expect-error: private access
         accessory.handleRemovePairing(connection, clientUsername0, callback)
         await settle()
-        expect(callback).toHaveBeenCalledWith(0)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [0])))
 
-        expect(accessoryInfoPaired.listPairings()).toEqual([])
-        expect(accessoryInfoPaired.pairedAdminClients).toEqual(0)
+        assert.deepEqual(accessoryInfoPaired.listPairings(), [])
+        assert.deepEqual(accessoryInfoPaired.pairedAdminClients, 0)
 
         // verify calls to _removePairedClient0
-        expect(_removePairedClient0Mock).toHaveBeenCalledTimes(2)
-        expect(_removePairedClient0Mock)
-          .toHaveBeenNthCalledWith(1, connection, clientUsername0)
-        expect(_removePairedClient0Mock)
-          .toHaveBeenNthCalledWith(2, connection, clientUsername1) // it shall also remove the user pairing
+        assert.equal(_removePairedClient0Mock.mock.callCount(), 2)
+        assert.deepEqual(_removePairedClient0Mock.mock.calls[0]?.arguments, [connection, clientUsername0])
+        assert.deepEqual(_removePairedClient0Mock.mock.calls[1]?.arguments, [connection, clientUsername1]) // it shall also remove the user pairing
 
-        expect(EventedHTTPServer.destroyExistingConnectionsAfterUnpair).toHaveBeenCalledTimes(2)
+        assert.equal(closed.mock.callCount(), 2)
 
         // verify that accessory is marked as unpaired again
-        expect(advertiser.updateAdvertisement).toHaveBeenCalledTimes(1)
-        expect(eventMock).toHaveBeenCalledTimes(1)
+        assert.equal(updateAdvertisement.mock.callCount(), 1)
+        assert.equal(eventMock.mock.callCount(), 1)
       })
     })
 
@@ -3308,28 +3348,31 @@ describe('Accessory', () => {
       it('unavailable', () => {
         // @ts-expect-error: private access
         accessory.handleListPairings(connection, callback)
-        expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNAVAILABLE)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [TLVErrorCode.UNAVAILABLE])))
       })
 
       it('missing admin permissions', () => {
         accessory._accessoryInfo = accessoryInfoUnpaired
         // @ts-expect-error: private access
         accessory.handleListPairings(connection, callback)
-        expect(callback).toHaveBeenCalledWith(TLVErrorCode.AUTHENTICATION)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [TLVErrorCode.AUTHENTICATION])))
 
         accessory._accessoryInfo = accessoryInfoPaired
         accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, PermissionTypes.USER)
         connection.username = clientUsername1
         // @ts-expect-error: private access
         accessory.handleListPairings(connection, callback)
-        expect(callback).toHaveBeenCalledWith(TLVErrorCode.AUTHENTICATION)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [TLVErrorCode.AUTHENTICATION])))
       })
 
       it('list pairings', () => {
         accessory._accessoryInfo = accessoryInfoPaired
         // @ts-expect-error: private access
         accessory.handleListPairings(connection, callback)
-        expect(callback).toHaveBeenCalledWith(0, [defaultPairingInfo])
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          0,
+          [defaultPairingInfo],
+        ])))
       })
     })
 
@@ -3337,30 +3380,35 @@ describe('Accessory', () => {
       const key = AccessoryInfo.persistKey(serverUsername)
       const thirdUsername = 'AB:CD:EF:00:11:25'
       let info: AccessoryInfo
-      let advertiser: { destroy: Mock, updateAdvertisement: Mock }
-      let paired: Mock
-      let closed: MockInstance
+      let advertiser: { destroy: AnyMock, updateAdvertisement: AnyMock }
+      let paired: AnyMock
+      let closed: AnyMock
+      let warn: AnyMock
 
       // An accessory serving a pairing record of its own, which holds the admin pairing of the controller the connection speaks for.
       beforeEach(async () => {
+        // The making of the accessory asked for a configuration pass a second later, which the unpublish takes off. Where a busy disk makes a row's saves take that
+        // long, the pass would come inside the row, find the advertiser below and no identifier cache, and print an error.
+        await accessory.unpublish()
+
         info = AccessoryInfo.create(serverUsername)
         info.addPairedClient(clientUsername0, clientPublicKey0, PermissionTypes.ADMIN)
         await info.save()
         advertiser = {
-          destroy: vi.fn(async () => undefined),
-          updateAdvertisement: vi.fn(),
+          destroy: mock.fn(async () => undefined),
+          updateAdvertisement: mock.fn(),
         }
         const internals = accessory as any
         internals._accessoryInfo = info
         internals._advertiser = advertiser
-        paired = vi.fn()
+        paired = mock.fn()
         accessory.on(AccessoryEventTypes.PAIRED, paired)
-        closed = vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        closed = mock.method(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair', () => undefined)
+        warn = mock.method(console, 'warn', () => undefined)
       })
 
       afterEach(() => {
-        vi.restoreAllMocks()
+        mock.reset()
       })
 
       // Stores the record a change starts from, with the second controller's pairing beside the admin's where its permission is given, and answers the
@@ -3391,11 +3439,11 @@ describe('Accessory', () => {
         const goodbye = deferred()
         let destroyed = false
 
-        advertiser.destroy.mockImplementation(async () => {
+        advertiser.destroy.mock.mockImplementation(async () => {
           destroyed = true
           await goodbye.promise
         })
-        advertiser.updateAdvertisement.mockImplementation(() => {
+        advertiser.updateAdvertisement.mock.mockImplementation(() => {
           if (destroyed) {
             throw new Error('Cannot update destroyed service!')
           }
@@ -3408,45 +3456,46 @@ describe('Accessory', () => {
         [
           'pair-setup\'s M6',
           // @ts-expect-error: private access
-          (answer: Mock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
+          (answer: AnyMock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
           [],
           1,
         ],
         [
           'an add\'s M2',
           // @ts-expect-error: private access
-          (answer: Mock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.USER, answer),
+          (answer: AnyMock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.USER, answer),
           [0],
           0,
         ],
         [
           'a removal\'s M2',
           // @ts-expect-error: private access
-          (answer: Mock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
+          (answer: AnyMock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
           [0],
           0,
         ],
-      ] as [string, (answer: Mock) => void, unknown[], number][]) {
+      ] as [string, (answer: AnyMock) => void, unknown[], number][]) {
         it(`should write ${message} only once the pairing record's held write is released, pair-setup emitting PAIRED once after it`, async () => {
           const held = holdWrites(key)
-          const answer = vi.fn()
+          const answer = mock.fn()
 
           try {
             call(answer)
             await held.reached
             await settle()
 
-            expect(answer).not.toHaveBeenCalled()
-            expect(paired).not.toHaveBeenCalled()
+            assert.equal(answer.mock.callCount(), 0)
+            assert.equal(paired.mock.callCount(), 0)
 
             held.release()
-            await until(() => answer.mock.calls.length > 0)
+            await HAPStorage.storage().settled(key)
+            await settle()
           } finally {
             held.restore()
           }
 
-          expect(answer.mock.calls).toEqual([answered])
-          expect(paired).toHaveBeenCalledTimes(pairedEvents)
+          assert.deepEqual(callArguments(answer), [answered])
+          assert.equal(paired.mock.callCount(), pairedEvents)
         })
       }
 
@@ -3455,86 +3504,93 @@ describe('Accessory', () => {
           change: 'pair-setup',
           pairing: undefined,
           // @ts-expect-error: private access
-          call: (answer: Mock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
+          call: (answer: AnyMock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
           refused: [
-            expect.any(Error),
+            new Error('The pairing record could not be saved.'),
           ],
         },
         {
           change: 'an add',
           pairing: undefined,
           // @ts-expect-error: private access
-          call: (answer: Mock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.ADMIN, answer),
+          call: (answer: AnyMock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.ADMIN, answer),
           refused: [TLVErrorCode.UNKNOWN],
         },
         {
           change: 'a permission update',
           pairing: PermissionTypes.USER,
           // @ts-expect-error: private access
-          call: (answer: Mock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.ADMIN, answer),
+          call: (answer: AnyMock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.ADMIN, answer),
           refused: [TLVErrorCode.UNKNOWN],
         },
         {
           change: 'the last admin\'s removal',
           pairing: PermissionTypes.USER,
           // @ts-expect-error: private access
-          call: (answer: Mock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
+          call: (answer: AnyMock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
           refused: [TLVErrorCode.UNKNOWN],
         },
-      ] as { call: (answer: Mock) => void, change: string, pairing?: PermissionTypes, refused: unknown[] }[]) {
+      ] as { call: (answer: AnyMock) => void, change: string, pairing?: PermissionTypes, refused: unknown[] }[]) {
         it(`should refuse ${change} whose save fails, memory, the store and the file reading as before it, with no event, advertisement, clear or reset`, async () => {
           const before = await stored(pairing)
           const pairingsBefore = pairingsOf(info)
           const store = HAPStorage.storage()
-          const emit = vi.spyOn(accessory, 'emit')
-          const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
-          const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
+          const emit = mock.method(accessory, 'emit')
+          const clear = mock.method(RecordingProvisioning, 'clearProvisioning')
+          const reset = mock.method(accessory as unknown as PrivateMethods, 'handleAccessoryUnpairedForControllers')
           const failing = failWrites(key, 'ENOSPC')
-          const answer = vi.fn()
+          const answer = mock.fn()
 
           try {
             call(answer)
-            await until(() => answer.mock.calls.length > 0)
+            // The first idle ends once the save has failed, and the turn after it lets the change be undone and the hub answered. The second waits out a save
+            // the undo asked for.
+            await store.idle()
+            await settle()
             await store.idle()
 
-            expect(answer.mock.calls).toEqual([refused])
-            expect(pairingsOf(info)).toEqual(pairingsBefore)
-            expect(store.getItem(key)).toEqual(JSON.parse(before))
-            expect(storedText(key)).toBe(before)
+            assert.deepEqual(callArguments(answer), [refused])
+            assert.deepEqual(pairingsOf(info), pairingsBefore)
+            assert.deepEqual(store.getItem(key), JSON.parse(before))
+            assert.equal(storedText(key), before)
           } finally {
             failing.restore()
             await store.settled(key)
           }
 
-          expect(storedText(key)).toBe(before)
-          expect(emit).not.toHaveBeenCalled()
-          expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
-          expect(clear).not.toHaveBeenCalled()
-          expect(reset).not.toHaveBeenCalled()
+          assert.equal(storedText(key), before)
+          assert.equal(emit.mock.callCount(), 0)
+          assert.equal(advertiser.updateAdvertisement.mock.callCount(), 0)
+          assert.equal(clear.mock.callCount(), 0)
+          assert.equal(reset.mock.callCount(), 0)
         })
       }
 
       it('should leave the connections a failed removal closed closed', async () => {
         await stored(PermissionTypes.USER)
         const failing = failWrites(key, 'ENOSPC')
-        const answer = vi.fn()
+        const answer = mock.fn()
 
         try {
           // @ts-expect-error: private access
           accessory.handleRemovePairing(connection, clientUsername0, answer)
-          await until(() => answer.mock.calls.length > 0)
+          await HAPStorage.storage().idle()
+          await settle()
         } finally {
           failing.restore()
           await HAPStorage.storage().settled(key)
         }
 
+        assert.deepEqual(callArguments(answer), [
+          [TLVErrorCode.UNKNOWN],
+        ])
         // the removal of the last admin closed every controller's connections, and putting the pairings back opens none of them again
-        expect(closed.mock.calls).toEqual([
+        assert.deepEqual(callArguments(closed), [
           [connection, clientUsername0],
           [connection, clientUsername1],
         ])
-        expect(info.isPaired(clientUsername0)).toBe(true)
-        expect(info.isPaired(clientUsername1)).toBe(true)
+        assert.equal(info.isPaired(clientUsername0), true)
+        assert.equal(info.isPaired(clientUsername1), true)
       })
 
       for (const [outcome, settleWrite, refused] of [
@@ -3552,12 +3608,12 @@ describe('Accessory', () => {
         it(`should only answer the hub of a removal whose accessory a destroy took while its save was held and then ${outcome}`, async () => {
           await stored(PermissionTypes.USER)
           const held = holdWrites(key)
-          const save = vi.spyOn(info, 'save')
-          const emit = vi.spyOn(accessory, 'emit')
-          const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
-          const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
-          const unhandled = vi.fn()
-          const answer = vi.fn()
+          const save = mock.method(info, 'save')
+          const emit = mock.method(accessory, 'emit')
+          const clear = mock.method(RecordingProvisioning, 'clearProvisioning')
+          const reset = mock.method(accessory as unknown as PrivateMethods, 'handleAccessoryUnpairedForControllers')
+          const unhandled = mock.fn()
+          const answer = mock.fn()
           process.on('unhandledRejection', unhandled)
 
           try {
@@ -3566,7 +3622,7 @@ describe('Accessory', () => {
             await held.reached
             const destroyed = accessory.destroy()
             settleWrite(held)
-            await until(() => answer.mock.calls.length > 0)
+            await HAPStorage.storage().idle()
             await destroyed
             await settle()
           } finally {
@@ -3574,16 +3630,16 @@ describe('Accessory', () => {
             held.restore()
           }
 
-          expect(answer.mock.calls).toEqual([
+          assert.deepEqual(callArguments(answer), [
             [refused],
           ])
-          expect(save).toHaveBeenCalledOnce()
-          expect(info.listPairings()).toEqual([])
-          expect(emit.mock.calls.filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED)).toEqual([])
-          expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
-          expect(clear).not.toHaveBeenCalled()
-          expect(reset).not.toHaveBeenCalled()
-          expect(unhandled).not.toHaveBeenCalled()
+          assert.equal(save.mock.callCount(), 1)
+          assert.deepEqual(info.listPairings(), [])
+          assert.deepEqual(callArguments(emit).filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED), [])
+          assert.equal(advertiser.updateAdvertisement.mock.callCount(), 0)
+          assert.equal(clear.mock.callCount(), 0)
+          assert.equal(reset.mock.callCount(), 0)
+          assert.equal(unhandled.mock.callCount(), 0)
         })
       }
 
@@ -3592,8 +3648,8 @@ describe('Accessory', () => {
         const pairingsBefore = pairingsOf(info)
         const store = HAPStorage.storage()
         const held = holdWrites(key)
-        const first = vi.fn()
-        const second = vi.fn()
+        const first = mock.fn()
+        const second = mock.fn()
 
         try {
           // @ts-expect-error: private access
@@ -3602,29 +3658,32 @@ describe('Accessory', () => {
           accessory.handleAddPairing({ username: clientUsername1 } as HAPConnection, 'AB:CD:EF:00:11:26', crypto.randomBytes(32), PermissionTypes.ADMIN, second)
           await held.reached
           held.fail('EIO')
-          await until(() => first.mock.calls.length > 0 && second.mock.calls.length > 0)
+          // The first idle ends once the shared write has failed, and the turn after it lets each add be undone and answered. The second waits out the saves the
+          // undos asked for.
+          await store.idle()
+          await settle()
           await store.idle()
         } finally {
           held.restore()
         }
 
-        expect(first.mock.calls).toEqual([
+        assert.deepEqual(callArguments(first), [
           [TLVErrorCode.UNKNOWN],
         ])
-        expect(second.mock.calls).toEqual([
+        assert.deepEqual(callArguments(second), [
           [TLVErrorCode.UNKNOWN],
         ])
-        expect(pairingsOf(info)).toEqual(pairingsBefore)
-        expect(store.getItem(key)).toEqual(JSON.parse(before))
-        expect(storedText(key)).toBe(before)
+        assert.deepEqual(pairingsOf(info), pairingsBefore)
+        assert.deepEqual(store.getItem(key), JSON.parse(before))
+        assert.equal(storedText(key), before)
       })
 
       it('should keep a pairing made again while a removal of it waited for its save, which then fails, its undo putting back nothing over it', async () => {
         await stored(PermissionTypes.ADMIN)
         const held = holdWrites(key)
         const publicKey = crypto.randomBytes(32)
-        const removal = vi.fn()
-        const add = vi.fn()
+        const removal = mock.fn()
+        const add = mock.fn()
 
         // The removal's write is held, the pairing is added again with another key while it waits, and the held write then fails, the stand-in taken off
         // before the add's write reaches its rename.
@@ -3642,10 +3701,10 @@ describe('Accessory', () => {
           held.restore()
         }
 
-        expect({
-          add: add.mock.calls,
-          removal: removal.mock.calls,
-        }).toEqual({
+        assert.deepEqual({
+          add: callArguments(add),
+          removal: callArguments(removal),
+        }, {
           add: [
             [0],
           ],
@@ -3653,7 +3712,7 @@ describe('Accessory', () => {
             [TLVErrorCode.UNKNOWN],
           ],
         })
-        expect(pairingsOf(info)).toEqual([
+        assert.deepEqual(pairingsOf(info), [
           [
             clientUsername0,
             clientPublicKey0.toString('hex'),
@@ -3672,10 +3731,10 @@ describe('Accessory', () => {
         await stored(PermissionTypes.USER)
         const sendGoodbye = goodbyeHeld()
         const held = holdWrites(key)
-        const emit = vi.spyOn(accessory, 'emit')
-        const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
-        const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
-        const answer = vi.fn()
+        const emit = mock.method(accessory, 'emit')
+        const clear = mock.method(RecordingProvisioning, 'clearProvisioning')
+        const reset = mock.method(accessory as unknown as PrivateMethods, 'handleAccessoryUnpairedForControllers')
+        const answer = mock.fn()
         let unpublished: Promise<void> | undefined
 
         try {
@@ -3692,21 +3751,21 @@ describe('Accessory', () => {
           await unpublished
         }
 
-        expect(answer.mock.calls).toEqual([
+        assert.deepEqual(callArguments(answer), [
           [0],
         ])
-        expect(info.listPairings()).toEqual([])
-        expect({
-          clears: clear.mock.calls.length,
-          resets: reset.mock.calls.length,
-          unpaired: emit.mock.calls.filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED).length,
-        }).toEqual({ clears: 1, resets: 1, unpaired: 1 })
+        assert.deepEqual(info.listPairings(), [])
+        assert.deepEqual({
+          clears: clear.mock.callCount(),
+          resets: reset.mock.callCount(),
+          unpaired: callArguments(emit).filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED).length,
+        }, { clears: 1, resets: 1, unpaired: 1 })
       })
 
       it('should answer pair-setup whose save lands while an unpublish sends its goodbye, then tell PAIRED once', async () => {
         const sendGoodbye = goodbyeHeld()
         const held = holdWrites(key)
-        const answer = vi.fn()
+        const answer = mock.fn()
         let unpublished: Promise<void> | undefined
 
         try {
@@ -3723,9 +3782,9 @@ describe('Accessory', () => {
           await unpublished
         }
 
-        expect(info.isPaired(thirdUsername)).toBe(true)
-        expect(answer.mock.calls).toEqual([[]])
-        expect(paired).toHaveBeenCalledOnce()
+        assert.equal(info.isPaired(thirdUsername), true)
+        assert.deepEqual(callArguments(answer), [[]])
+        assert.equal(paired.mock.callCount(), 1)
       })
 
       for (const [what, change] of [
@@ -3739,12 +3798,12 @@ describe('Accessory', () => {
           // @ts-expect-error: private access
           answer => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
         ],
-      ] as [string, (answer: Mock) => void][]) {
+      ] as [string, (answer: AnyMock) => void][]) {
         it(`should update no advertiser and print nothing for ${what} whose save lands while an unpublish sends its goodbye`, async () => {
           const sendGoodbye = goodbyeHeld()
           const held = holdWrites(key)
-          const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-          const answer = vi.fn()
+          const error = mock.method(console, 'error', () => undefined)
+          const answer = mock.fn()
           let unpublished: Promise<void> | undefined
 
           try {
@@ -3755,10 +3814,10 @@ describe('Accessory', () => {
             await HAPStorage.storage().settled(key)
             await settle()
 
-            expect(answer).toHaveBeenCalledOnce()
-            expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
-            expect(error).not.toHaveBeenCalled()
-            expect(console.warn).not.toHaveBeenCalled()
+            assert.equal(answer.mock.callCount(), 1)
+            assert.equal(advertiser.updateAdvertisement.mock.callCount(), 0)
+            assert.equal(error.mock.callCount(), 0)
+            assert.equal(warn.mock.callCount(), 0)
           } finally {
             sendGoodbye()
             held.restore()
@@ -3771,11 +3830,11 @@ describe('Accessory', () => {
         + 'the controllers once', async () => {
         await stored(PermissionTypes.ADMIN)
         const held = holdWrites(key)
-        const emit = vi.spyOn(accessory, 'emit')
-        const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
-        const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
-        const first = vi.fn()
-        const second = vi.fn()
+        const emit = mock.method(accessory, 'emit')
+        const clear = mock.method(RecordingProvisioning, 'clearProvisioning')
+        const reset = mock.method(accessory as unknown as PrivateMethods, 'handleAccessoryUnpairedForControllers')
+        const first = mock.fn()
+        const second = mock.fn()
 
         try {
           // @ts-expect-error: private access
@@ -3790,10 +3849,10 @@ describe('Accessory', () => {
           held.restore()
         }
 
-        expect({
-          first: first.mock.calls,
-          second: second.mock.calls,
-        }).toEqual({
+        assert.deepEqual({
+          first: callArguments(first),
+          second: callArguments(second),
+        }, {
           first: [
             [0],
           ],
@@ -3801,23 +3860,30 @@ describe('Accessory', () => {
             [0],
           ],
         })
-        expect(info.listPairings()).toEqual([])
-        expect({
-          clears: clear.mock.calls.length,
-          resets: reset.mock.calls.length,
-          unpaired: emit.mock.calls.filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED).length,
-        }).toEqual({ clears: 1, resets: 1, unpaired: 1 })
+        assert.deepEqual(info.listPairings(), [])
+        assert.deepEqual({
+          clears: clear.mock.callCount(),
+          resets: reset.mock.callCount(),
+          unpaired: callArguments(emit).filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED).length,
+        }, { clears: 1, resets: 1, unpaired: 1 })
       })
 
       it('should answer pair-setup before it updates the advertisement', async () => {
-        const answer = vi.fn()
+        const order: string[] = []
+        const answer = mock.fn(() => {
+          order.push('answer')
+        })
+        // The first update alone is listed, as the row holds where it stands and not how many follow it.
+        advertiser.updateAdvertisement.mock.mockImplementationOnce(() => {
+          order.push('update')
+        })
 
         // @ts-expect-error: private access
         accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer)
         await HAPStorage.storage().settled(key)
         await settle()
 
-        expect(answer.mock.invocationCallOrder[0]).toBeLessThan(advertiser.updateAdvertisement.mock.invocationCallOrder[0])
+        assert.deepEqual(order, ['answer', 'update'])
       })
 
       for (const [event, listen, pairing, call, answered, change] of [
@@ -3826,7 +3892,7 @@ describe('Accessory', () => {
           (listener: () => void) => accessory.on(AccessoryEventTypes.PAIRED, listener),
           undefined,
           // @ts-expect-error: private access
-          (answer: Mock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
+          (answer: AnyMock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
           [],
           `the pairing of ${thirdUsername}`,
         ],
@@ -3835,15 +3901,20 @@ describe('Accessory', () => {
           (listener: () => void) => accessory.on(AccessoryEventTypes.UNPAIRED, listener),
           PermissionTypes.USER,
           // @ts-expect-error: private access
-          (answer: Mock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
+          (answer: AnyMock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
           [0],
           `the removal of the pairing of ${clientUsername0}`,
         ],
-      ] as [AccessoryEventTypes, (listener: () => void) => void, PermissionTypes | undefined, (answer: Mock) => void, unknown[], string][]) {
+      ] as [AccessoryEventTypes, (listener: () => void) => void, PermissionTypes | undefined, (answer: AnyMock) => void, unknown[], string][]) {
         it(`should warn once of a listener of the ${event} event that throws, naming the accessory, the change and the failure, the hub answered first`, async () => {
           await stored(pairing)
-          const warn = vi.mocked(console.warn)
-          const answer = vi.fn()
+          const order: string[] = []
+          const answer = mock.fn(() => {
+            order.push('answer')
+          })
+          warn.mock.mockImplementation(() => {
+            order.push('warn')
+          })
 
           listen(() => {
             throw new Error('The listener failed.')
@@ -3852,10 +3923,13 @@ describe('Accessory', () => {
           await HAPStorage.storage().settled(key)
           await settle()
 
-          expect(answer.mock.calls).toEqual([answered])
-          expect(warn).toHaveBeenCalledOnce()
-          expect(String(warn.mock.calls[0][0])).toMatch(new RegExp(`^\\[${TEST_DISPLAY_NAME}\\] Answering ${change} threw an error: Error: The listener failed\\.`))
-          expect(answer.mock.invocationCallOrder[0]).toBeLessThan(warn.mock.invocationCallOrder[0])
+          assert.deepEqual(callArguments(answer), [answered])
+          assert.equal(warn.mock.callCount(), 1)
+          assert.match(
+            String(warn.mock.calls[0].arguments[0]),
+            new RegExp(`^\\[${TEST_DISPLAY_NAME}\\] Answering ${change} threw an error: Error: The listener failed\\.`),
+          )
+          assert.deepEqual(order, ['answer', 'warn'])
         })
       }
     })
@@ -3885,7 +3959,7 @@ describe('Accessory', () => {
 
     beforeEach(() => {
       const loadBackup = AccessoryInfo.load
-      AccessoryInfo.load = vi.fn(() => {
+      AccessoryInfo.load = mock.fn(() => {
         // inject our mocked accessoryInfo object
         return accessoryInfoPaired
       })
@@ -3907,25 +3981,24 @@ describe('Accessory', () => {
       AccessoryInfo.load = loadBackup
 
       // saveMock may be called in `publish`
-      saveMock.mockReset()
+      saveMock.mock.resetCalls()
 
-      // eslint-disable-next-line test/no-standalone-expect -- a sanity check on the shared setup
-      expect(aid).toEqual(accessory.aid)
+      assert.deepEqual(aid, accessory.aid)
     })
 
     it('purgeUnusedIDs', () => {
-      expect(accessory.shouldPurgeUnusedIDs).toBeTruthy()
+      assert.ok(accessory.shouldPurgeUnusedIDs)
       accessory.purgeUnusedIDs()
-      expect(accessory.shouldPurgeUnusedIDs).toBeTruthy()
+      assert.ok(accessory.shouldPurgeUnusedIDs)
 
       accessory.disableUnusedIDPurge()
 
-      expect(accessory.shouldPurgeUnusedIDs).toBeFalsy()
+      assert.ok(!accessory.shouldPurgeUnusedIDs)
       accessory.purgeUnusedIDs()
-      expect(accessory.shouldPurgeUnusedIDs).toBeFalsy()
+      assert.ok(!accessory.shouldPurgeUnusedIDs)
 
       accessory.enableUnusedIDPurge()
-      expect(accessory.shouldPurgeUnusedIDs).toBeTruthy()
+      assert.ok(accessory.shouldPurgeUnusedIDs)
     })
 
     it('setupURI', () => {
@@ -3933,13 +4006,13 @@ describe('Accessory', () => {
 
       const originalSetupURI = setupURI
 
-      expect(setupURI.startsWith('X-HM://')).toBeTruthy()
+      assert.ok(setupURI.startsWith('X-HM://'))
       setupURI = setupURI.substring(7)
 
       const encodedPayload = setupURI.substring(0, 9)
       const setupId = setupURI.substring(9)
 
-      expect(setupId).toEqual(accessory._setupID)
+      assert.deepEqual(setupId, accessory._setupID)
 
       const payload = Number.parseInt(encodedPayload, 36)
       const low = payload & 0xFFFFFFFF
@@ -3954,16 +4027,16 @@ describe('Accessory', () => {
       const reserved = (high >> 8) & 0xF
       const version = (high >> 12) & 0x7
 
-      expect(setupCode).toEqual(parseInt(accessory._accessoryInfo!.pincode.replace(/-/g, ''), 10))
-      expect(pairedWithController).toEqual(0)
-      expect(supportsIP).toEqual(1)
-      expect(supportsBLE).toEqual(0)
-      expect(supportsWAC).toEqual(0)
-      expect(category).toEqual(Categories.SWITCH)
-      expect(reserved).toEqual(0)
-      expect(version).toEqual(0)
+      assert.deepEqual(setupCode, parseInt(accessory._accessoryInfo!.pincode.replace(/-/g, ''), 10))
+      assert.deepEqual(pairedWithController, 0)
+      assert.deepEqual(supportsIP, 1)
+      assert.deepEqual(supportsBLE, 0)
+      assert.deepEqual(supportsWAC, 0)
+      assert.deepEqual(category, Categories.SWITCH)
+      assert.deepEqual(reserved, 0)
+      assert.deepEqual(version, 0)
 
-      expect(accessory.setupURI()).toEqual(originalSetupURI)
+      assert.deepEqual(accessory.setupURI(), originalSetupURI)
     })
 
     describe('handleAccessories', () => {
@@ -4029,8 +4102,8 @@ describe('Accessory', () => {
             },
           ],
         }
-        expect(callback).toHaveBeenCalledTimes(1)
-        expect(callback).toHaveBeenCalledWith(undefined, expected)
+        assert.equal(callback.mock.callCount(), 1)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [undefined, expected])))
       })
     })
 
@@ -4055,10 +4128,10 @@ describe('Accessory', () => {
           characteristics: expectedReadData,
         }
 
-        expect(callback).toHaveBeenCalledTimes(1)
-        expect(callback).toHaveBeenCalledWith(undefined, expectedResponse)
+        assert.equal(callback.mock.callCount(), 1)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [undefined, expectedResponse])))
 
-        callback.mockReset()
+        resetCallback()
       }
 
       it('read Switch.On characteristic', async () => {
@@ -4150,6 +4223,11 @@ describe('Accessory', () => {
         }, {
           ...partialExpectedResponse,
           format: Formats.BOOL,
+          unit: undefined,
+          minValue: undefined,
+          maxValue: undefined,
+          minStep: undefined,
+          maxLen: undefined,
         })
 
         await testRequestResponse({
@@ -4166,6 +4244,7 @@ describe('Accessory', () => {
           minValue: 10,
           maxValue: 100,
           minStep: 2,
+          maxLen: undefined,
         })
 
         await testRequestResponse({
@@ -4178,6 +4257,10 @@ describe('Accessory', () => {
           iid: 6,
           value: 'Default-SerialNumber',
           format: Formats.STRING,
+          unit: undefined,
+          minValue: undefined,
+          maxValue: undefined,
+          minStep: undefined,
           maxLen: 64,
         })
 
@@ -4197,10 +4280,10 @@ describe('Accessory', () => {
           type: toShortForm(Characteristic.On.UUID),
         })
 
-        const hasEventNotificationsMock: Mock<(aid: number, iid: number) => boolean> = vi.fn()
+        const hasEventNotificationsMock = mock.fn<(aid: number, iid: number) => boolean>()
         connection.hasEventNotifications = hasEventNotificationsMock
 
-        hasEventNotificationsMock.mockImplementationOnce(() => true)
+        hasEventNotificationsMock.mock.mockImplementationOnce(() => true)
         await testRequestResponse({
           ids,
           includeEvent: true,
@@ -4208,10 +4291,10 @@ describe('Accessory', () => {
           ...partialExpectedResponse,
           ev: true,
         })
-        expect(hasEventNotificationsMock).toHaveBeenCalledWith(aid, iids.on)
-        hasEventNotificationsMock.mockReset()
+        assert.ok(callArguments(hasEventNotificationsMock).some(given => isDeepStrictEqual(given, [aid, iids.on])))
+        hasEventNotificationsMock.mock.resetCalls()
 
-        hasEventNotificationsMock.mockImplementationOnce(() => false)
+        hasEventNotificationsMock.mock.mockImplementationOnce(() => false)
         await testRequestResponse({
           ids,
           includeEvent: true,
@@ -4219,7 +4302,7 @@ describe('Accessory', () => {
           ...partialExpectedResponse,
           ev: false,
         })
-        expect(hasEventNotificationsMock).toHaveBeenCalledWith(aid, iids.on)
+        assert.ok(callArguments(hasEventNotificationsMock).some(given => isDeepStrictEqual(given, [aid, iids.on])))
       })
 
       it('reading adminOnly', async () => {
@@ -4265,28 +4348,30 @@ describe('Accessory', () => {
 
     describe('aid.iid format validation in handleHAPConnectionClosed', () => {
       it('should skip registered events without a dot separator', () => {
-        const clearMock = vi.fn()
+        const clearMock = mock.fn()
+        const registeredEvents = new Set([
+          'malformed', // no dot, so there is no iid to read
+          `${aid}.${iids.on}`, // valid
+        ])
         const mockConnection = {
-          getRegisteredEvents: vi.fn().mockReturnValue(new Set([
-            'malformed', // no dot — without the fix this triggers parseInt(undefined)
-            `${aid}.${iids.on}`, // valid
-          ])),
+          getRegisteredEvents: mock.fn(() => registeredEvents),
           clearRegisteredEvents: clearMock,
         } as unknown as HAPConnection
 
         // @ts-expect-error: private access
-        expect(() => accessory.handleHAPConnectionClosed(mockConnection)).not.toThrow()
-        expect(clearMock).toHaveBeenCalled()
+        assert.doesNotThrow(() => accessory.handleHAPConnectionClosed(mockConnection))
+        assert.ok(clearMock.mock.callCount() > 0)
       })
 
       it('should skip empty registered event strings', () => {
+        const registeredEvents = new Set(['', `${aid}.${iids.on}`])
         const mockConnection = {
-          getRegisteredEvents: vi.fn().mockReturnValue(new Set(['', `${aid}.${iids.on}`])),
-          clearRegisteredEvents: vi.fn(),
+          getRegisteredEvents: mock.fn(() => registeredEvents),
+          clearRegisteredEvents: mock.fn(),
         } as unknown as HAPConnection
 
         // @ts-expect-error: private access
-        expect(() => accessory.handleHAPConnectionClosed(mockConnection)).not.toThrow()
+        assert.doesNotThrow(() => accessory.handleHAPConnectionClosed(mockConnection))
       })
     })
 
@@ -4307,16 +4392,15 @@ describe('Accessory', () => {
             includePerms: false,
           }, callback)
 
-          // 3s slow read warning fires; without the fix this would throw on
-          // `accessory!.getCharacteristicByIID(...)` or `characteristic!.displayName`.
+          // At 3 seconds the slow read warning runs, and it warns of no id here, because none has a characteristic to name.
           fakeTime.advance(3000)
           // 6s later the timeout warning fires and the response is emitted.
           fakeTime.advance(6000)
 
           await callbackPromise
-          expect(callback).toHaveBeenCalledTimes(1)
+          assert.equal(callback.mock.callCount(), 1)
           // unknown ids are skipped, so the response has no characteristics
-          expect(callback.mock.calls[0][1].characteristics).toEqual([])
+          assert.deepEqual(callback.mock.calls[0].arguments[1].characteristics, [])
         } finally {
           fakeTime.uninstall()
         }
@@ -4338,7 +4422,7 @@ describe('Accessory', () => {
           fakeTime.advance(6000)
 
           await callbackPromise
-          expect(callback).toHaveBeenCalledTimes(1)
+          assert.equal(callback.mock.callCount(), 1)
         } finally {
           fakeTime.uninstall()
         }
@@ -4346,16 +4430,16 @@ describe('Accessory', () => {
     })
 
     describe('handleSetCharacteristic', () => {
-      let consoleWarnSpy: MockInstance
+      let consoleWarnSpy: AnyMock
 
       beforeEach(() => {
         // Mock console.warn before each test that needs it
-        consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+        consoleWarnSpy = mock.method(console, 'warn', () => {})
       })
 
       afterEach(() => {
         // Restore console.warn after each test
-        consoleWarnSpy.mockRestore()
+        consoleWarnSpy.mock.restore()
       })
 
       const testRequestResponse = async (
@@ -4374,10 +4458,10 @@ describe('Accessory', () => {
           characteristics: expectedReadData,
         }
 
-        expect(callback).toHaveBeenCalledTimes(1)
-        expect(callback).toHaveBeenCalledWith(undefined, expectedResponse)
+        assert.equal(callback.mock.callCount(), 1)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [undefined, expectedResponse])))
 
-        callback.mockReset()
+        resetCallback()
       }
 
       it('write Switch.On characteristic', async () => {
@@ -4393,9 +4477,10 @@ describe('Accessory', () => {
           aid,
           iid: iids.on,
           status: HAPStatus.SUCCESS,
+          value: undefined,
         })
 
-        expect(onCharacteristic.value).toEqual(true)
+        assert.deepEqual(onCharacteristic.value, true)
 
         // testing that errors are forwarder properly
         onCharacteristic.onSet(() => {
@@ -4427,7 +4512,7 @@ describe('Accessory', () => {
           })
 
           onCharacteristic.on(CharacteristicEventTypes.SET, (value, callback) => {
-            expect(value).toEqual(false)
+            assert.deepEqual(value, false)
             callback(undefined, true)
           })
 
@@ -4493,6 +4578,7 @@ describe('Accessory', () => {
           aid,
           iid: iids.on,
           status: HAPStatus.SUCCESS,
+          value: undefined,
         })
       })
 
@@ -4545,10 +4631,10 @@ describe('Accessory', () => {
           ],
         }
 
-        expect(callback).toHaveBeenCalledTimes(1)
-        expect(callback).toHaveBeenCalledWith(undefined, writerResponse)
+        assert.equal(callback.mock.callCount(), 1)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [undefined, writerResponse])))
 
-        callback.mockReset()
+        resetCallback()
 
         // @ts-expect-error: private access
         accessory.handleGetCharacteristics(other, readRequest, callback)
@@ -4561,8 +4647,8 @@ describe('Accessory', () => {
           ],
         }
 
-        expect(callback).toHaveBeenCalledTimes(1)
-        expect(callback).toHaveBeenCalledWith(undefined, otherResponse)
+        assert.equal(callback.mock.callCount(), 1)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [undefined, otherResponse])))
       })
 
       // Captures each debug line the accessory prints during a row of the describe that calls it, as it reaches the log, which lets a row read the value each
@@ -4595,6 +4681,7 @@ describe('Accessory', () => {
             aid,
             iid: iids.on,
             status: HAPStatus.SUCCESS,
+            value: undefined,
           })
 
           onCharacteristic.onSet(() => {
@@ -4622,17 +4709,17 @@ describe('Accessory', () => {
 
           await writeSuccessThenRefusal()
 
-          expect(linesWith('Processing characteristic set')).toEqual([
-            expect.stringContaining('"value":"<value>"'),
-            expect.stringContaining('"value":"<value>"'),
-          ])
-          expect(linesWith('Setting Characteristic')).toEqual([
-            expect.stringContaining('to value <redacted>'),
-          ])
-          expect(linesWith('Error setting Characteristic')).toEqual([
-            expect.stringContaining('to value <redacted>'),
-          ])
-          expect(linesWith(SECRET)).toEqual([])
+          const processed = linesWith('Processing characteristic set')
+          const set = linesWith('Setting Characteristic')
+          const failed = linesWith('Error setting Characteristic')
+
+          assert.equal(processed.length, 2)
+          assert.ok(processed.every(line => line.includes('"value":"<value>"')))
+          assert.equal(set.length, 1)
+          assert.ok(set[0].includes('to value <redacted>'))
+          assert.equal(failed.length, 1)
+          assert.ok(failed[0].includes('to value <redacted>'))
+          assert.deepEqual(linesWith(SECRET), [])
         })
 
         it('print a TLV8 value written to a characteristic without the flag as its size, and the request with each value hidden', async () => {
@@ -4644,18 +4731,18 @@ describe('Accessory', () => {
 
           await writeSuccessThenRefusal()
 
-          expect(linesWith('Processing characteristic set')).toEqual([
-            expect.stringContaining('"value":"<value>"'),
-            expect.stringContaining('"value":"<value>"'),
-          ])
-          expect(linesWith('Setting Characteristic')).toEqual([
-            expect.stringContaining('to value <TLV8 value of 6 bytes>'),
-          ])
-          expect(linesWith('Error setting Characteristic')).toEqual([
-            expect.stringContaining('to value <TLV8 value of 6 bytes>'),
-          ])
-          expect(linesWith('<redacted>')).toEqual([])
-          expect(linesWith(SECRET)).toEqual([])
+          const processed = linesWith('Processing characteristic set')
+          const set = linesWith('Setting Characteristic')
+          const failed = linesWith('Error setting Characteristic')
+
+          assert.equal(processed.length, 2)
+          assert.ok(processed.every(line => line.includes('"value":"<value>"')))
+          assert.equal(set.length, 1)
+          assert.ok(set[0].includes('to value <TLV8 value of 6 bytes>'))
+          assert.equal(failed.length, 1)
+          assert.ok(failed[0].includes('to value <TLV8 value of 6 bytes>'))
+          assert.deepEqual(linesWith('<redacted>'), [])
+          assert.deepEqual(linesWith(SECRET), [])
         })
       })
 
@@ -4693,10 +4780,11 @@ describe('Accessory', () => {
 
           await readSecret()
 
-          expect(linesWith('Got Characteristic')).toEqual([
-            expect.stringContaining('value: "<redacted>"'),
-          ])
-          expect(linesWith(SECRET)).toEqual([])
+          const read = linesWith('Got Characteristic')
+
+          assert.equal(read.length, 1)
+          assert.ok(read[0].includes('value: "<redacted>"'))
+          assert.deepEqual(linesWith(SECRET), [])
         })
 
         it('print a TLV8 value read from a characteristic without the flag as its size', async () => {
@@ -4708,11 +4796,12 @@ describe('Accessory', () => {
 
           await readSecret()
 
-          expect(linesWith('Got Characteristic')).toEqual([
-            expect.stringContaining('value: "<TLV8 value of 6 bytes>"'),
-          ])
-          expect(linesWith('<redacted>')).toEqual([])
-          expect(linesWith(SECRET)).toEqual([])
+          const read = linesWith('Got Characteristic')
+
+          assert.equal(read.length, 1)
+          assert.ok(read[0].includes('value: "<TLV8 value of 6 bytes>"'))
+          assert.deepEqual(linesWith('<redacted>'), [])
+          assert.deepEqual(linesWith(SECRET), [])
         })
       })
 
@@ -4763,6 +4852,7 @@ describe('Accessory', () => {
           aid,
           iid: iids.on,
           status: HAPStatus.SUCCESS,
+          value: undefined,
         })
 
         connection.username = clientUsername1 // changing to non-adming username
@@ -4791,12 +4881,14 @@ describe('Accessory', () => {
       })
 
       it('enabling and disabling event notifications', async () => {
-        const hasEventNotificationsMock: Mock<(aid: number, iid: number) => boolean> = vi.fn()
+        const hasEventNotificationsMock = mock.fn<(aid: number, iid: number) => boolean>()
         connection.hasEventNotifications = hasEventNotificationsMock
-        connection.enableEventNotifications = vi.fn()
-        connection.disableEventNotifications = vi.fn()
+        const enableEventNotifications = mock.fn()
+        connection.enableEventNotifications = enableEventNotifications
+        const disableEventNotifications = mock.fn()
+        connection.disableEventNotifications = disableEventNotifications
 
-        hasEventNotificationsMock.mockImplementationOnce(() => false)
+        hasEventNotificationsMock.mock.mockImplementationOnce(() => false)
         await testRequestResponse({
           characteristics: [
             { aid, iid: iids.on, ev: false },
@@ -4806,12 +4898,12 @@ describe('Accessory', () => {
           iid: iids.on,
           status: HAPStatus.SUCCESS,
         })
-        expect(connection.enableEventNotifications).not.toHaveBeenCalled()
-        expect(connection.disableEventNotifications).not.toHaveBeenCalled()
+        assert.equal(enableEventNotifications.mock.callCount(), 0)
+        assert.equal(disableEventNotifications.mock.callCount(), 0)
         // @ts-expect-error: private access
-        expect(onCharacteristic.subscriptions).toEqual(0)
+        assert.deepEqual(onCharacteristic.subscriptions, 0)
 
-        hasEventNotificationsMock.mockImplementationOnce(() => false)
+        hasEventNotificationsMock.mock.mockImplementationOnce(() => false)
         await testRequestResponse({
           characteristics: [
             { aid, iid: iids.on, ev: true },
@@ -4821,11 +4913,11 @@ describe('Accessory', () => {
           iid: iids.on,
           status: HAPStatus.SUCCESS,
         })
-        expect(connection.enableEventNotifications).toHaveBeenCalledWith(aid, iids.on)
+        assert.ok(callArguments(enableEventNotifications).some(given => isDeepStrictEqual(given, [aid, iids.on])))
         // @ts-expect-error: private access
-        expect(onCharacteristic.subscriptions).toEqual(1)
+        assert.deepEqual(onCharacteristic.subscriptions, 1)
 
-        hasEventNotificationsMock.mockImplementationOnce(() => true)
+        hasEventNotificationsMock.mock.mockImplementationOnce(() => true)
         await testRequestResponse({
           characteristics: [
             { aid, iid: iids.on, ev: true },
@@ -4835,12 +4927,12 @@ describe('Accessory', () => {
           iid: iids.on,
           status: HAPStatus.SUCCESS,
         })
-        expect(connection.enableEventNotifications).toHaveBeenCalledTimes(1) // >stays< at 1 invocation
-        expect(connection.disableEventNotifications).not.toHaveBeenCalled()
+        assert.equal(enableEventNotifications.mock.callCount(), 1) // >stays< at 1 invocation
+        assert.equal(disableEventNotifications.mock.callCount(), 0)
         // @ts-expect-error: private access
-        expect(onCharacteristic.subscriptions).toEqual(1)
+        assert.deepEqual(onCharacteristic.subscriptions, 1)
 
-        hasEventNotificationsMock.mockImplementationOnce(() => true)
+        hasEventNotificationsMock.mock.mockImplementationOnce(() => true)
         await testRequestResponse({
           characteristics: [
             { aid, iid: iids.on, ev: false },
@@ -4850,13 +4942,13 @@ describe('Accessory', () => {
           iid: iids.on,
           status: HAPStatus.SUCCESS,
         })
-        expect(connection.disableEventNotifications).toHaveBeenCalledWith(aid, iids.on)
+        assert.ok(callArguments(disableEventNotifications).some(given => isDeepStrictEqual(given, [aid, iids.on])))
         // @ts-expect-error: private access
-        expect(onCharacteristic.subscriptions).toEqual(0)
+        assert.deepEqual(onCharacteristic.subscriptions, 0)
       })
 
       it('unsupported event notifications', async () => {
-        connection.hasEventNotifications = vi.fn(() => false)
+        connection.hasEventNotifications = mock.fn(() => false)
 
         await testRequestResponse({
           characteristics: [
@@ -4880,11 +4972,12 @@ describe('Accessory', () => {
       })
 
       it('clearing event notifications on disconnect', async () => {
-        const hasEventNotificationsMock: Mock<(aid: number, iid: number) => boolean> = vi.fn()
+        const hasEventNotificationsMock = mock.fn<(aid: number, iid: number) => boolean>()
         connection.hasEventNotifications = hasEventNotificationsMock
-        connection.enableEventNotifications = vi.fn()
+        const enableEventNotifications = mock.fn()
+        connection.enableEventNotifications = enableEventNotifications
 
-        hasEventNotificationsMock.mockImplementationOnce(() => false)
+        hasEventNotificationsMock.mock.mockImplementationOnce(() => false)
         await testRequestResponse({
           characteristics: [
             { aid, iid: iids.on, ev: true },
@@ -4894,36 +4987,38 @@ describe('Accessory', () => {
           iid: iids.on,
           status: HAPStatus.SUCCESS,
         })
-        expect(connection.enableEventNotifications).toHaveBeenCalledTimes(1)
+        assert.equal(enableEventNotifications.mock.callCount(), 1)
         // @ts-expect-error: private access
-        expect(onCharacteristic.subscriptions).toEqual(1)
+        assert.deepEqual(onCharacteristic.subscriptions, 1)
 
-        connection.getRegisteredEvents = vi.fn(() => {
+        connection.getRegisteredEvents = mock.fn(() => {
           return new Set([`${aid}.${iids.on}`])
         })
-        connection.clearRegisteredEvents = vi.fn()
+        const clearRegisteredEvents = mock.fn()
+        connection.clearRegisteredEvents = clearRegisteredEvents
 
         // @ts-expect-error: private access
         const originalImplementation = accessory.findCharacteristic.bind(accessory)
-        // @ts-expect-error: private access
-        accessory.findCharacteristic = vi.fn((aid, iid) => {
+        const findCharacteristic = mock.fn((aid: number, iid: number) => {
           return originalImplementation(aid, iid)
         })
+        // @ts-expect-error: private access
+        accessory.findCharacteristic = findCharacteristic
 
         // @ts-expect-error: private access
         accessory.handleHAPConnectionClosed(connection)
 
-        expect(connection.clearRegisteredEvents).toHaveBeenCalledTimes(1)
+        assert.equal(clearRegisteredEvents.mock.callCount(), 1)
+        assert.ok(callArguments(findCharacteristic).some(given => isDeepStrictEqual(given, [aid, iids.on])))
         // @ts-expect-error: private access
-        expect(accessory.findCharacteristic).toHaveBeenCalledWith(aid, iids.on)
-        // @ts-expect-error: private access
-        expect(onCharacteristic.subscriptions).toEqual(0)
+        assert.deepEqual(onCharacteristic.subscriptions, 0)
       })
 
       it('adminOnly notifications', async () => {
-        connection.hasEventNotifications = vi.fn(() => false)
-        connection.enableEventNotifications = vi.fn()
-        connection.disableEventNotifications = vi.fn()
+        connection.hasEventNotifications = mock.fn(() => false)
+        const enableEventNotifications = mock.fn()
+        connection.enableEventNotifications = enableEventNotifications
+        connection.disableEventNotifications = mock.fn()
 
         onCharacteristic.setProps({
           adminOnlyAccess: [Access.NOTIFY],
@@ -4938,7 +5033,7 @@ describe('Accessory', () => {
           iid: iids.on,
           status: HAPStatus.SUCCESS,
         })
-        expect(connection.enableEventNotifications).toHaveBeenCalledTimes(1)
+        assert.equal(enableEventNotifications.mock.callCount(), 1)
 
         connection.username = clientUsername1 // changing to non-admin username
         await testRequestResponse({
@@ -4976,7 +5071,7 @@ describe('Accessory', () => {
       })
 
       it('write with additional authorization', async () => {
-        const handler: Mock<(...args: (string | undefined)[]) => boolean> = vi.fn()
+        const handler = mock.fn<(...args: (string | undefined)[]) => boolean>()
 
         // write with no handler
         await testRequestResponse({
@@ -4992,12 +5087,13 @@ describe('Accessory', () => {
           aid,
           iid: iids.on,
           status: HAPStatus.SUCCESS,
+          value: undefined,
         })
 
         onCharacteristic.setupAdditionalAuthorization(handler)
 
         // allowed to write
-        handler.mockImplementationOnce(() => true)
+        handler.mock.mockImplementationOnce(() => true)
         await testRequestResponse({
           characteristics: [
             {
@@ -5011,11 +5107,12 @@ describe('Accessory', () => {
           aid,
           iid: iids.on,
           status: HAPStatus.SUCCESS,
+          value: undefined,
         })
-        expect(handler).toHaveBeenCalledWith('xyz')
+        assert.ok(callArguments(handler).some(given => isDeepStrictEqual(given, ['xyz'])))
 
         // rejected write
-        handler.mockImplementationOnce(() => false)
+        handler.mock.mockImplementationOnce(() => false)
         await testRequestResponse({
           characteristics: [
             {
@@ -5030,10 +5127,10 @@ describe('Accessory', () => {
           iid: iids.on,
           status: HAPStatus.INSUFFICIENT_AUTHORIZATION,
         })
-        expect(handler).toHaveBeenCalledWith('xyz')
+        assert.ok(callArguments(handler).some(given => isDeepStrictEqual(given, ['xyz'])))
 
         // exception
-        handler.mockImplementationOnce(() => {
+        handler.mock.mockImplementationOnce(() => {
           throw new Error('EXPECTED TEST ERROR')
         })
         await testRequestResponse({
@@ -5050,7 +5147,7 @@ describe('Accessory', () => {
           iid: iids.on,
           status: HAPStatus.INSUFFICIENT_AUTHORIZATION,
         })
-        expect(handler).toHaveBeenCalledWith('xyz')
+        assert.ok(callArguments(handler).some(given => isDeepStrictEqual(given, ['xyz'])))
       })
 
       for (const timedWriteRequired of [false, true]) {
@@ -5087,7 +5184,7 @@ describe('Accessory', () => {
 
           connection.timedWritePid = 1337
           connection.timedWriteTimeout = setTimeout(() => {
-            expect.fail('timed-write timeout was never cleared')
+            assert.fail('timed-write timeout was never cleared')
           }, 1000)
 
           await testRequestResponse({
@@ -5110,6 +5207,7 @@ describe('Accessory', () => {
             aid,
             iid: iids.on,
             status: HAPStatus.SUCCESS,
+            value: undefined,
           })
 
           await testRequestResponse({
@@ -5147,6 +5245,7 @@ describe('Accessory', () => {
           aid,
           iid: iids.identify,
           status: HAPStatus.SUCCESS,
+          value: undefined,
         })
 
         const eventPromise: Promise<[boolean, IdentifyCallback]> = awaitEventOnce(accessory, AccessoryEventTypes.IDENTIFY)
@@ -5158,10 +5257,11 @@ describe('Accessory', () => {
           aid,
           iid: iids.identify,
           status: HAPStatus.SUCCESS,
+          value: undefined,
         })
 
         const eventResult = await eventPromise
-        expect(eventResult[0]).toEqual(true)
+        assert.deepEqual(eventResult[0], true)
         eventResult[1]()
 
         await response
@@ -5176,13 +5276,16 @@ describe('Accessory', () => {
           callbackPromise,
           PromiseTimeout(500),
         ])
-        expect(callback).toHaveBeenCalledWith(undefined, { characteristics: [] })
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          undefined,
+          { characteristics: [] },
+        ])))
       })
 
       it('identify Write with a plugin onSet handler calls it, identifies, and warns about nothing', async () => {
         const warnings: string[] = []
         accessory.on(AccessoryEventTypes.CHARACTERISTIC_WARNING, warning => warnings.push(warning.message))
-        const onSet = vi.fn()
+        const onSet = mock.fn()
         accessory.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Identify).onSet(onSet)
         accessory.on(AccessoryEventTypes.IDENTIFY, (_paired: boolean, identified: IdentifyCallback) => identified())
 
@@ -5194,10 +5297,11 @@ describe('Accessory', () => {
           aid,
           iid: iids.identify,
           status: HAPStatus.SUCCESS,
+          value: undefined,
         })
 
-        expect(onSet).toHaveBeenCalledTimes(1)
-        expect(warnings).toEqual([])
+        assert.equal(onSet.mock.callCount(), 1)
+        assert.deepEqual(warnings, [])
       })
 
       it('identify Write answers with the status the identify listener reports', async () => {
@@ -5221,12 +5325,12 @@ describe('Accessory', () => {
 
         for (const target of [accessory, restored]) {
           const identify = target.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Identify)
-          expect(identify.listenerCount(CharacteristicEventTypes.SET)).toBe(0)
+          assert.equal(identify.listenerCount(CharacteristicEventTypes.SET), 0)
         }
       })
 
       it('identify Write of false is answered without identifying', async () => {
-        const identify = vi.fn()
+        const identify = mock.fn()
         accessory.on(AccessoryEventTypes.IDENTIFY, identify)
 
         // @ts-expect-error: private access
@@ -5241,12 +5345,20 @@ describe('Accessory', () => {
           callbackPromise,
           PromiseTimeout(500),
         ])
-        expect(callback).toHaveBeenCalledWith(undefined, {
-          characteristics: [
-            { aid, iid: iids.identify, status: HAPStatus.SUCCESS },
-          ],
-        })
-        expect(identify).not.toHaveBeenCalled()
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          undefined,
+          {
+            characteristics: [
+              {
+                aid,
+                iid: iids.identify,
+                status: HAPStatus.SUCCESS,
+                value: undefined,
+              },
+            ],
+          },
+        ])))
+        assert.equal(identify.mock.callCount(), 0)
       })
     })
 
@@ -5274,10 +5386,12 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         accessory.handleResource({ 'resource-type': 'unknown' }, callback, buildEmitterConnection())
 
-        expect(callback).toHaveBeenCalledWith({
-          httpCode: HAPHTTPCode.NOT_FOUND,
-          status: HAPStatus.RESOURCE_DOES_NOT_EXIST,
-        })
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          {
+            httpCode: HAPHTTPCode.NOT_FOUND,
+            status: HAPStatus.RESOURCE_DOES_NOT_EXIST,
+          },
+        ])))
       })
 
       it('missing camera controller', () => {
@@ -5290,18 +5404,20 @@ describe('Accessory', () => {
           'image-height': 200,
         }, callback, buildEmitterConnection())
 
-        expect(callback).toHaveBeenCalledWith({
-          httpCode: HAPHTTPCode.NOT_FOUND,
-          status: HAPStatus.RESOURCE_DOES_NOT_EXIST,
-        })
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          {
+            httpCode: HAPHTTPCode.NOT_FOUND,
+            status: HAPStatus.RESOURCE_DOES_NOT_EXIST,
+          },
+        ])))
       })
 
       it('retrieve image resource', async () => {
         await testRequestResponse()
-        expect(callback).toHaveBeenCalledWith(undefined, MOCK_IMAGE)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [undefined, MOCK_IMAGE])))
 
         await testRequestResponse({ aid: 1 })
-        expect(callback).toHaveBeenCalledWith(undefined, MOCK_IMAGE)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [undefined, MOCK_IMAGE])))
       })
 
       it('retrieve image resource on bridge', async () => {
@@ -5309,10 +5425,10 @@ describe('Accessory', () => {
         accessory._assignIDs(accessory._identifierCache!)
 
         await testRequestResponse()
-        expect(callback).toHaveBeenCalledWith(undefined, MOCK_IMAGE)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [undefined, MOCK_IMAGE])))
 
         await testRequestResponse({ aid: 1 })
-        expect(callback).toHaveBeenCalledWith(undefined, MOCK_IMAGE)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [undefined, MOCK_IMAGE])))
       })
 
       it('retrieve image resource on bridged accessory', async () => {
@@ -5323,22 +5439,26 @@ describe('Accessory', () => {
 
         accessory.addBridgedAccessory(bridged)
         accessory._assignIDs(accessory._identifierCache!)
-        expect(bridged.aid).toBeDefined()
+        assert.notEqual(bridged.aid, undefined)
 
         await testRequestResponse()
-        expect(callback).toHaveBeenCalledWith({
-          httpCode: HAPHTTPCode.NOT_FOUND,
-          status: HAPStatus.RESOURCE_DOES_NOT_EXIST,
-        })
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          {
+            httpCode: HAPHTTPCode.NOT_FOUND,
+            status: HAPStatus.RESOURCE_DOES_NOT_EXIST,
+          },
+        ])))
 
         await testRequestResponse({ aid: 1 })
-        expect(callback).toHaveBeenCalledWith({
-          httpCode: HAPHTTPCode.NOT_FOUND,
-          status: HAPStatus.RESOURCE_DOES_NOT_EXIST,
-        })
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          {
+            httpCode: HAPHTTPCode.NOT_FOUND,
+            status: HAPStatus.RESOURCE_DOES_NOT_EXIST,
+          },
+        ])))
 
         await testRequestResponse({ aid: bridged.aid! })
-        expect(callback).toHaveBeenCalledWith(undefined, MOCK_IMAGE)
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [undefined, MOCK_IMAGE])))
       })
 
       it('properly forward erroneous conditions', async () => {
@@ -5347,7 +5467,9 @@ describe('Accessory', () => {
           .value = false
 
         await testRequestResponse()
-        expect(callback).toHaveBeenCalledWith({ httpCode: HAPHTTPCode.MULTI_STATUS, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE })
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          { httpCode: HAPHTTPCode.MULTI_STATUS, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE },
+        ])))
       })
 
       it('takes back the close listener and the max-listener slot a snapshot adds to a connection that stays open once it settles, answered and refused',
@@ -5360,24 +5482,26 @@ describe('Accessory', () => {
           const before = held()
           const pending = testRequestResponse({}, open)
 
-          expect(held()).toEqual([before[0] + 1, before[1] + 1])
+          assert.deepEqual(held(), [before[0] + 1, before[1] + 1])
 
           await pending
 
-          expect(callback).toHaveBeenCalledWith(undefined, MOCK_IMAGE)
-          expect(held()).toEqual(before)
+          assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [undefined, MOCK_IMAGE])))
+          assert.deepEqual(held(), before)
 
-          callback.mockReset()
+          resetCallback()
           cameraController.recordingManagement!.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
 
           const refused = testRequestResponse({}, open)
 
-          expect(held()).toEqual([before[0] + 1, before[1] + 1])
+          assert.deepEqual(held(), [before[0] + 1, before[1] + 1])
 
           await refused
 
-          expect(callback).toHaveBeenCalledWith({ httpCode: HAPHTTPCode.MULTI_STATUS, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE })
-          expect(held()).toEqual(before)
+          assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+            { httpCode: HAPHTTPCode.MULTI_STATUS, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE },
+          ])))
+          assert.deepEqual(held(), before)
         })
     })
 
@@ -5402,7 +5526,7 @@ describe('Accessory', () => {
         fakeTime.install({
           fake: ['setTimeout'],
         })
-        characteristicWarningHandler = vi.fn()
+        characteristicWarningHandler = mock.fn()
         // @ts-expect-error: private access
         accessory.sendCharacteristicWarning = characteristicWarningHandler
       })
@@ -5411,6 +5535,10 @@ describe('Accessory', () => {
         fakeTime.uninstall()
         adjustTimeouts(originalWarning, originalTimeoutAfterWarning)
       })
+
+      // Whether the handler was told of a warning of the type given about the characteristic, whatever its message says.
+      const warnedOf = (type: CharacteristicWarningType): boolean => callArguments(characteristicWarningHandler)
+        .some(given => isDeepStrictEqual(given, [onCharacteristic, type, given[2]]) && given[2] !== undefined && given[2] !== null)
 
       it('slow read notification', { timeout: 5000 }, async () => {
         adjustTimeouts(60, 10000)
@@ -5429,25 +5557,27 @@ describe('Accessory', () => {
         }, callback)
 
         await fakeTime.advanceAsync(2)
-        expect(callback).not.toHaveBeenCalled()
+        assert.equal(callback.mock.callCount(), 0)
 
         await fakeTime.advanceAsync(70)
-        expect(characteristicWarningHandler)
-          .toHaveBeenCalledWith(onCharacteristic, CharacteristicWarningType.SLOW_READ, expect.anything())
+        assert.ok(warnedOf(CharacteristicWarningType.SLOW_READ))
 
         const eventResult = await getEvent
         eventResult[0](undefined, true)
 
         await callbackPromise
-        expect(callback).toHaveBeenCalledWith(undefined, {
-          characteristics: [
-            {
-              aid,
-              iid: iids.on,
-              value: 1,
-            },
-          ],
-        })
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          undefined,
+          {
+            characteristics: [
+              {
+                aid,
+                iid: iids.on,
+                value: 1,
+              },
+            ],
+          },
+        ])))
       })
 
       it('timeout read notification', { timeout: 5000 }, async () => {
@@ -5467,27 +5597,74 @@ describe('Accessory', () => {
         }, callback)
 
         await fakeTime.advanceAsync(2)
-        expect(callback).not.toHaveBeenCalled()
+        assert.equal(callback.mock.callCount(), 0)
 
         await fakeTime.advanceAsync(70)
-        expect(characteristicWarningHandler)
-          .toHaveBeenCalledWith(onCharacteristic, CharacteristicWarningType.SLOW_READ, expect.anything())
-        expect(characteristicWarningHandler)
-          .toHaveBeenCalledWith(onCharacteristic, CharacteristicWarningType.TIMEOUT_READ, expect.anything())
+        assert.ok(warnedOf(CharacteristicWarningType.SLOW_READ))
+        assert.ok(warnedOf(CharacteristicWarningType.TIMEOUT_READ))
 
         const eventResult = await getEvent
         eventResult[0](undefined, true)
 
         await callbackPromise
-        expect(callback).toHaveBeenCalledWith(undefined, {
-          characteristics: [
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          undefined,
+          {
+            characteristics: [
+              {
+                aid,
+                iid: iids.on,
+                status: HAPStatus.OPERATION_TIMED_OUT,
+              },
+            ],
+          },
+        ])))
+      })
+
+      it('should send no second response where a handler answers after its read timed out', { timeout: 5000 }, async () => {
+        adjustTimeouts(10, 50)
+
+        const getEvent: Promise<[CharacteristicGetCallback]> = awaitEventOnce(onCharacteristic, CharacteristicEventTypes.GET)
+        const respond = mock.fn()
+
+        // @ts-expect-error: private access
+        accessory.handleGetCharacteristics(connection, {
+          ids: [
+            { aid, iid: iids.on },
+          ],
+          includeMeta: false,
+          includeEvent: false,
+          includeType: false,
+          includePerms: false,
+        }, respond)
+
+        // The clock runs past the warning to the moment the read is answered as timed out.
+        await fakeTime.advanceAsync(60)
+
+        const timedOut = [
+          [
+            undefined,
             {
-              aid,
-              iid: iids.on,
-              status: HAPStatus.OPERATION_TIMED_OUT,
+              characteristics: [
+                {
+                  aid,
+                  iid: iids.on,
+                  status: HAPStatus.OPERATION_TIMED_OUT,
+                },
+              ],
             },
           ],
-        })
+        ]
+
+        assert.deepEqual(callArguments(respond), timedOut)
+
+        const [answer] = await getEvent
+
+        answer(undefined, true)
+        await settle()
+
+        // The late answer is neither sent nor added to the response the read was already given.
+        assert.deepEqual(callArguments(respond), timedOut)
       })
 
       it('slow write notification', { timeout: 5000 }, async () => {
@@ -5503,26 +5680,29 @@ describe('Accessory', () => {
         }, callback)
 
         await fakeTime.advanceAsync(2)
-        expect(callback).not.toHaveBeenCalled()
+        assert.equal(callback.mock.callCount(), 0)
 
         await fakeTime.advanceAsync(70)
-        expect(characteristicWarningHandler)
-          .toHaveBeenCalledWith(onCharacteristic, CharacteristicWarningType.SLOW_WRITE, expect.anything())
+        assert.ok(warnedOf(CharacteristicWarningType.SLOW_WRITE))
 
         const eventResult = await setEvent
-        expect(eventResult[0]).toBe(true)
+        assert.equal(eventResult[0], true)
         eventResult[1]()
 
         await callbackPromise
-        expect(callback).toHaveBeenCalledWith(undefined, {
-          characteristics: [
-            {
-              aid,
-              iid: iids.on,
-              status: HAPStatus.SUCCESS,
-            },
-          ],
-        })
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          undefined,
+          {
+            characteristics: [
+              {
+                aid,
+                iid: iids.on,
+                status: HAPStatus.SUCCESS,
+                value: undefined,
+              },
+            ],
+          },
+        ])))
       })
 
       it('timeout write notification', { timeout: 5000 }, async () => {
@@ -5538,28 +5718,29 @@ describe('Accessory', () => {
         }, callback)
 
         await fakeTime.advanceAsync(2)
-        expect(callback).not.toHaveBeenCalled()
+        assert.equal(callback.mock.callCount(), 0)
 
         await fakeTime.advanceAsync(70)
-        expect(characteristicWarningHandler)
-          .toHaveBeenCalledWith(onCharacteristic, CharacteristicWarningType.SLOW_WRITE, expect.anything())
-        expect(characteristicWarningHandler)
-          .toHaveBeenCalledWith(onCharacteristic, CharacteristicWarningType.TIMEOUT_WRITE, expect.anything())
+        assert.ok(warnedOf(CharacteristicWarningType.SLOW_WRITE))
+        assert.ok(warnedOf(CharacteristicWarningType.TIMEOUT_WRITE))
 
         const eventResult = await setEvent
-        expect(eventResult[0]).toBe(true)
+        assert.equal(eventResult[0], true)
         eventResult[1]()
 
         await callbackPromise
-        expect(callback).toHaveBeenCalledWith(undefined, {
-          characteristics: [
-            {
-              aid,
-              iid: iids.on,
-              status: HAPStatus.OPERATION_TIMED_OUT,
-            },
-          ],
-        })
+        assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [
+          undefined,
+          {
+            characteristics: [
+              {
+                aid,
+                iid: iids.on,
+                status: HAPStatus.OPERATION_TIMED_OUT,
+              },
+            ],
+          },
+        ])))
       })
     })
   })
@@ -5596,22 +5777,20 @@ describe('Accessory', () => {
     for (const { info, permission } of clients) {
       paired.addPairedClient(info.username, info.publicKey, permission)
     }
-    vi.spyOn(AccessoryInfo, 'load').mockReturnValue(paired)
+    const load = mock.method(AccessoryInfo, 'load', () => paired)
+    afterRow(() => {
+      load.mock.restore()
+    })
     accessory.configureController(camera)
     bridge?.addBridgedAccessory(accessory)
 
-    const published = bridge ?? accessory
-    const listening: Promise<[port: number, hostname: string]> = awaitEventOnce(published, AccessoryEventTypes.LISTENING)
-
-    await published.publish({
+    const port = await publishOnLoopback(bridge ?? accessory, {
       advertiser: MDNSAdvertiser.BONJOUR,
       category: bridge ? Categories.BRIDGE : Categories.IP_CAMERA,
       pincode: paired.pincode,
       port: 0,
       username: serverUsername,
     })
-
-    const [port] = await listening
 
     return Promise.all(clients.map(async ({ info }) => {
       const client = new HAPHTTPClient('127.0.0.1', port)
@@ -5694,11 +5873,7 @@ describe('Accessory', () => {
         ], bridge)
         const point = accessory.getService(Service.CameraBufferManagement)!.getCharacteristic(Characteristic.CameraRecordingPublishingPoint)
         const certificate = accessory.getService(Service.CameraClientCertificateManagement)!.getCharacteristic(Characteristic.CameraClientCertificate)
-        const handlerReads = [
-          vi.spyOn(point, 'handleGetRequest'),
-          vi.spyOn(certificate, 'handleGetRequest'),
-          vi.spyOn(targetList, 'handleGetRequest'),
-        ]
+        const handlerReads = [point, certificate, targetList].map(characteristic => mock.method(characteristic, 'handleGetRequest'))
         const ids = [point, certificate, targetList].map(({ iid }) => ({ aid: accessory.aid!, iid: iid! }))
         const fetched = async (client: HAPHTTPClient): Promise<unknown[]> => {
           const { accessories } = await client.sendAccessoriesRequest()
@@ -5719,21 +5894,22 @@ describe('Accessory', () => {
         const userPast = await fetched(user)
         const adminInside = await fetched(admin)
 
-        expect(adminFirst.every(value => (typeof value === 'string') && (value.length > 0))).toBe(true)
-        expect(adminFirst[2]).toBe('AQEB')
+        assert.equal(adminFirst.every(value => (typeof value === 'string') && (value.length > 0)), true)
+        assert.equal(adminFirst[2], 'AQEB')
         for (const values of [userInside, userPast]) {
-          expect(values).toEqual(['', '', ''])
+          assert.deepEqual(values, ['', '', ''])
         }
-        expect(adminInside).toEqual(['', '', 'AQEB'])
-        expect(handlerReads.map(read => read.mock.calls.length)).toEqual([1, 1, 1])
+        assert.deepEqual(adminInside, ['', '', 'AQEB'])
+        assert.deepEqual(handlerReads.map(read => read.mock.callCount()), [1, 1, 1])
 
         const userRead = await user.sendCharacteristicRead(ids)
         const adminRead = await admin.sendCharacteristicRead(ids)
 
-        expect(userRead.body.characteristics.map(({ status }) => status)).toEqual(ids.map(() => HAPStatus.INSUFFICIENT_PRIVILEGES))
+        assert.deepEqual(userRead.body.characteristics.map(({ status }) => status), ids.map(() => HAPStatus.INSUFFICIENT_PRIVILEGES))
         // A read answers its characteristics in the order their reads settle, which is why each is looked for whatever its place.
-        expect(adminRead.body.characteristics).toHaveLength(ids.length)
-        expect(adminRead.body.characteristics).toEqual(expect.arrayContaining(ids.map(({ aid, iid }, index) => ({ aid, iid, value: adminFirst[index] }))))
+        assert.equal(adminRead.body.characteristics.length, ids.length)
+        assert.ok(ids.every(({ aid, iid }, index) => adminRead.body.characteristics
+          .some(read => isDeepStrictEqual(read, { aid, iid, value: adminFirst[index] }))))
 
         admin.destroy()
         user.destroy()
@@ -5747,7 +5923,7 @@ describe('Accessory', () => {
     it('aborts the signal of a pending snapshot of a camera with the block as the connection its resource request arrived on is destroyed', async () => {
       const snapshot = snapshotFunction()
 
-      snapshot.mockImplementation(async () => await deferred<Buffer>().promise)
+      snapshot.mock.mockImplementation(async () => await deferred<Buffer>().promise)
 
       const client = await pairedCameraClient(new CameraController(capabilitiesCameraOptions({
         snapshot,
@@ -5762,16 +5938,16 @@ describe('Accessory', () => {
         'resource-type': ResourceRequestType.IMAGE,
       }).catch(() => undefined)
 
-      await until(() => snapshot.mock.calls.length === 1)
+      await until(() => snapshot.mock.callCount() === 1)
 
-      const [[, signal]] = snapshot.mock.calls
+      const [[, signal]] = callArguments(snapshot)
 
-      expect(signal.aborted).toBe(false)
+      assert.equal(signal.aborted, false)
 
       client.destroy()
       await until(() => signal.aborted)
 
-      expect(signal.aborted).toBe(true)
+      assert.equal(signal.aborted, true)
     })
   })
 
@@ -5811,32 +5987,32 @@ describe('Accessory', () => {
       })
       const tcpServer = server.tcpServer!
 
-      expect(written.body!.characteristics[0].status).toBe(HAPStatus.SUCCESS)
-      expect(server.preparedSessions).toHaveLength(1)
-      expect(tcpServer.listening).toBe(true)
+      assert.equal(written.body!.characteristics[0].status, HAPStatus.SUCCESS)
+      assert.equal(server.preparedSessions.length, 1)
+      assert.equal(tcpServer.listening, true)
 
       await accessory.unpublish()
       await client.waitForClose()
       await until(() => !tcpServer.listening)
 
-      expect(server.preparedSessions).toEqual([])
-      expect(server.connections).toEqual([])
-      expect(server.tcpServer).toBeUndefined()
+      assert.deepEqual(server.preparedSessions, [])
+      assert.deepEqual(server.connections, [])
+      assert.equal(server.tcpServer, undefined)
       await until(() => handles().every((count, index) => count <= before[index]))
     })
   })
 
   describe('characteristicWarning', () => {
-    let consoleWarnSpy: MockInstance
+    let consoleWarnSpy: AnyMock
 
     beforeEach(() => {
       // Mock console.warn before each test that needs it
-      consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      consoleWarnSpy = mock.method(console, 'warn', () => {})
     })
 
     afterEach(() => {
       // Restore console.warn after each test
-      consoleWarnSpy.mockRestore()
+      consoleWarnSpy.mock.restore()
     })
 
     it('emit characteristic warning', () => {
@@ -5846,7 +6022,7 @@ describe('Accessory', () => {
       const on = service.getCharacteristic(Characteristic.On)
 
       on.updateValue({})
-      expect(callback).toHaveBeenCalledTimes(1)
+      assert.equal(callback.mock.callCount(), 1)
     })
 
     it('forward characteristic on bridged accessory', () => {
@@ -5861,14 +6037,14 @@ describe('Accessory', () => {
       const on = service.getCharacteristic(Characteristic.On)
 
       on.updateValue({})
-      expect(callback).toHaveBeenCalledTimes(2)
+      assert.equal(callback.mock.callCount(), 2)
     })
 
     it('should run without characteristic warning handler', () => {
       const service = accessory.addService(Service.Lightbulb, 'Light')
       const on = service.getCharacteristic(Characteristic.On)
 
-      expect(() => on.updateValue({})).not.toThrow()
+      assert.doesNotThrow(() => on.updateValue({}))
     })
   })
 
@@ -5876,14 +6052,14 @@ describe('Accessory', () => {
     const HOUR = 60 * 60 * 1000
     // A password setting cut short: its required flag's type and declared length, and no value after them.
     const CUT_SHORT = Buffer.from([0x02, 0x01]).toString('base64')
-    let warn: MockInstance
+    let warn: AnyMock
 
     beforeEach(() => {
-      warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      warn = mock.method(console, 'warn', () => {})
     })
 
     afterEach(() => {
-      warn.mockRestore()
+      warn.mock.restore()
       fakeTime.uninstall()
     })
 
@@ -5907,8 +6083,8 @@ describe('Accessory', () => {
         throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
       })
 
-      expect(await hubWrite(accessory, on, true)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect(warn).not.toHaveBeenCalled()
+      assert.equal(await hubWrite(accessory, on, true), HAPStatus.INVALID_VALUE_IN_REQUEST)
+      assert.equal(warn.mock.callCount(), 0)
     })
 
     it('warns of a characteristic\'s unreadable writes at the first, and after it only once an hour has passed, counting every such write since', async () => {
@@ -5924,10 +6100,10 @@ describe('Accessory', () => {
       for (const at of [0, 1, HOUR - 1, HOUR, -HOUR]) {
         fakeTime.setWall(start + at)
 
-        expect(await hubWrite(watched, password, CUT_SHORT)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        assert.equal(await hubWrite(watched, password, CUT_SHORT), HAPStatus.INVALID_VALUE_IN_REQUEST)
       }
 
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(callArguments(warn), [
         [sentence],
         [`${sentence} HAP-NodeJS has refused 3 such writes since the last warning.`],
         [`${sentence} HAP-NodeJS has refused 1 such write since the last warning.`],
@@ -5942,10 +6118,10 @@ describe('Accessory', () => {
       bridge.addBridgedAccessories([first.accessory, second.accessory])
 
       for (const { password } of [first, second, first]) {
-        expect(await hubWrite(bridge, password, CUT_SHORT)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        assert.equal(await hubWrite(bridge, password, CUT_SHORT), HAPStatus.INVALID_VALUE_IN_REQUEST)
       }
 
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(callArguments(warn), [
         [
           unreadableWriteSentence('Television', first.password.displayName),
         ],
@@ -5961,8 +6137,8 @@ describe('Accessory', () => {
 
       bridge.addBridgedAccessory(bridged)
 
-      expect(await hubWrite(bridge, password, CUT_SHORT)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect(warn.mock.calls).toEqual([
+      assert.equal(await hubWrite(bridge, password, CUT_SHORT), HAPStatus.INVALID_VALUE_IN_REQUEST)
+      assert.deepEqual(callArguments(warn), [
         [
           unreadableWriteSentence('Television', password.displayName),
         ],
@@ -5982,31 +6158,31 @@ describe('Accessory', () => {
       accessory.addService(switchService)
 
       const json = Accessory.serialize(accessory)
-      expect(json.displayName).toEqual(accessory.displayName)
-      expect(json.UUID).toEqual(accessory.UUID)
-      expect(json.category).toEqual(Categories.LIGHTBULB)
+      assert.deepEqual(json.displayName, accessory.displayName)
+      assert.deepEqual(json.UUID, accessory.UUID)
+      assert.deepEqual(json.category, Categories.LIGHTBULB)
 
-      expect(json.services).toBeDefined()
-      expect(json.services.length).toEqual(3) // 2 above + accessory information service
-      expect(json.linkedServices).toBeDefined()
-      expect(Object.keys(json.linkedServices!)).toEqual([`${lightService.UUID}subtype`])
-      expect(Object.values(json.linkedServices!)).toEqual([
+      assert.notEqual(json.services, undefined)
+      assert.deepEqual(json.services.length, 3) // 2 above + accessory information service
+      assert.notEqual(json.linkedServices, undefined)
+      assert.deepEqual(Object.keys(json.linkedServices!), [`${lightService.UUID}subtype`])
+      assert.deepEqual(Object.values(json.linkedServices!), [
         [`${switchService.UUID}subtype`],
       ])
     })
   })
 
   describe('deserialize', () => {
-    let consoleWarnSpy: MockInstance
+    let consoleWarnSpy: AnyMock
 
     beforeEach(() => {
       // Mock console.warn before each test that needs it
-      consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      consoleWarnSpy = mock.method(console, 'warn', () => {})
     })
 
     afterEach(() => {
       // Restore console.warn after each test
-      consoleWarnSpy.mockRestore()
+      consoleWarnSpy.mock.restore()
     })
 
     it('deserialize legacy json from homebridge', () => {
@@ -6039,12 +6215,12 @@ describe('Accessory', () => {
 
       const accessory = Accessory.deserialize(json)
 
-      expect(accessory.displayName).toEqual(json.displayName)
-      expect(accessory.UUID).toEqual(json.UUID)
-      expect(accessory.category).toEqual(json.category)
+      assert.deepEqual(accessory.displayName, json.displayName)
+      assert.deepEqual(accessory.UUID, json.UUID)
+      assert.deepEqual(accessory.category, json.category)
 
-      expect(accessory.services).toBeDefined()
-      expect(accessory.services.length).toEqual(2)
+      assert.notEqual(accessory.services, undefined)
+      assert.deepEqual(accessory.services.length, 2)
     })
 
     it('a restored accessory keeps a single primary service', () => {
@@ -6056,11 +6232,11 @@ describe('Accessory', () => {
       const alpha = restored.getServiceById(Service.Switch, 'a')!
       const beta = restored.getServiceById(Service.Switch, 'b')!
       // @ts-expect-error: private access
-      expect(restored.primaryService).toBe(alpha)
+      assert.equal(restored.primaryService, alpha)
 
       beta.setPrimaryService()
-      expect(alpha.isPrimaryService).toBeFalsy()
-      expect(beta.isPrimaryService).toBeTruthy()
+      assert.ok(!alpha.isPrimaryService)
+      assert.ok(beta.isPrimaryService)
     })
 
     it('a restored accessory with two primary services keeps only the first', () => {
@@ -6073,7 +6249,7 @@ describe('Accessory', () => {
       }
 
       const restored = Accessory.deserialize(json)
-      expect(restored.services.filter(service => service.isPrimaryService)).toEqual([
+      assert.deepEqual(restored.services.filter(service => service.isPrimaryService), [
         restored.getServiceById(Service.Switch, 'a'),
       ])
     })
@@ -6145,15 +6321,15 @@ describe('Accessory', () => {
 
       const accessory = Accessory.deserialize(json)
 
-      expect(accessory.displayName).toEqual(json.displayName)
-      expect(accessory.UUID).toEqual(json.UUID)
-      expect(accessory.category).toEqual(json.category)
+      assert.deepEqual(accessory.displayName, json.displayName)
+      assert.deepEqual(accessory.UUID, json.UUID)
+      assert.deepEqual(accessory.category, json.category)
 
-      expect(accessory.services).toBeDefined()
-      expect(accessory.services.length).toEqual(3)
-      expect(accessory.getService(Service.Lightbulb)).toBeDefined()
-      expect(accessory.getService(Service.Lightbulb)!.linkedServices.length).toEqual(1)
-      expect(accessory.getService(Service.Lightbulb)!.linkedServices[0].UUID).toEqual(Service.Switch.UUID)
+      assert.notEqual(accessory.services, undefined)
+      assert.deepEqual(accessory.services.length, 3)
+      assert.notEqual(accessory.getService(Service.Lightbulb), undefined)
+      assert.deepEqual(accessory.getService(Service.Lightbulb)!.linkedServices.length, 1)
+      assert.deepEqual(accessory.getService(Service.Lightbulb)!.linkedServices[0].UUID, Service.Switch.UUID)
     })
   })
 
@@ -6180,36 +6356,43 @@ describe('Accessory', () => {
     }
 
     it('parse unspecified ipv6 address', () => {
-      expect(callParseBindOption('::')).toEqual({
+      assert.deepEqual(callParseBindOption('::'), {
         serverAddress: '::',
+        advertiserAddress: undefined,
+        serviceRestrictedAddress: undefined,
+        serviceDisableIpv6: undefined,
       })
     })
 
     it('parse unspecified ipv4 address', () => {
-      expect(callParseBindOption('0.0.0.0')).toEqual({
+      assert.deepEqual(callParseBindOption('0.0.0.0'), {
         serverAddress: '0.0.0.0',
+        advertiserAddress: undefined,
+        serviceRestrictedAddress: undefined,
         serviceDisableIpv6: true,
       })
     })
 
     it('parse interface names', () => {
-      expect(callParseBindOption(['en0', 'lo0'])).toEqual({
+      assert.deepEqual(callParseBindOption(['en0', 'lo0']), {
         serverAddress: '::',
         advertiserAddress: ['en0', 'lo0'],
         serviceRestrictedAddress: ['en0', 'lo0'],
+        serviceDisableIpv6: undefined,
       })
     })
 
     it('parse interface names with explicit ipv6 support', () => {
-      expect(callParseBindOption(['en0', 'lo0', '::'])).toEqual({
+      assert.deepEqual(callParseBindOption(['en0', 'lo0', '::']), {
         serverAddress: '::',
         advertiserAddress: ['en0', 'lo0'],
         serviceRestrictedAddress: ['en0', 'lo0'],
+        serviceDisableIpv6: undefined,
       })
     })
 
     it('parse interface names ipv4 only', () => {
-      expect(callParseBindOption(['en0', 'lo0', '0.0.0.0'])).toEqual({
+      assert.deepEqual(callParseBindOption(['en0', 'lo0', '0.0.0.0']), {
         serverAddress: '0.0.0.0',
         advertiserAddress: ['en0', 'lo0'],
         serviceRestrictedAddress: ['en0', 'lo0'],
@@ -6218,30 +6401,34 @@ describe('Accessory', () => {
     })
 
     it('parse ipv4 address', () => {
-      expect(callParseBindOption('169.254.104.90')).toEqual({
+      assert.deepEqual(callParseBindOption('169.254.104.90'), {
         serverAddress: '0.0.0.0',
         advertiserAddress: ['169.254.104.90'],
         serviceRestrictedAddress: ['169.254.104.90'],
+        serviceDisableIpv6: undefined,
       })
 
-      expect(callParseBindOption(['169.254.104.90', '192.168.1.4'])).toEqual({
+      assert.deepEqual(callParseBindOption(['169.254.104.90', '192.168.1.4']), {
         serverAddress: '0.0.0.0',
         advertiserAddress: ['169.254.104.90', '192.168.1.4'],
         serviceRestrictedAddress: ['169.254.104.90', '192.168.1.4'],
+        serviceDisableIpv6: undefined,
       })
     })
 
     it('parse ipv6 address', () => {
-      expect(callParseBindOption('2001:db8::')).toEqual({
+      assert.deepEqual(callParseBindOption('2001:db8::'), {
         serverAddress: '::',
         advertiserAddress: ['2001:db8::'],
         serviceRestrictedAddress: ['2001:db8::'],
+        serviceDisableIpv6: undefined,
       })
 
-      expect(callParseBindOption(['2001:db8::', '2001:db8::1'])).toEqual({
+      assert.deepEqual(callParseBindOption(['2001:db8::', '2001:db8::1']), {
         serverAddress: '::',
         advertiserAddress: ['2001:db8::', '2001:db8::1'],
         serviceRestrictedAddress: ['2001:db8::', '2001:db8::1'],
+        serviceDisableIpv6: undefined,
       })
     })
   })

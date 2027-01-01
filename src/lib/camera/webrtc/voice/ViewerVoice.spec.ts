@@ -1,17 +1,18 @@
 import type { Buffer as NodeBuffer } from 'node:buffer'
-import type { Mock } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { KeepingSink } from '../../../../test-utils/talkbackSink.js'
 import type { TalkbackSink, Talker } from '../../StreamingOptions.js'
 import type { SFrameStreamKeys } from '../sframe.js'
 import type { ViewerVoiceSetting, VoiceKind, VoicePlace } from './ViewerVoice.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 
-import { expect, vi } from 'vitest'
 import { RtpHeader, RtpPacket } from 'werift'
 
+import { callArguments } from '../../../../test-utils/callArguments.js'
 import { captureDebug, endDebugCapture } from '../../../../test-utils/engineDebug.js'
 import { detachedReporter } from '../../../../test-utils/reporterFixtures.js'
 import { titleValue } from '../../../../test-utils/runner/titleValue.js'
@@ -22,6 +23,9 @@ import { SessionTalkback } from '../../session/SessionTalkback.js'
 import { deriveStreamKeys } from '../sframe.js'
 import { ReceiveKeys } from './ReceiveKeys.js'
 import { BETTER_VOICE, DEPENDABLE_VOICE, ViewerVoice } from './ViewerVoice.js'
+
+// The derivation of a stream's keys as the mock its stand-in makes, which lets a row read what each stream was keyed by and the keys it was derived.
+const derivation = deriveStreamKeys as Mock<typeof deriveStreamKeys>
 
 const SESSION_IDENTIFIER = '5d2c1b0a-9f8e-4d7c-b6a5-948372615041'
 
@@ -181,7 +185,7 @@ function harness(options: HarnessOptions = {}): Harness {
   const store = new ReceiveKeys()
   const stack = new DisposableStack()
   const sinks = new Map<bigint, KeepingSink>()
-  const start = vi.fn((keyId: bigint, talker: Talker): TalkbackSink | undefined => {
+  const start = mock.fn((keyId: bigint, talker: Talker): TalkbackSink | undefined => {
     if (declines.includes(keyId)) {
       return undefined
     }
@@ -322,9 +326,7 @@ function play(reader: ViewerVoice, events: readonly Event[]): void {
 
 // The keys each derivation made, by the SSRC they were derived for.
 function derivedFor(ssrc: number): SFrameStreamKeys[] {
-  const { calls, results } = vi.mocked(deriveStreamKeys).mock
-
-  return results.filter((_, index) => calls[index][0].ssrc === ssrc).map(result => result.value as SFrameStreamKeys)
+  return derivation.mock.calls.filter(call => call.arguments[0].ssrc === ssrc).map(call => call.result as SFrameStreamKeys)
 }
 
 function zeroed(keys: SFrameStreamKeys): boolean {
@@ -359,7 +361,7 @@ function closingLine(counts: { opened: number, stale?: number, unkeyed?: number,
 function errorLines(): string[] {
   const lines: string[] = []
 
-  vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+  mock.method(console, 'error', (...args: unknown[]) => {
     lines.push(args.map(String).join(' '))
   })
 
@@ -367,11 +369,11 @@ function errorLines(): string[] {
 }
 
 beforeEach(() => {
-  vi.mocked(deriveStreamKeys).mockClear()
+  derivation.mock.resetCalls()
 })
 
 afterEach(() => {
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 describe('viewerVoice', () => {
@@ -392,9 +394,9 @@ describe('viewerVoice', () => {
       reader.take(send(retransmitted, true))
       stack.dispose()
 
-      expect(deriveStreamKeys).not.toHaveBeenCalled()
-      expect(packets()).toEqual([])
-      expect(closingLines(lines)).toEqual([
+      assert.equal(derivation.mock.callCount(), 0)
+      assert.deepEqual(packets(), [])
+      assert.deepEqual(closingLines(lines), [
         closingLine({ opened: 0, viewers: 0, written: 0 }),
       ])
     })
@@ -417,10 +419,10 @@ describe('viewerVoice', () => {
       reader.take(send(dependable, true))
       stack.dispose()
 
-      expect(names(packets(OTHER_KEY_ID))).toEqual([
+      assert.deepEqual(names(packets(OTHER_KEY_ID)), [
         nameOf(dependable, 1),
       ])
-      expect(closingLines(lines)).toEqual([
+      assert.deepEqual(closingLines(lines), [
         closingLine({
           opened: 1,
           unkeyed: 1,
@@ -441,12 +443,12 @@ describe('viewerVoice', () => {
       reader.take(send(dependable, true, { counter: 6n }))
       stack.dispose()
 
-      expect(names(packets())).toEqual([
+      assert.deepEqual(names(packets()), [
         nameOf(dependable, 0),
         nameOf(dependable, 3),
       ])
-      expect(deriveStreamKeys).toHaveBeenCalledOnce()
-      expect(closingLines(lines)).toEqual([
+      assert.equal(derivation.mock.callCount(), 1)
+      assert.deepEqual(closingLines(lines), [
         closingLine({
           opened: 2,
           stale: 2,
@@ -477,14 +479,14 @@ describe('viewerVoice', () => {
 
       const [spoiled, kept] = derivedFor(DEPENDABLE_SSRC)
 
-      expect(names(packets())).toEqual([
+      assert.deepEqual(names(packets()), [
         nameOf(dependable, 1),
       ])
-      expect(derivedFor(DEPENDABLE_SSRC)).toHaveLength(2)
-      expect(zeroed(spoiled)).toBe(true)
-      expect(kept).not.toBe(spoiled)
-      expect(derivedFor(SECOND_DEPENDABLE_SSRC).map(zeroed)).toEqual([true])
-      expect(closingLines(lines)).toEqual([
+      assert.equal(derivedFor(DEPENDABLE_SSRC).length, 2)
+      assert.equal(zeroed(spoiled), true)
+      assert.notEqual(kept, spoiled)
+      assert.deepEqual(derivedFor(SECOND_DEPENDABLE_SSRC).map(zeroed), [true])
+      assert.deepEqual(closingLines(lines), [
         closingLine({
           opened: 1,
           unopened: 2,
@@ -504,14 +506,16 @@ describe('viewerVoice', () => {
 
       play(reader, merged(every(dependable, 0, 40, false), every(better, 0, 40, false)))
 
-      expect(start).not.toHaveBeenCalled()
-      expect(packets()).toEqual([])
+      assert.equal(start.mock.callCount(), 0)
+      assert.deepEqual(packets(), [])
 
       play(reader, merged(every(dependable, 60, 60, true), every(dependable, 80, 100, false)))
 
-      expect(start).toHaveBeenCalledExactlyOnceWith(KEY_ID, expect.objectContaining({ sensorUUID: SENSOR_UUID }))
-      expect(sinks.get(KEY_ID)?.sink.write).toHaveBeenCalledTimes(3)
-      expect(names(packets())).toEqual(namesOf(dependable, 60, 100))
+      assert.deepEqual(callArguments(start).map(([keyId, { sensorUUID }, ...rest]) => [keyId, sensorUUID, ...rest]), [
+        [KEY_ID, SENSOR_UUID],
+      ])
+      assert.equal(sinks.get(KEY_ID)?.sink.write.mock.callCount(), 3)
+      assert.deepEqual(names(packets()), namesOf(dependable, 60, 100))
     })
 
     it('starts a sink of its own for a viewer under a second key ID, each sink written its own viewer\'s packets alone while both talk at once', () => {
@@ -527,12 +531,12 @@ describe('viewerVoice', () => {
 
       play(reader, merged(every(dependable, 0, 200, true), every(second, 0, 200, true), every(better, 0, 200, true)))
 
-      expect(start.mock.calls.map(([keyId]) => keyId)).toEqual([
+      assert.deepEqual(callArguments(start).map(([keyId]) => keyId), [
         KEY_ID,
         OTHER_KEY_ID,
       ])
-      expect(names(packets())).toEqual(namesOf(dependable, 0, 20).concat(namesOf(better, 40, 200)))
-      expect(names(packets(OTHER_KEY_ID))).toEqual(namesOf(second, 0, 200))
+      assert.deepEqual(names(packets()), namesOf(dependable, 0, 20).concat(namesOf(better, 40, 200)))
+      assert.deepEqual(names(packets(OTHER_KEY_ID)), namesOf(second, 0, 200))
     })
 
     it('declines a viewer whose talkback the delegate declines alone, opening and counting none of its later packets and zeroing its keys', () => {
@@ -558,18 +562,18 @@ describe('viewerVoice', () => {
       }
 
       // The declined viewer's keys are zeroed at the decline, before the disposal zeroes every viewer's.
-      expect(derivedFor(DEPENDABLE_SSRC).map(zeroed)).toEqual([true])
+      assert.deepEqual(derivedFor(DEPENDABLE_SSRC).map(zeroed), [true])
 
       stack.dispose()
 
-      expect(start.mock.calls.map(([keyId]) => keyId)).toEqual([
+      assert.deepEqual(callArguments(start).map(([keyId]) => keyId), [
         KEY_ID,
         OTHER_KEY_ID,
       ])
-      expect(packets()).toEqual([])
-      expect(names(packets(OTHER_KEY_ID))).toEqual(namesOf(second, 0, 20))
-      expect(lines.filter(line => line.includes(`opened a voice packet of payload type 119 on SSRC ${DEPENDABLE_SSRC} `))).toHaveLength(1)
-      expect(closingLines(lines)).toEqual([
+      assert.deepEqual(packets(), [])
+      assert.deepEqual(names(packets(OTHER_KEY_ID)), namesOf(second, 0, 20))
+      assert.equal(lines.filter(line => line.includes(`opened a voice packet of payload type 119 on SSRC ${DEPENDABLE_SSRC} `)).length, 1)
+      assert.deepEqual(closingLines(lines), [
         closingLine({ opened: 3, viewers: 2, written: 2 }),
       ])
     })
@@ -649,8 +653,8 @@ describe('viewerVoice', () => {
         },
       ]
 
-      expect(packets().every(packet => packet.length === 12 + 5)).toBe(true)
-      expect(written(packets()).map(({ marker, name, payloadType, sequenceNumber, ssrc, timestamp, version }) => ({
+      assert.equal(packets().every(packet => packet.length === 12 + 5), true)
+      assert.deepEqual(written(packets()).map(({ marker, name, payloadType, sequenceNumber, ssrc, timestamp, version }) => ({
         marker,
         name,
         payloadType,
@@ -658,7 +662,7 @@ describe('viewerVoice', () => {
         ssrc,
         timestamp,
         version,
-      }))).toEqual(expected.map(({ index, marker, sequenceNumber, stream, timestamp }) => ({
+      })), expected.map(({ index, marker, sequenceNumber, stream, timestamp }) => ({
         marker,
         name: nameOf(stream, index),
         payloadType: AUDIO_PAYLOAD_TYPE,
@@ -667,9 +671,9 @@ describe('viewerVoice', () => {
         timestamp,
         version: 0x80,
       })))
-      expect(packets().map(packet => [
+      assert.deepEqual(packets().map(packet => [
         ...packet.subarray(12),
-      ])).toEqual(expected.map(({ index, stream }) => [
+      ]), expected.map(({ index, stream }) => [
         ...opus(stream.kind, true, stream.ssrc & 0xFF, index),
       ]))
     })
@@ -684,7 +688,7 @@ describe('viewerVoice', () => {
       // The better stream marks the moment 40 milliseconds in, past the wrap, and plays from there.
       play(marking.reader, merged(every(dependable, 0, 200, true), every(better, 0, 200, true)))
 
-      expect(written(marking.packets()).map(({ name, sequenceNumber, timestamp }) => ({ name, sequenceNumber, timestamp }))).toEqual([
+      assert.deepEqual(written(marking.packets()).map(({ name, sequenceNumber, timestamp }) => ({ name, sequenceNumber, timestamp })), [
         {
           index: 0,
           sequenceNumber: 0xFFFD,
@@ -742,11 +746,11 @@ describe('viewerVoice', () => {
       // dependable stream falls back after it.
       play(falling.reader, merged(every(lateDependable, 0, 700, true), every(lateBetter, 0, 360, true, -30)))
 
-      expect(written(falling.packets()).map(({ name, timestamp }) => [name, timestamp])).toEqual([
+      assert.deepEqual(written(falling.packets()).map(({ name, timestamp }) => [name, timestamp]), [
         ...namesOf(lateBetter, 0, 360).map((name, index) => [name, (lateOrigin + index * 40 * TICKS_PER_MILLISECOND) % TIMESTAMP_RANGE]),
         ...namesOf(lateDependable, 540, 700).map((name, index) => [name, (lateOrigin + (540 + index * 20) * TICKS_PER_MILLISECOND) % TIMESTAMP_RANGE]),
       ])
-      expect(gapsOf(falling.packets())).toEqual([
+      assert.deepEqual(gapsOf(falling.packets()), [
         ...Array.from<number>({ length: 9 }).fill(0),
         140,
         ...Array.from<number>({ length: 8 }).fill(0),
@@ -761,8 +765,8 @@ describe('viewerVoice', () => {
 
       play(reader, merged(every(dependable, 0, 40, false), every(dependable, 60, 60, true), every(dependable, 80, 120, false), every(dependable, 140, 200, true)))
 
-      expect(names(packets())).toEqual(namesOf(dependable, 60, 200))
-      expect(gapsOf(packets()).every(gap => gap === 0)).toBe(true)
+      assert.deepEqual(names(packets()), namesOf(dependable, 60, 200))
+      assert.equal(gapsOf(packets()).every(gap => gap === 0), true)
     })
 
     for (const { arrives, lateness, takes } of [
@@ -779,8 +783,8 @@ describe('viewerVoice', () => {
 
         play(reader, merged(every(dependable, 0, 400, true), every(better, 80, 400, true, lateness)))
 
-        expect(names(packets())).toEqual(namesOf(dependable, 0, takes - 20).concat(namesOf(better, takes, 400)))
-        expect(gapsOf(packets()).every(gap => gap === 0)).toBe(true)
+        assert.deepEqual(names(packets()), namesOf(dependable, 0, takes - 20).concat(namesOf(better, takes, 400)))
+        assert.equal(gapsOf(packets()).every(gap => gap === 0), true)
       })
     }
 
@@ -795,8 +799,8 @@ describe('viewerVoice', () => {
 
         play(reader, merged(every(dependable, 0, 400, true), every(better, 80 + offset, 400 + offset, true)))
 
-        expect(written(packets()).at(-1)?.duration).toBe(1920)
-        expect(gapsOf(packets()).filter(gap => gap !== 0)).toEqual([offset])
+        assert.equal(written(packets()).at(-1)?.duration, 1920)
+        assert.deepEqual(gapsOf(packets()).filter(gap => gap !== 0), [offset])
       }
     })
 
@@ -815,8 +819,8 @@ describe('viewerVoice', () => {
       }))
       play(reader, merged(every(dependable, 120, 400, true), every(better, 80, 400, true, 20)))
 
-      expect(names(packets())).toEqual(namesOf(dependable, 0, 140).concat(namesOf(better, 160, 400)))
-      expect(gapsOf(packets()).every(gap => gap === 0)).toBe(true)
+      assert.deepEqual(names(packets()), namesOf(dependable, 0, 140).concat(namesOf(better, 160, 400)))
+      assert.equal(gapsOf(packets()).every(gap => gap === 0), true)
     })
 
     it('marks nothing for a better packet exactly the keeping-pace bound behind the dependable stream, which plays on', () => {
@@ -827,7 +831,7 @@ describe('viewerVoice', () => {
       // The better stream's only packet ends at 40 milliseconds and arrives as the dependable stream's end reaches 160.
       play(reader, merged(every(dependable, 0, 200, true), every(better, 0, 0, true, 120)))
 
-      expect(names(packets())).toEqual(namesOf(dependable, 0, 200))
+      assert.deepEqual(names(packets()), namesOf(dependable, 0, 200))
     })
 
     it('holds nothing down at a stop for a better stream never read behind, which moves up at its first packet after the stop that keeps pace', () => {
@@ -840,7 +844,7 @@ describe('viewerVoice', () => {
       play(reader, merged(every(dependable, 0, 160, true), every(better, 0, 0, true, 120), every(dependable, 3000, 3200, true),
         every(better, 3000, 3200, true)))
 
-      expect(names(packets())).toEqual([
+      assert.deepEqual(names(packets()), [
         ...namesOf(dependable, 0, 160),
         ...namesOf(dependable, 3000, 3020),
         ...namesOf(better, 3040, 3200),
@@ -856,7 +860,7 @@ describe('viewerVoice', () => {
       // The better stream starts the sink, its packets arriving ahead of the dependable packets they cover, and loses its packet at 200 milliseconds.
       play(lost.reader, merged(every(dependable, 0, 600, true), every(better, 0, 160, true, -30), every(better, 240, 600, true, -30)))
 
-      expect(names(lost.packets())).toEqual(namesOf(better, 0, 600).filter(name => name !== nameOf(better, 5)))
+      assert.deepEqual(names(lost.packets()), namesOf(better, 0, 600).filter(name => name !== nameOf(better, 5)))
 
       const gone = harness()
       const goneDependable = sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC)
@@ -865,8 +869,8 @@ describe('viewerVoice', () => {
       // The better stream ends at 400 milliseconds, and the dependable packet ending at 560 is the first the lag bound reads it behind at.
       play(gone.reader, merged(every(goneDependable, 0, 700, true), every(goneBetter, 0, 360, true, -30)))
 
-      expect(names(gone.packets())).toEqual(namesOf(goneBetter, 0, 360).concat(namesOf(goneDependable, 540, 700)))
-      expect(gapsOf(gone.packets()).filter(gap => gap !== 0)).toEqual([140])
+      assert.deepEqual(names(gone.packets()), namesOf(goneBetter, 0, 360).concat(namesOf(goneDependable, 540, 700)))
+      assert.deepEqual(gapsOf(gone.packets()).filter(gap => gap !== 0), [140])
     })
 
     it('lets a better stream that returns after a fall back take the talk back in the middle of talk once it keeps pace and has run the stay-down bound '
@@ -879,13 +883,13 @@ describe('viewerVoice', () => {
       // until the better stream returns at 800. The hold stands at 840 and the better stream marks 1,840.
       play(reader, merged(every(dependable, 0, 2000, true), every(better, 0, 360, true), every(better, 800, 2000, true)))
 
-      expect(names(packets())).toEqual([
+      assert.deepEqual(names(packets()), [
         ...namesOf(dependable, 0, 20),
         ...namesOf(better, 40, 360),
         ...namesOf(dependable, 540, 1820),
         ...namesOf(better, 1840, 2000),
       ])
-      expect(gapsOf(packets()).filter(gap => gap !== 0)).toEqual([140])
+      assert.deepEqual(gapsOf(packets()).filter(gap => gap !== 0), [140])
     })
 
     it('makes no change of stream when both streams resume after a stop and the better packet comes within the lag bound, and plays the dependable stream '
@@ -897,7 +901,7 @@ describe('viewerVoice', () => {
       play(returning.reader, merged(every(dependable, 0, 400, true), every(better, 0, 360, true), every(dependable, 3000, 3400, true),
         every(better, 3000, 3360, true)))
 
-      expect(names(returning.packets())).toEqual([
+      assert.deepEqual(names(returning.packets()), [
         ...namesOf(dependable, 0, 20),
         ...namesOf(better, 40, 360),
         ...namesOf(better, 3000, 3360),
@@ -909,7 +913,7 @@ describe('viewerVoice', () => {
 
       play(alone.reader, merged(every(aloneDependable, 0, 400, true), every(aloneBetter, 0, 360, true), every(aloneDependable, 3000, 3400, true)))
 
-      expect(names(alone.packets())).toEqual([
+      assert.deepEqual(names(alone.packets()), [
         ...namesOf(aloneDependable, 0, 20),
         ...namesOf(aloneBetter, 40, 360),
         ...namesOf(aloneDependable, 3140, 3400),
@@ -941,8 +945,8 @@ describe('viewerVoice', () => {
 
       play(plain.reader, events(false))
 
-      expect(lines.length).toBeGreaterThan(0)
-      expect(names(plain.packets())).toEqual([
+      assert.ok(lines.length > 0)
+      assert.deepEqual(names(plain.packets()), [
         ...namesOf(dependable, 0, 20),
         ...namesOf(better, 40, 360),
         ...namesOf(dependable, 540, 1820),
@@ -952,7 +956,7 @@ describe('viewerVoice', () => {
       endDebugCapture(lines)
 
       for (const clock of [performance, Date]) {
-        vi.spyOn(clock, 'now').mockImplementation(() => {
+        mock.method(clock, 'now', () => {
           throw new Error('The reader read a clock.')
         })
       }
@@ -961,7 +965,7 @@ describe('viewerVoice', () => {
 
       play(unclocked.reader, events(true))
 
-      expect(header(unclocked.packets())).toEqual(header(plain.packets()))
+      assert.deepEqual(header(unclocked.packets()), header(plain.packets()))
     })
 
     it('holds the better stream down after a fall back: one gone past the stay-down bound waits it from its return, one that comes and goes inside it '
@@ -973,7 +977,7 @@ describe('viewerVoice', () => {
       // The better stream is gone from 400 to 2,000 milliseconds: the hold stands at 2,040 as it returns and it marks 3,040.
       play(away.reader, merged(every(awayDependable, 0, 3200, true), every(awayBetter, 0, 360, true), every(awayBetter, 2000, 3200, true)))
 
-      expect(names(away.packets())).toEqual([
+      assert.deepEqual(names(away.packets()), [
         ...namesOf(awayDependable, 0, 20),
         ...namesOf(awayBetter, 40, 360),
         ...namesOf(awayDependable, 540, 3020),
@@ -988,7 +992,7 @@ describe('viewerVoice', () => {
       play(cutting.reader, merged(every(cuttingDependable, 0, 3200, true), every(cuttingBetter, 0, 360, true), every(cuttingBetter, 800, 1200, true),
         every(cuttingBetter, 1600, 2000, true), every(cuttingBetter, 2400, 2800, true)))
 
-      expect(names(cutting.packets())).toEqual([
+      assert.deepEqual(names(cutting.packets()), [
         ...namesOf(cuttingDependable, 0, 20),
         ...namesOf(cuttingBetter, 40, 360),
         ...namesOf(cuttingDependable, 540, 3200),
@@ -1010,7 +1014,7 @@ describe('viewerVoice', () => {
 
       play(clumped.reader, merged(every(clumpedDependable, 0, 3200, true), every(clumpedBetter, 0, 360, true), clumps))
 
-      expect(names(clumped.packets())).toEqual([
+      assert.deepEqual(names(clumped.packets()), [
         ...namesOf(clumpedDependable, 0, 20),
         ...namesOf(clumpedBetter, 40, 360),
         ...namesOf(clumpedDependable, 540, 3200),
@@ -1025,7 +1029,7 @@ describe('viewerVoice', () => {
       play(lossy.reader, merged(every(lossyDependable, 0, 2600, true), every(lossyBetter, 0, 360, true), every(lossyBetter, 800, 1160, true),
         every(lossyBetter, 1240, 2600, true)))
 
-      expect(names(lossy.packets())).toEqual([
+      assert.deepEqual(names(lossy.packets()), [
         ...namesOf(lossyDependable, 0, 20),
         ...namesOf(lossyBetter, 40, 360),
         ...namesOf(lossyDependable, 540, 1820),
@@ -1043,15 +1047,15 @@ describe('viewerVoice', () => {
       // packets from then on arriving ahead of the dependable packets they cover.
       play(reader, merged(every(dependable, 0, 1400, true), every(better, 0, 0, true), every(better, 200, 1400, true, -30)))
 
-      expect(names(packets())).toEqual([
+      assert.deepEqual(names(packets()), [
         ...namesOf(dependable, 0, 20),
         ...namesOf(dependable, 180, 1180),
         ...namesOf(better, 1200, 1400),
       ])
-      expect(gapsOf(packets()).filter(gap => gap !== 0)).toEqual([140])
+      assert.deepEqual(gapsOf(packets()).filter(gap => gap !== 0), [140])
 
       // The sequence numbers written run on by one across the span the dropped mark leaves unwritten, each step taken from the last packet opened.
-      expect(written(packets()).map(({ sequenceNumber }) => sequenceNumber)).toEqual(Array.from({ length: packets().length }, (_, index) => 1000 + index))
+      assert.deepEqual(written(packets()).map(({ sequenceNumber }) => sequenceNumber), Array.from({ length: packets().length }, (_, index) => 1000 + index))
     })
 
     it('counts the stay-down bound again from the better stream\'s return after a stop while it is held down, a stop of the lag bound counting it and one a '
@@ -1065,7 +1069,7 @@ describe('viewerVoice', () => {
       play(held.reader, merged(every(heldDependable, 0, 1200, true), every(heldBetter, 0, 360, true), every(heldBetter, 800, 1200, true),
         every(heldDependable, 3000, 4200, true), every(heldBetter, 3000, 4200, true)))
 
-      expect(names(held.packets())).toEqual([
+      assert.deepEqual(names(held.packets()), [
         ...namesOf(heldDependable, 0, 20),
         ...namesOf(heldBetter, 40, 360),
         ...namesOf(heldDependable, 540, 1200),
@@ -1081,7 +1085,7 @@ describe('viewerVoice', () => {
       play(edge.reader, merged(every(edgeDependable, 0, 1180, true), every(edgeBetter, 0, 360, true), every(edgeBetter, 800, 1160, true),
         every(edgeDependable, 1360, 2600, true), every(edgeBetter, 1360, 2600, true)))
 
-      expect(names(edge.packets())).toEqual([
+      assert.deepEqual(names(edge.packets()), [
         ...namesOf(edgeDependable, 0, 20),
         ...namesOf(edgeBetter, 40, 360),
         ...namesOf(edgeDependable, 540, 1180),
@@ -1097,7 +1101,7 @@ describe('viewerVoice', () => {
       play(short.reader, merged(every(shortDependable, 0, 1180, true), every(shortBetter, 0, 360, true), every(shortBetter, 800, 1160, true),
         every(shortDependable, 1320, 2600, true), every(shortBetter, 1320, 2600, true)))
 
-      expect(names(short.packets())).toEqual([
+      assert.deepEqual(names(short.packets()), [
         ...namesOf(shortDependable, 0, 20),
         ...namesOf(shortBetter, 40, 360),
         ...namesOf(shortDependable, 540, 1180),
@@ -1113,7 +1117,7 @@ describe('viewerVoice', () => {
       play(kept.reader, merged(every(keptDependable, 0, 20, true), every(keptBetter, 0, 0, true), every(keptDependable, 3000, 3200, true),
         every(keptBetter, 3000, 3200, true)))
 
-      expect(names(kept.packets())).toEqual([
+      assert.deepEqual(names(kept.packets()), [
         ...namesOf(keptDependable, 0, 20),
         ...namesOf(keptBetter, 3000, 3200),
       ])
@@ -1124,7 +1128,7 @@ describe('viewerVoice', () => {
 
       play(dropped.reader, merged(every(droppedDependable, 0, 20, true), every(droppedBetter, 0, 0, true), every(droppedDependable, 3000, 3300, true)))
 
-      expect(names(dropped.packets())).toEqual([
+      assert.deepEqual(names(dropped.packets()), [
         ...namesOf(droppedDependable, 0, 20),
         ...namesOf(droppedDependable, 3140, 3300),
       ])
@@ -1139,14 +1143,14 @@ describe('viewerVoice', () => {
 
       play(reader, merged(every(dependable, 0, 800, true), every(better, 0, 360, true), every(replacing, 400, 800, true)))
 
-      expect(derivedFor(BETTER_SSRC).map(zeroed)).toEqual([true])
-      expect(derivedFor(SECOND_BETTER_SSRC).map(zeroed)).toEqual([false])
-      expect(names(packets())).toEqual([
+      assert.deepEqual(derivedFor(BETTER_SSRC).map(zeroed), [true])
+      assert.deepEqual(derivedFor(SECOND_BETTER_SSRC).map(zeroed), [false])
+      assert.deepEqual(names(packets()), [
         ...namesOf(dependable, 0, 20),
         ...namesOf(better, 40, 360),
         ...namesOf(replacing, 400, 800),
       ])
-      expect(written(packets()).map(({ sequenceNumber }) => sequenceNumber)).toEqual(Array.from({ length: 22 }, (_, index) => 1000 + index))
+      assert.deepEqual(written(packets()).map(({ sequenceNumber }) => sequenceNumber), Array.from({ length: 22 }, (_, index) => 1000 + index))
     })
 
     it('reads a replaced stream\'s first packet against the end of the stream it replaces: a better stream that returns on a new SSRC after a stop while it '
@@ -1161,7 +1165,7 @@ describe('viewerVoice', () => {
       play(returning.reader, merged(every(returningDependable, 0, 1200, true), every(returningBetter, 0, 360, true), every(returningBetter, 800, 1200, true),
         every(returningDependable, 3000, 4200, true), every(returningReplacing, 3000, 4200, true)))
 
-      expect(names(returning.packets())).toEqual([
+      assert.deepEqual(names(returning.packets()), [
         ...namesOf(returningDependable, 0, 20),
         ...namesOf(returningBetter, 40, 360),
         ...namesOf(returningDependable, 540, 1200),
@@ -1179,7 +1183,7 @@ describe('viewerVoice', () => {
       play(seamless.reader, merged(every(seamlessDependable, 0, 2600, true), every(seamlessBetter, 0, 360, true), every(seamlessBetter, 800, 1160, true),
         every(seamlessReplacing, 1200, 2600, true)))
 
-      expect(names(seamless.packets())).toEqual([
+      assert.deepEqual(names(seamless.packets()), [
         ...namesOf(seamlessDependable, 0, 20),
         ...namesOf(seamlessBetter, 40, 360),
         ...namesOf(seamlessDependable, 540, 1820),
@@ -1195,9 +1199,9 @@ describe('viewerVoice', () => {
 
       play(reader, merged(every(first, 0, 100, true), every(better, 0, 400, true), every(second, 300, 340, true)))
 
-      expect(derivedFor(BETTER_SSRC)).toEqual([])
-      expect(names(packets())).toEqual(namesOf(first, 0, 100).concat(namesOf(second, 300, 340)))
-      expect(written(packets()).map(({ sequenceNumber }) => sequenceNumber)).toEqual([
+      assert.deepEqual(derivedFor(BETTER_SSRC), [])
+      assert.deepEqual(names(packets()), namesOf(first, 0, 100).concat(namesOf(second, 300, 340)))
+      assert.deepEqual(written(packets()).map(({ sequenceNumber }) => sequenceNumber), [
         1000,
         1001,
         1002,
@@ -1231,7 +1235,7 @@ describe('viewerVoice', () => {
       const leaving = sinks.get(KEY_ID)
       const staying = sinks.get(OTHER_KEY_ID)
 
-      leaving?.sink.write.mockImplementation(() => {
+      leaving?.sink.write.mock.mockImplementation(() => {
         throw new Error('The sink failed to write.')
       })
       reader.take(send(dependable, true))
@@ -1243,23 +1247,24 @@ describe('viewerVoice', () => {
         ],
       }))
 
-      expect(leaving?.release).toHaveBeenCalledOnce()
-      expect(staying?.release).not.toHaveBeenCalled()
-      expect(derivedFor(DEPENDABLE_SSRC).map(zeroed)).toEqual([true])
-      expect(lines).toEqual([
-        expect.stringContaining('TalkbackSink failed to write a packet: Error: The sink failed to write.'),
+      assert.equal(leaving?.release.mock.callCount(), 1)
+      assert.equal(staying?.release.mock.callCount(), 0)
+      assert.deepEqual(derivedFor(DEPENDABLE_SSRC).map(zeroed), [true])
+      assert.deepEqual(lines, [
+        lines[0],
         `TalkbackSink failed 1 more write before viewer ${KEY_ID} of WebRTC session ${SESSION_IDENTIFIER} ended.`,
       ])
+      assert.ok(lines[0].includes('TalkbackSink failed to write a packet: Error: The sink failed to write.'))
 
       reader.take(send(dependable, true))
       reader.take(send(second, true))
       stack.dispose()
 
-      expect(leaving?.release).toHaveBeenCalledOnce()
-      expect(staying?.release).toHaveBeenCalledOnce()
-      expect(leaving?.sink.write).toHaveBeenCalledTimes(3)
-      expect(names(staying?.packets ?? [])).toEqual(namesOf(second, 0, 20))
-      expect(closingLines(debugLines)).toEqual([
+      assert.equal(leaving?.release.mock.callCount(), 1)
+      assert.equal(staying?.release.mock.callCount(), 1)
+      assert.equal(leaving?.sink.write.mock.callCount(), 3)
+      assert.deepEqual(names(staying?.packets ?? []), namesOf(second, 0, 20))
+      assert.deepEqual(closingLines(debugLines), [
         closingLine({
           opened: 5,
           unkeyed: 1,
@@ -1285,7 +1290,7 @@ describe('viewerVoice', () => {
         ],
       }))
 
-      expect(first?.release).toHaveBeenCalledOnce()
+      assert.equal(first?.release.mock.callCount(), 1)
 
       reader.forget(store.update({
         receiveKeysToAdd: [
@@ -1299,17 +1304,23 @@ describe('viewerVoice', () => {
       reader.take(send(dependable, true))
 
       const second = sinks.get(KEY_ID)
-      const [[, firstTalker], [, secondTalker]] = start.mock.calls
+      const [[, firstTalker], [, secondTalker]] = callArguments(start)
 
-      expect(start.mock.calls.map(([keyId]) => keyId)).toEqual([KEY_ID, KEY_ID])
-      expect(secondTalker).not.toBe(firstTalker)
-      expect(second).not.toBe(first)
-      expect([first?.packets.length, second?.packets.length]).toEqual([1, 1])
-      expect([first?.release.mock.calls.length, second?.release.mock.calls.length]).toEqual([1, 0])
+      assert.deepEqual(callArguments(start).map(([keyId]) => keyId), [KEY_ID, KEY_ID])
+      assert.notEqual(secondTalker, firstTalker)
+      assert.notEqual(second, first)
+      assert.deepEqual([first?.packets.length, second?.packets.length], [1, 1])
+      assert.deepEqual([
+        first?.release.mock.callCount(),
+        second?.release.mock.callCount(),
+      ], [1, 0])
 
       stack.dispose()
 
-      expect([first?.release.mock.calls.length, second?.release.mock.calls.length]).toEqual([1, 1])
+      assert.deepEqual([
+        first?.release.mock.callCount(),
+        second?.release.mock.callCount(),
+      ], [1, 1])
     })
 
     it('keeps a viewer whose key is replaced under its ID with its sink, zeroing what it derived and opening its next packet from a first count', () => {
@@ -1332,11 +1343,11 @@ describe('viewerVoice', () => {
 
       const [replaced, written] = derivedFor(DEPENDABLE_SSRC)
 
-      expect(zeroed(replaced)).toBe(true)
-      expect(zeroed(written)).toBe(false)
-      expect(start).toHaveBeenCalledOnce()
-      expect(sinks.get(KEY_ID)?.release).not.toHaveBeenCalled()
-      expect(names(packets())).toEqual(namesOf(dependable, 0, 40))
+      assert.equal(zeroed(replaced), true)
+      assert.equal(zeroed(written), false)
+      assert.equal(start.mock.callCount(), 1)
+      assert.equal(sinks.get(KEY_ID)?.release.mock.callCount(), 0)
+      assert.deepEqual(names(packets()), namesOf(dependable, 0, 40))
     })
 
     it('follows five viewers talking at once, each written to a sink of its own and none ending another\'s', () => {
@@ -1349,14 +1360,14 @@ describe('viewerVoice', () => {
 
       play(reader, merged(...streams.map(stream => every(stream, 0, 100, true))))
 
-      expect(start.mock.calls.map(([keyId]) => keyId)).toEqual(viewers.map(({ keyId }) => keyId))
-      expect(viewers.map(({ keyId }) => names(packets(keyId)))).toEqual(streams.map(stream => namesOf(stream, 0, 100)))
-      expect(viewers.map(({ keyId }) => sinks.get(keyId)?.release.mock.calls.length)).toEqual([0, 0, 0, 0, 0])
+      assert.deepEqual(callArguments(start).map(([keyId]) => keyId), viewers.map(({ keyId }) => keyId))
+      assert.deepEqual(viewers.map(({ keyId }) => names(packets(keyId))), streams.map(stream => namesOf(stream, 0, 100)))
+      assert.deepEqual(viewers.map(({ keyId }) => sinks.get(keyId)?.release.mock.callCount()), [0, 0, 0, 0, 0])
 
       stack.dispose()
 
-      expect(viewers.map(({ keyId }) => sinks.get(keyId)?.release.mock.calls.length)).toEqual([1, 1, 1, 1, 1])
-      expect(closingLines(lines)).toEqual([
+      assert.deepEqual(viewers.map(({ keyId }) => sinks.get(keyId)?.release.mock.callCount()), [1, 1, 1, 1, 1])
+      assert.deepEqual(closingLines(lines), [
         closingLine({ opened: 30, viewers: 5, written: 30 }),
       ])
     })
@@ -1378,9 +1389,9 @@ describe('viewerVoice', () => {
       reader.take(send(sender(DEPENDABLE_VOICE, SECOND_DEPENDABLE_SSRC, { keyId: OTHER_KEY_ID, seed: OTHER_KEY_SEED }), true))
       reader[Symbol.dispose]()
 
-      expect(sinks.get(KEY_ID)?.release).not.toHaveBeenCalled()
-      expect(vi.mocked(deriveStreamKeys).mock.results.map(result => zeroed(result.value as SFrameStreamKeys))).toEqual([true, true, true])
-      expect(closingLines(lines)).toEqual([
+      assert.equal(sinks.get(KEY_ID)?.release.mock.callCount(), 0)
+      assert.deepEqual(derivation.mock.calls.map(call => zeroed(call.result as SFrameStreamKeys)), [true, true, true])
+      assert.deepEqual(closingLines(lines), [
         closingLine({ opened: 4, viewers: 2, written: 2 }),
       ])
     })
@@ -1389,23 +1400,25 @@ describe('viewerVoice', () => {
       const lines = errorLines()
       const { reader, sinks } = harness()
       const dependable = sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC)
-      const firstFailure = expect.stringContaining('TalkbackSink failed to write a packet: Error: The sink failed to write.')
+      const firstFailure = 'TalkbackSink failed to write a packet: Error: The sink failed to write.'
 
       reader.take(send(dependable, true))
-      sinks.get(KEY_ID)?.sink.write.mockImplementation(() => {
+      sinks.get(KEY_ID)?.sink.write.mock.mockImplementation(() => {
         throw new Error('The sink failed to write.')
       })
       reader.take(send(dependable, true))
       reader.take(send(dependable, true))
 
-      expect(lines).toEqual([firstFailure])
+      assert.equal(lines.length, 1)
+      assert.ok(lines[0].includes(firstFailure))
 
       reader[Symbol.dispose]()
 
-      expect(lines).toEqual([
-        firstFailure,
+      assert.deepEqual(lines, [
+        lines[0],
         `TalkbackSink failed 1 more write before viewer ${KEY_ID} of WebRTC session ${SESSION_IDENTIFIER} ended.`,
       ])
+      assert.ok(lines[0].includes(firstFailure))
     })
   })
 
@@ -1419,7 +1432,7 @@ describe('viewerVoice', () => {
       opened.reader.take(send(fields, true, { marker: true }))
       opened.reader.take(send(fields, false))
 
-      expect(lines).toEqual([
+      assert.deepEqual(lines, [
         `WebRTC session ${SESSION_IDENTIFIER} opened a voice packet of payload type 119 on SSRC ${DEPENDABLE_SSRC} under key ID ${KEY_ID}, sequence 321, `
         + 'timestamp 654321, marker true: 5 octets opening 4880, frames opening 80, saying voice.',
         `WebRTC session ${SESSION_IDENTIFIER} starts the talkback sink of viewer ${KEY_ID} on its dependable stream, SSRC ${DEPENDABLE_SSRC}.`,
@@ -1451,8 +1464,8 @@ describe('viewerVoice', () => {
       const secrets = [
         hubKey(KEY_SEED),
         hubKey(OTHER_KEY_SEED),
-        ...vi.mocked(deriveStreamKeys).mock.results.flatMap(({ value }) => {
-          const { authenticationKey, encryptionKey, salt, secret } = value as SFrameStreamKeys
+        ...derivation.mock.calls.flatMap(({ result }) => {
+          const { authenticationKey, encryptionKey, salt, secret } = result as SFrameStreamKeys
 
           return [
             authenticationKey,
@@ -1471,7 +1484,7 @@ describe('viewerVoice', () => {
       }))
       both.stack.dispose()
 
-      expect(lines.filter(line => !line.includes('opened a voice packet'))).toEqual([
+      assert.deepEqual(lines.filter(line => !line.includes('opened a voice packet')), [
         `WebRTC session ${SESSION_IDENTIFIER} starts the talkback sink of viewer ${KEY_ID} on its dependable stream, SSRC ${DEPENDABLE_SSRC}.`,
         `WebRTC session ${SESSION_IDENTIFIER} starts the talkback sink of viewer ${OTHER_KEY_ID} on its dependable stream, SSRC ${SECOND_DEPENDABLE_SSRC}.`,
         `WebRTC session ${SESSION_IDENTIFIER} moves viewer ${KEY_ID} to its better stream, SSRC ${BETTER_SSRC}, the better stream keeping pace.`,
@@ -1481,8 +1494,8 @@ describe('viewerVoice', () => {
         `WebRTC session ${SESSION_IDENTIFIER} drops viewer ${OTHER_KEY_ID}, whose key the session no longer holds, and ends its talkback.`,
         closingLine({ opened: events.length, viewers: 2, written: both.packets().length + both.packets(OTHER_KEY_ID).length }),
       ])
-      expect(both.packets(OTHER_KEY_ID)).not.toHaveLength(0)
-      expect(lines.filter(line => secrets.some(secret => line.includes(secret)))).toEqual([])
+      assert.notEqual(both.packets(OTHER_KEY_ID).length, 0)
+      assert.deepEqual(lines.filter(line => secrets.some(secret => line.includes(secret))), [])
 
       endDebugCapture(lines)
 
@@ -1493,8 +1506,8 @@ describe('viewerVoice', () => {
         ],
       })
       const before = lines.length
-      const hex = vi.spyOn(Buffer.prototype, 'toString')
-      const bigint = vi.spyOn(BigInt.prototype, 'toString')
+      const hex = mock.method(Buffer.prototype, 'toString')
+      const bigint = mock.method(BigInt.prototype, 'toString')
 
       scenario(quiet.reader)
       quiet.reader.forget(quiet.store.update({
@@ -1505,9 +1518,9 @@ describe('viewerVoice', () => {
       }))
       quiet.stack.dispose()
 
-      expect(hex.mock.calls.filter(([encoding]) => encoding === 'hex')).toEqual([])
-      expect(bigint).not.toHaveBeenCalled()
-      expect(lines).toHaveLength(before)
+      assert.deepEqual(callArguments(hex).filter(([encoding]) => encoding === 'hex'), [])
+      assert.equal(bigint.mock.callCount(), 0)
+      assert.equal(lines.length, before)
     })
   })
 })

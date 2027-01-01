@@ -1,8 +1,7 @@
 import type { CameraBufferEvent } from '../capabilities/cameraBuffer.js'
 
+import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
 import { CameraBufferEventType, CMAFError } from '../capabilities/cameraBuffer.js'
@@ -25,24 +24,24 @@ describe('cameraEventQueue', () => {
   it('starts empty at sequence number 0', () => {
     const queue = new CameraEventQueue({ reporter })
 
-    expect(queue.sequenceNumber).toBe(0n)
-    expect(queue.characteristicValue).toBe(0)
-    expect(queue.query(0n)).toEqual([])
+    assert.equal(queue.sequenceNumber, 0n)
+    assert.equal(queue.characteristicValue, 0)
+    assert.deepEqual(queue.query(0n), [])
   })
 
   it('numbers events and answers queries inclusively, limited and repeated, removing nothing', () => {
     const queue = new CameraEventQueue({ reporter })
 
-    expect(queue.enqueue(MOTION)).toBe(1n)
-    expect(queue.enqueue({ active: false, type: CameraBufferEventType.MOTION })).toBe(2n)
-    expect(queue.characteristicValue).toBe(2)
-    expect(numbers(queue.query(1n))).toEqual([1n, 2n])
-    expect(numbers(queue.query(2n))).toEqual([2n])
-    expect(numbers(queue.query(1n, 1n))).toEqual([1n])
-    expect(numbers(queue.query(1n, 0n))).toEqual([1n, 2n])
-    expect(numbers(queue.query(1n))).toEqual([1n, 2n])
-    expect(queue.query(1n)[1]).toEqual({ active: false, sequenceNumber: 2n, type: CameraBufferEventType.MOTION })
-    expect(queue.query(1n).every(event => Object.isFrozen(event))).toBe(true)
+    assert.equal(queue.enqueue(MOTION), 1n)
+    assert.equal(queue.enqueue({ active: false, type: CameraBufferEventType.MOTION }), 2n)
+    assert.equal(queue.characteristicValue, 2)
+    assert.deepEqual(numbers(queue.query(1n)), [1n, 2n])
+    assert.deepEqual(numbers(queue.query(2n)), [2n])
+    assert.deepEqual(numbers(queue.query(1n, 1n)), [1n])
+    assert.deepEqual(numbers(queue.query(1n, 0n)), [1n, 2n])
+    assert.deepEqual(numbers(queue.query(1n)), [1n, 2n])
+    assert.deepEqual(queue.query(1n)[1], { active: false, sequenceNumber: 2n, type: CameraBufferEventType.MOTION })
+    assert.equal(queue.query(1n).every(event => Object.isFrozen(event)), true)
   })
 
   it('removes the events an acknowledgement covers and keeps counting', () => {
@@ -52,19 +51,19 @@ describe('cameraEventQueue', () => {
     queue.enqueue(MOTION)
     queue.acknowledge(1n)
 
-    expect(numbers(queue.query(0n))).toEqual([2n])
+    assert.deepEqual(numbers(queue.query(0n)), [2n])
 
     queue.acknowledge(9n)
 
-    expect(queue.query(0n)).toEqual([])
-    expect(queue.enqueue(MOTION)).toBe(3n)
+    assert.deepEqual(queue.query(0n), [])
+    assert.equal(queue.enqueue(MOTION), 3n)
   })
 
   it('starts past a restored mark by the skip-ahead margin', () => {
     const queue = new CameraEventQueue({ reporter, restoredMark: 10n })
 
-    expect(queue.sequenceNumber).toBe(10n + SKIP_AHEAD)
-    expect(queue.enqueue(MOTION)).toBe(11n + SKIP_AHEAD)
+    assert.equal(queue.sequenceNumber, 10n + SKIP_AHEAD)
+    assert.equal(queue.enqueue(MOTION), 11n + SKIP_AHEAD)
   })
 
   it('keeps the order of events across the characteristic\'s wrap', () => {
@@ -77,21 +76,21 @@ describe('cameraEventQueue', () => {
       shown.push(queue.characteristicValue)
     }
 
-    expect(numbered).toEqual([
+    assert.deepEqual(numbered, [
       2n ** 32n - 1n,
       2n ** 32n,
       2n ** 32n + 1n,
       2n ** 32n + 2n,
     ])
-    expect(shown).toEqual([4294967295, 0, 1, 2])
-    expect(numbers(queue.query(1n))).toEqual([2n ** 32n + 1n, 2n ** 32n + 2n])
-    expect(numbers(queue.query(4294967295n))).toEqual(numbered)
-    expect(queue.query(5n)).toEqual([])
+    assert.deepEqual(shown, [4294967295, 0, 1, 2])
+    assert.deepEqual(numbers(queue.query(1n)), [2n ** 32n + 1n, 2n ** 32n + 2n])
+    assert.deepEqual(numbers(queue.query(4294967295n)), numbered)
+    assert.deepEqual(queue.query(5n), [])
 
     queue.acknowledge(0n)
 
-    expect(numbers(queue.query(0n))).toEqual([2n ** 32n + 1n, 2n ** 32n + 2n])
-    expect(numbers(queue.query(2n ** 32n + 2n))).toEqual([2n ** 32n + 2n])
+    assert.deepEqual(numbers(queue.query(0n)), [2n ** 32n + 1n, 2n ** 32n + 2n])
+    assert.deepEqual(numbers(queue.query(2n ** 32n + 2n)), [2n ** 32n + 2n])
   })
 
   it('drops the oldest events on overflow and surfaces each episode as one Out of Resources error', () => {
@@ -101,26 +100,26 @@ describe('cameraEventQueue', () => {
     queue.enqueue(MOTION)
     queue.enqueue(MOTION)
 
-    expect(queue.enqueue(MOTION)).toBe(5n)
-    expect(numbers(queue.query(0n))).toEqual([3n, 4n, 5n])
-    expect(queue.query(0n)[1]).toEqual({
+    assert.equal(queue.enqueue(MOTION), 5n)
+    assert.deepEqual(numbers(queue.query(0n)), [3n, 4n, 5n])
+    assert.deepEqual(queue.query(0n)[1], {
       cmafError: CMAFError.OUT_OF_RESOURCES,
       cmafSessionID: 0n,
       sequenceNumber: 4n,
       type: CameraBufferEventType.CMAF_ERROR,
     })
-    expect(queue.enqueue(MOTION)).toBe(6n)
-    expect(numbers(queue.query(0n))).toEqual([4n, 5n, 6n])
-    expect(errors(queue.query(0n))).toHaveLength(1)
+    assert.equal(queue.enqueue(MOTION), 6n)
+    assert.deepEqual(numbers(queue.query(0n)), [4n, 5n, 6n])
+    assert.equal(errors(queue.query(0n)).length, 1)
 
     queue.acknowledge(4n)
 
-    expect(queue.enqueue(MOTION)).toBe(7n)
-    expect(numbers(queue.query(0n))).toEqual([5n, 6n, 7n])
-    expect(errors(queue.query(0n))).toEqual([])
-    expect(queue.enqueue(MOTION)).toBe(9n)
-    expect(numbers(queue.query(0n))).toEqual([7n, 8n, 9n])
-    expect(numbers(errors(queue.query(0n)))).toEqual([8n])
+    assert.equal(queue.enqueue(MOTION), 7n)
+    assert.deepEqual(numbers(queue.query(0n)), [5n, 6n, 7n])
+    assert.deepEqual(errors(queue.query(0n)), [])
+    assert.equal(queue.enqueue(MOTION), 9n)
+    assert.deepEqual(numbers(queue.query(0n)), [7n, 8n, 9n])
+    assert.deepEqual(numbers(errors(queue.query(0n))), [8n])
   })
 
   it('keeps an episode\'s error through every later drop while its episode is open', () => {
@@ -130,9 +129,9 @@ describe('cameraEventQueue', () => {
       queue.enqueue(MOTION)
     }
 
-    expect(queue.enqueue(MOTION)).toBe(7n)
-    expect(numbers(queue.query(0n))).toEqual([4n, 6n, 7n])
-    expect(numbers(errors(queue.query(0n)))).toEqual([4n])
+    assert.equal(queue.enqueue(MOTION), 7n)
+    assert.deepEqual(numbers(queue.query(0n)), [4n, 6n, 7n])
+    assert.deepEqual(numbers(errors(queue.query(0n))), [4n])
   })
 
   it('closes an episode at an acknowledgement short of its error, and the next overflow opens another', () => {
@@ -142,20 +141,20 @@ describe('cameraEventQueue', () => {
       queue.enqueue(MOTION)
     }
 
-    expect(numbers(queue.query(0n))).toEqual([3n, 4n, 5n])
-    expect(numbers(errors(queue.query(0n)))).toEqual([4n])
+    assert.deepEqual(numbers(queue.query(0n)), [3n, 4n, 5n])
+    assert.deepEqual(numbers(errors(queue.query(0n))), [4n])
 
     queue.acknowledge(3n)
     queue.enqueue(MOTION)
     queue.enqueue(MOTION)
 
-    expect(numbers(queue.query(0n))).toEqual([6n, 7n, 8n])
-    expect(numbers(errors(queue.query(0n)))).toEqual([7n])
+    assert.deepEqual(numbers(queue.query(0n)), [6n, 7n, 8n])
+    assert.deepEqual(numbers(errors(queue.query(0n))), [7n])
   })
 
   it('refuses a capacity of 1, a fractional capacity and a negative restored mark', () => {
-    expect(() => new CameraEventQueue({ capacity: 1, reporter })).toThrow(RangeError)
-    expect(() => new CameraEventQueue({ capacity: 2.5, reporter })).toThrow(RangeError)
-    expect(() => new CameraEventQueue({ reporter, restoredMark: -1n })).toThrow(RangeError)
+    assert.throws(() => new CameraEventQueue({ capacity: 1, reporter }), RangeError)
+    assert.throws(() => new CameraEventQueue({ capacity: 2.5, reporter }), RangeError)
+    assert.throws(() => new CameraEventQueue({ reporter, restoredMark: -1n }), RangeError)
   })
 })

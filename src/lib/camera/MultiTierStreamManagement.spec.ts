@@ -1,5 +1,5 @@
 import type { Socket } from 'node:dgram'
-import type { Mock } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { ScriptedTierDelegate } from '../../test-utils/cameraFixtures.js'
 import type { SampleFixture, WrittenFrame } from '../../test-utils/mp4Fixtures.js'
@@ -29,13 +29,13 @@ import type {
 import type { FrameConsumer, TierDemand, TierHolder } from './TierTable.js'
 import type { WebRTCStreamManagementOptions } from './WebRTCStreamManagement.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import dgram from 'node:dgram'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import {
   advanceAsync,
   buildEmitterConnection,
@@ -59,6 +59,7 @@ import {
   signalOf,
   streamsOf,
   tierSetOf,
+  unscriptedStart,
   videoSensor,
   webRTCStreamingOptions,
 } from '../../test-utils/cameraFixtures.js'
@@ -79,13 +80,14 @@ import {
   writeTierFrame,
 } from '../../test-utils/mp4Fixtures.js'
 import { PairVerifyClient } from '../../test-utils/PairVerifyClient.js'
+import { publishOnLoopback } from '../../test-utils/publishOnLoopback.js'
 import { ReferenceSRTP } from '../../test-utils/ReferenceSRTP.js'
 import { detachedReporter, problemsOf } from '../../test-utils/reporterFixtures.js'
 import { nalUnit, RTP_VECTORS, tierFrameData, vectorFrameData } from '../../test-utils/rtpVectors.js'
 import { afterRow } from '../../test-utils/runner/afterRow.js'
 import { deferred, fakeTimeoutSignals, settle, until } from '../../test-utils/settle.js'
 import { keepingSink } from '../../test-utils/talkbackSink.js'
-import { Accessory, AccessoryEventTypes, Categories, MDNSAdvertiser } from '../Accessory.js'
+import { Accessory, Categories, MDNSAdvertiser } from '../Accessory.js'
 import { Bridge } from '../Bridge.js'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { CameraController, CameraControllerEvents } from '../controller/index.js'
@@ -94,7 +96,6 @@ import { HAPHTTPCode, HAPStatus } from '../HAPServer.js'
 import { AccessoryInfo, PermissionTypes } from '../model/AccessoryInfo.js'
 import { Service, ServiceEventTypes } from '../Service.js'
 import { generateEd25519KeyPair } from '../util/hapCrypto.js'
-import { awaitEventOnce } from '../util/promise-utils.js'
 import * as uuid from '../util/uuid.js'
 import { TierBuffer } from './buffer/CameraBuffer.js'
 import { CameraSensorIntent, CameraSensorType, decodeCameraCapabilities } from './capabilities/cameraSensors.js'
@@ -309,7 +310,7 @@ async function streaming(service: CameraMultiTierRTPStreamManagement, connection
     throw new Error(`The Setup Endpoints answered status ${answer.status}.`)
   }
 
-  expect(await start(service, connection, sessionIdentifier, videoTier)).toBe(RTPStreamingStatus.SUCCESS)
+  assert.equal(await start(service, connection, sessionIdentifier, videoTier), RTPStreamingStatus.SUCCESS)
 
   return answer as Prepared
 }
@@ -322,7 +323,7 @@ function streamOf(delegate: ScriptedTierDelegate, tierId = 1): TierStream {
 // A holder that holds a tier on the table itself rather than through a session, with a route for a failed tier the row reads.
 function scriptedHolder(): TierHolder & { tierFailed: Mock<() => void> } {
   return {
-    tierFailed: vi.fn<() => void>(),
+    tierFailed: mock.fn<() => void>(),
   }
 }
 
@@ -361,13 +362,13 @@ function endedCalls(delegate: ScriptedTierDelegate, tierId = 1): number {
 function expectEndsNameTheirStreams(delegate: ScriptedTierDelegate, demands: number): void {
   const streams = streamsOf(delegate)
 
-  expect([
+  assert.deepEqual([
     streams.length,
     endsOf(delegate),
-  ]).toEqual([demands, demands])
+  ], [demands, demands])
 
   for (const stream of streams) {
-    expect(disposedOf(delegate, stream)).toBe(1)
+    assert.equal(disposedOf(delegate, stream), 1)
   }
 }
 
@@ -461,7 +462,7 @@ interface HeldSend {
 function holdSends(socket: Socket): HeldSend[] {
   const held: HeldSend[] = []
 
-  vi.spyOn(socket, 'send').mockImplementation(((view: Buffer, completion?: unknown) => {
+  mock.method(socket, 'send', ((view: Buffer, completion?: unknown) => {
     if (typeof completion === 'function') {
       held.push({
         view,
@@ -542,13 +543,13 @@ function sendDatagram(from: Endpoint, answer: Prepared, medium: StreamTierMedium
  */
 function reports(from: Endpoint, answer: Prepared): () => Promise<void> {
   const reference = new ReferenceSRTP(CONTROLLER_KEYS.audio)
-  const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotectRTCP')
+  const unprotect = mock.method(SRTPContext.prototype, 'unprotectRTCP')
 
   return async () => {
-    const read = unprotect.mock.calls.length
+    const read = unprotect.mock.callCount()
 
     sendDatagram(from, answer, 'audio', reference.protectRTCP(Buffer.from(RECEIVER_REPORT, 'hex')))
-    await until(() => unprotect.mock.calls.length > read)
+    await until(() => unprotect.mock.callCount() > read)
   }
 }
 
@@ -562,15 +563,15 @@ function talkbackPacket(sequence: number, { payloadType = 110, ssrc = CONTROLLER
 }
 
 // The accessory's sockets for the session a row prepared last, as a createSocket spy saw them made: its last two, video then audio.
-function accessorySockets(createSocket: { mock: { results: { value: unknown }[] } }): Record<StreamTierMedium, Socket> {
-  const [video, audio] = createSocket.mock.results.slice(-2).map(result => result.value as Socket)
+function accessorySockets(createSocket: Mock<typeof dgram.createSocket>): Record<StreamTierMedium, Socket> {
+  const [video, audio] = createSocket.mock.calls.slice(-2).map(({ result }) => result!)
 
   return { video, audio }
 }
 
 // The mocks are restored before the real timers return, which is why a row that spies on a mock timer leaves the real one in place for the rows after it.
 afterEach(async () => {
-  vi.restoreAllMocks()
+  mock.reset()
   fakeTime.uninstall()
 
   await Promise.all(managements.splice(0).map(async management => management.destroy()))
@@ -591,25 +592,25 @@ describe('multiTierStreamManagement', () => {
     it('builds the service under its sensor with streaming enabled and its static characteristics, and adopts a saved one with its streaming enabled', () => {
       const { management, service } = harness()
 
-      expect(service.UUID).toBe(Service.CameraMultiTierRTPStreamManagement.UUID)
-      expect(service.subtype).toBe(SENSOR_UUID.toLowerCase())
-      expect(management.serviceKey).toBe(SERVICE_KEY)
-      expect(MultiTierStreamManagement.serviceKey(SENSOR_UUID)).toBe(SERVICE_KEY)
-      expect(service.getCharacteristic(Characteristic.StreamingEnabled).value).toBe(true)
-      expect(service.getCharacteristic(Characteristic.SensorUUID).value).toBe(uuid.write(SENSOR_UUID).toString('base64'))
-      expect(service.getCharacteristic(Characteristic.SupportedVideoStreamTiers).value).toBe(encodeSupportedVideoStreamTiers(TIERS.videoStreamTiers))
-      expect(service.getCharacteristic(Characteristic.SupportedAudioStreamTiers).value).toBe(encodeSupportedAudioStreamTiers(TIERS.audioStreamTiers))
-      expect(service.getCharacteristic(Characteristic.SupportedRTPConfiguration).value).toBe('AgEA')
-      expect(service.getCharacteristic(Characteristic.SetupEndpoints).props).toMatchObject({ transient: true, sensitive: true })
-      expect(service.getCharacteristic(Characteristic.RTPStreamingControl).props.transient).toBe(true)
+      assert.equal(service.UUID, Service.CameraMultiTierRTPStreamManagement.UUID)
+      assert.equal(service.subtype, SENSOR_UUID.toLowerCase())
+      assert.equal(management.serviceKey, SERVICE_KEY)
+      assert.equal(MultiTierStreamManagement.serviceKey(SENSOR_UUID), SERVICE_KEY)
+      assert.equal(service.getCharacteristic(Characteristic.StreamingEnabled).value, true)
+      assert.equal(service.getCharacteristic(Characteristic.SensorUUID).value, uuid.write(SENSOR_UUID).toString('base64'))
+      assert.equal(service.getCharacteristic(Characteristic.SupportedVideoStreamTiers).value, encodeSupportedVideoStreamTiers(TIERS.videoStreamTiers))
+      assert.equal(service.getCharacteristic(Characteristic.SupportedAudioStreamTiers).value, encodeSupportedAudioStreamTiers(TIERS.audioStreamTiers))
+      assert.equal(service.getCharacteristic(Characteristic.SupportedRTPConfiguration).value, 'AgEA')
+      assert.partialDeepStrictEqual(service.getCharacteristic(Characteristic.SetupEndpoints).props, { transient: true, sensitive: true })
+      assert.equal(service.getCharacteristic(Characteristic.RTPStreamingControl).props.transient, true)
 
       const saved = new Service.CameraMultiTierRTPStreamManagement('', 'saved')
       saved.updateCharacteristic(Characteristic.StreamingEnabled, false)
       const adopted = harness({ service: saved })
 
-      expect(adopted.service).toBe(saved)
-      expect(saved.getCharacteristic(Characteristic.StreamingEnabled).value).toBe(false)
-      expect(saved.getCharacteristic(Characteristic.SupportedRTPConfiguration).value).toBe('AgEA')
+      assert.equal(adopted.service, saved)
+      assert.equal(saved.getCharacteristic(Characteristic.StreamingEnabled).value, false)
+      assert.equal(saved.getCharacteristic(Characteristic.SupportedRTPConfiguration).value, 'AgEA')
     })
 
     it('writes status active from the policy at writeStatusActive, on for a camera that is on and off for one turned off before it, its configure services '
@@ -628,10 +629,10 @@ describe('multiTierStreamManagement', () => {
       on.management.writeStatusActive()
       off.management.writeStatusActive()
 
-      expect([
+      assert.deepEqual([
         configured,
         read(),
-      ]).toEqual([
+      ], [
         [false, true],
         [true, false],
       ])
@@ -642,12 +643,12 @@ describe('multiTierStreamManagement', () => {
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const sessionIdentifier = crypto.randomUUID()
-      expect(await prepare(service, connection, from, sessionIdentifier)).toMatchObject({ status: SetupEndpointsStatus.SUCCESS })
+      assert.partialDeepStrictEqual(await prepare(service, connection, from, sessionIdentifier), { status: SetupEndpointsStatus.SUCCESS })
 
       global.getCharacteristic(Characteristic.HomeKitCameraActive).value = Characteristic.HomeKitCameraActive.OFF
 
-      expect(await start(service, connection, sessionIdentifier)).toBe(RTPStreamingStatus.ERROR)
-      await expect(service.getCharacteristic(Characteristic.StatusActive).handleGetRequest()).resolves.toBe(false)
+      assert.equal(await start(service, connection, sessionIdentifier), RTPStreamingStatus.ERROR)
+      assert.equal(await service.getCharacteristic(Characteristic.StatusActive).handleGetRequest(), false)
     })
   })
 
@@ -660,7 +661,7 @@ describe('multiTierStreamManagement', () => {
 
       const answer = await prepare(service, connection, from, sessionIdentifier)
 
-      expect(answer).toMatchObject({
+      assert.partialDeepStrictEqual(answer, {
         status: SetupEndpointsStatus.SUCCESS,
         sessionIdentifier,
         accessoryAddress: { addressVersion: 'ipv4', address: '127.0.0.1' },
@@ -668,21 +669,21 @@ describe('multiTierStreamManagement', () => {
 
       const { accessoryAddress, audioSRTPParameters, audioSSRC, videoSRTPParameters, videoSSRC } = answer as Prepared
 
-      expect(accessoryAddress.videoRTPPort).toBeGreaterThan(0)
-      expect(accessoryAddress.audioRTPPort).toBeGreaterThan(0)
-      expect(accessoryAddress.videoRTPPort).not.toBe(accessoryAddress.audioRTPPort)
+      assert.ok(accessoryAddress.videoRTPPort > 0)
+      assert.ok(accessoryAddress.audioRTPPort > 0)
+      assert.notEqual(accessoryAddress.videoRTPPort, accessoryAddress.audioRTPPort)
       for (const parameters of [videoSRTPParameters, audioSRTPParameters]) {
-        expect(parameters.cryptoSuite).toBe(SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80)
-        expect(parameters.masterKey).toHaveLength(16)
-        expect(parameters.masterSalt).toHaveLength(14)
-        expect(parameters.masterKey.equals(CONTROLLER_KEYS.video.masterKey)).toBe(false)
+        assert.equal(parameters.cryptoSuite, SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80)
+        assert.equal(parameters.masterKey.length, 16)
+        assert.equal(parameters.masterSalt.length, 14)
+        assert.equal(parameters.masterKey.equals(CONTROLLER_KEYS.video.masterKey), false)
       }
       for (const ssrc of [videoSSRC, audioSSRC]) {
-        expect(Number.isInteger(ssrc) && ssrc >= 0 && ssrc < 0x100000000).toBe(true)
+        assert.equal(Number.isInteger(ssrc) && ssrc >= 0 && ssrc < 0x100000000, true)
       }
-      expect(videoSSRC).not.toBe(audioSSRC)
-      await expect(readSetupEndpoints(service, buildEmitterConnection())).resolves.toBe('AgEC')
-      await expect(readSetupEndpoints(service)).resolves.toBe('AgEC')
+      assert.notEqual(videoSSRC, audioSSRC)
+      assert.equal(await readSetupEndpoints(service, buildEmitterConnection()), 'AgEC')
+      assert.equal(await readSetupEndpoints(service), 'AgEC')
     })
 
     // An unpaired connection is one a server in insecure mode lets through: alive, and never authenticated.
@@ -691,7 +692,7 @@ describe('multiTierStreamManagement', () => {
       const from = await endpoint()
       const sessionIdentifier = crypto.randomUUID()
 
-      expect(await prepare(service, buildEmitterConnection('IPv6', { paired: false }), from, sessionIdentifier)).toMatchObject({
+      assert.partialDeepStrictEqual(await prepare(service, buildEmitterConnection('IPv6', { paired: false }), from, sessionIdentifier), {
         status: SetupEndpointsStatus.SUCCESS,
         sessionIdentifier,
       })
@@ -700,9 +701,9 @@ describe('multiTierStreamManagement', () => {
     it('answers error naming the session for a refused suite, a short key, status active off and no local address, binding nothing', async () => {
       const { service } = harness()
       const from = await endpoint()
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const refusedAs = async (connection: HAPConnection, request: string, sessionIdentifier: string): Promise<void> => {
-        expect(await prepare(service, connection, from, sessionIdentifier, request)).toEqual({ status: SetupEndpointsStatus.ERROR, sessionIdentifier })
+        assert.deepEqual(await prepare(service, connection, from, sessionIdentifier, request), { status: SetupEndpointsStatus.ERROR, sessionIdentifier })
       }
 
       const suite = crypto.randomUUID()
@@ -721,7 +722,7 @@ describe('multiTierStreamManagement', () => {
       }), key)
 
       const addressless = buildEmitterConnection()
-      vi.spyOn(addressless, 'getLocalAddress').mockImplementation(() => {
+      mock.method(addressless, 'getLocalAddress', () => {
         throw new Error('The interface has no IPv4 address.')
       })
       const local = crypto.randomUUID()
@@ -731,7 +732,7 @@ describe('multiTierStreamManagement', () => {
       const disabled = crypto.randomUUID()
       await refusedAs(buildEmitterConnection(), setupRequest(from, disabled), disabled)
 
-      expect(createSocket).not.toHaveBeenCalled()
+      assert.equal(createSocket.mock.callCount(), 0)
     })
 
     it('answers busy once prepared sessions over five connections fill the service, and admits a sixth at a maxSessions of 6', async () => {
@@ -739,19 +740,19 @@ describe('multiTierStreamManagement', () => {
       const sessionIdentifier = crypto.randomUUID()
       const filled = async (service: CameraMultiTierRTPStreamManagement): Promise<void> => {
         for (let index = 0; index < 5; index++) {
-          expect(await prepare(service, buildEmitterConnection(), from, crypto.randomUUID())).toMatchObject({ status: SetupEndpointsStatus.SUCCESS })
+          assert.partialDeepStrictEqual(await prepare(service, buildEmitterConnection(), from, crypto.randomUUID()), { status: SetupEndpointsStatus.SUCCESS })
         }
       }
 
       const { service } = harness()
       await filled(service)
 
-      expect(await prepare(service, buildEmitterConnection(), from, sessionIdentifier)).toEqual({ status: SetupEndpointsStatus.BUSY, sessionIdentifier })
+      assert.deepEqual(await prepare(service, buildEmitterConnection(), from, sessionIdentifier), { status: SetupEndpointsStatus.BUSY, sessionIdentifier })
 
       const wider = harness({ maxSessions: 6 })
       await filled(wider.service)
 
-      expect(await prepare(wider.service, buildEmitterConnection(), from, sessionIdentifier)).toMatchObject({ status: SetupEndpointsStatus.SUCCESS })
+      assert.partialDeepStrictEqual(await prepare(wider.service, buildEmitterConnection(), from, sessionIdentifier), { status: SetupEndpointsStatus.SUCCESS })
     })
 
     it('answers error to another connection naming a held identifier, and unknown session identifier to its start and its end', async () => {
@@ -762,10 +763,10 @@ describe('multiTierStreamManagement', () => {
       const sessionIdentifier = crypto.randomUUID()
       await prepare(service, owner, from, sessionIdentifier)
 
-      expect(await prepare(service, other, from, sessionIdentifier)).toEqual({ status: SetupEndpointsStatus.ERROR, sessionIdentifier })
-      expect(await start(service, other, sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-      expect(await end(service, other, sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-      expect(await start(service, owner, sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.deepEqual(await prepare(service, other, from, sessionIdentifier), { status: SetupEndpointsStatus.ERROR, sessionIdentifier })
+      assert.equal(await start(service, other, sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await end(service, other, sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await start(service, owner, sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('replaces a connection\'s prepared session at its next write, closing its sockets, and refuses a streaming session\'s identifier', async () => {
@@ -780,17 +781,17 @@ describe('multiTierStreamManagement', () => {
       const again = await prepare(service, connection, from, first)
       await released()
 
-      expect(again).toMatchObject({ status: SetupEndpointsStatus.SUCCESS, sessionIdentifier: first })
-      expect(again).not.toEqual(replaced)
-      expect(udpSockets()).toBe(base + 2)
+      assert.partialDeepStrictEqual(again, { status: SetupEndpointsStatus.SUCCESS, sessionIdentifier: first })
+      assert.notDeepEqual(again, replaced)
+      assert.equal(udpSockets(), base + 2)
 
-      expect(await prepare(service, connection, from, second)).toMatchObject({ status: SetupEndpointsStatus.SUCCESS })
+      assert.partialDeepStrictEqual(await prepare(service, connection, from, second), { status: SetupEndpointsStatus.SUCCESS })
       await released()
 
-      expect(udpSockets()).toBe(base + 2)
-      expect(await start(service, connection, first)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-      expect(await start(service, connection, second)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(await prepare(service, connection, from, second)).toEqual({ status: SetupEndpointsStatus.ERROR, sessionIdentifier: second })
+      assert.equal(udpSockets(), base + 2)
+      assert.equal(await start(service, connection, first), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await start(service, connection, second), RTPStreamingStatus.SUCCESS)
+      assert.deepEqual(await prepare(service, connection, from, second), { status: SetupEndpointsStatus.ERROR, sessionIdentifier: second })
     })
 
     it('ends a prepared session at the prepare timeout and releases its answer, and never a started one', async () => {
@@ -821,14 +822,14 @@ describe('multiTierStreamManagement', () => {
         streamOf(delegate),
       ], 19999, { advance: advanceAsync, from: 40000000 })
 
-      expect(decodeSetupEndpointsResponse(await readSetupEndpoints(service, idle) as string)).toMatchObject({ status: SetupEndpointsStatus.SUCCESS })
+      assert.partialDeepStrictEqual(decodeSetupEndpointsResponse(await readSetupEndpoints(service, idle) as string), { status: SetupEndpointsStatus.SUCCESS })
 
       await fakeTime.advanceAsync(1)
       await until(() => udpSockets() === base + 2)
 
-      await expect(readSetupEndpoints(service, idle)).resolves.toBe('AgEC')
-      expect(await start(service, idle, abandoned)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-      expect(await end(service, active, started.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await readSetupEndpoints(service, idle), 'AgEC')
+      assert.equal(await start(service, idle, abandoned), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await end(service, active, started.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       await until(() => udpSockets() === base)
     })
 
@@ -840,13 +841,13 @@ describe('multiTierStreamManagement', () => {
         const characteristic = service.getCharacteristic(type)
         const plugin = encodeRTPStreamingControlRequest({ sessionIdentifier: UNKNOWN_SESSION, command: RTPStreamingCommand.END })
 
-        await expect(characteristic.handleSetRequest('AAAA', connection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        await expect(characteristic.handleSetRequest(plugin)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(characteristic.handleSetRequest('AAAA', connection), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(characteristic.handleSetRequest(plugin), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
       }
 
-      await expect(readSetupEndpoints(service, connection)).resolves.toBe('AgEC')
-      await expect(service.getCharacteristic(Characteristic.RTPStreamingControl).handleGetRequest(connection)).resolves.toBe('')
-      expect(connection.listenerCount('closed')).toBe(0)
+      assert.equal(await readSetupEndpoints(service, connection), 'AgEC')
+      assert.equal(await service.getCharacteristic(Characteristic.RTPStreamingControl).handleGetRequest(connection), '')
+      assert.equal(connection.listenerCount('closed'), 0)
     })
 
     it('writes the key and salt lengths in its debug events and never their bytes, in a sentence or in any detail', async () => {
@@ -859,7 +860,7 @@ describe('multiTierStreamManagement', () => {
       // Each debug event is read whole, its sentence and every detail it carries, as a subscriber of the channel hears it.
       const written = events.map(event => JSON.stringify(event))
 
-      expect(events.map(({ sentence }) => sentence).join('\n')).toContain('controller key lengths 16 and 16 and salt lengths 14 and 14')
+      assert.ok(events.map(({ sentence }) => sentence).join('\n').includes('controller key lengths 16 and 16 and salt lengths 14 and 14'))
 
       for (const event of written) {
         for (const secret of [
@@ -872,11 +873,11 @@ describe('multiTierStreamManagement', () => {
           audioSRTPParameters.masterKey,
           audioSRTPParameters.masterSalt,
         ]) {
-          expect(event).not.toContain(secret.toString('hex'))
-          expect(event).not.toContain(secret.toString('base64'))
+          assert.ok(!event.includes(secret.toString('hex')))
+          assert.ok(!event.includes(secret.toString('base64')))
         }
 
-        expect(event).not.toContain('"type":"Buffer"')
+        assert.ok(!event.includes('"type":"Buffer"'))
       }
     })
   })
@@ -892,17 +893,20 @@ describe('multiTierStreamManagement', () => {
       const from = await endpoint()
       await streaming(service, buildEmitterConnection(), from)
 
-      expect(delegate.tierDemandStarted.mock.calls).toEqual([
+      const [[, signal]] = callArguments(delegate.tierDemandStarted)
+
+      assert.deepEqual(callArguments(delegate.tierDemandStarted), [
         [
           streamOf(delegate),
-          expect.any(AbortSignal),
+          signal,
         ],
       ])
-      expect(streamOf(delegate).tier).toMatchObject({
+      assert.ok(signal instanceof AbortSignal)
+      assert.partialDeepStrictEqual(streamOf(delegate).tier, {
         id: 1,
         sensorUUID: SENSOR_UUID.toLowerCase(),
       })
-      expect(streamOf(delegate).statistics().consumers).toBe(2)
+      assert.equal(streamOf(delegate).statistics().consumers, 2)
 
       // The plugin writes a keyframe, which the first session is sent, before a second session's Start joins the same demand.
       writeTierFrame(streamOf(delegate), 'video', keyframeWithSets(sliceFrame(300)))
@@ -910,7 +914,7 @@ describe('multiTierStreamManagement', () => {
       await until(() => from.received.video.length === 1)
       await streaming(service, buildEmitterConnection(), from)
 
-      expect(delegate.tierDemandStarted).toHaveBeenCalledOnce()
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 1)
     })
 
     it('calls the delegate once for each video tier a consumer raises, picture or sound, with the stream its demand hands out, and never for the audio tier',
@@ -923,12 +927,16 @@ describe('multiTierStreamManagement', () => {
           ? 'audio'
           : 'video', scriptedHolder(), scriptedFrameConsumer()))
 
-        expect(tiers.length).toBeGreaterThan(1)
-        expect(delegate.tierDemandStarted.mock.calls).toEqual(tiers.map(({ demand }) => [
+        assert.ok(tiers.length > 1)
+
+        const signals = callArguments(delegate.tierDemandStarted).map(([, signal]) => signal)
+
+        assert.deepEqual(callArguments(delegate.tierDemandStarted), tiers.map(({ demand }, index) => [
           demand,
-          expect.any(AbortSignal),
+          signals[index],
         ]))
-        expect(streamsOf(delegate).map(({ tier }) => [tier.sensorUUID, tier.id])).toEqual(tiers.map(({ tierId }) => [
+        assert.ok(signals.every(signal => signal instanceof AbortSignal))
+        assert.deepEqual(streamsOf(delegate).map(({ tier }) => [tier.sensorUUID, tier.id]), tiers.map(({ tierId }) => [
           SENSOR_UUID.toLowerCase(),
           tierId,
         ]))
@@ -980,11 +988,11 @@ describe('multiTierStreamManagement', () => {
           ? 14
           : 15))
 
-        expect({
+        assert.deepEqual({
           family,
           types: packets.map(packet => (packet[12] >> 1) & 0x3F),
-        }).toEqual({ family, types })
-        expect(Buffer.concat(data).equals(unit.subarray(SLICE.length))).toBe(true)
+        }, { family, types })
+        assert.equal(Buffer.concat(data).equals(unit.subarray(SLICE.length)), true)
       }
     })
 
@@ -998,9 +1006,9 @@ describe('multiTierStreamManagement', () => {
         })
         fakeTimeoutSignals()
         const origin = Math.ceil(performance.now())
-        const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
+        const made = mock.method(performance, 'now', () => origin)
         const { delegate, service } = harness()
-        made.mockRestore()
+        made.mock.restore()
         const from = await endpoint()
         const moment = origin + 1000
         const thrown: unknown[] = []
@@ -1014,8 +1022,8 @@ describe('multiTierStreamManagement', () => {
           pictureTime: decodeTime,
         })
 
-        delegate.tierDemandStarted.mockImplementationOnce(async (stream) => {
-          const now = vi.spyOn(performance, 'now').mockReturnValue(moment)
+        delegate.tierDemandStarted.mock.mockImplementationOnce(async (stream) => {
+          const now = mock.method(performance, 'now', () => moment)
 
           try {
             stream.write(tierStreamInitialization())
@@ -1023,32 +1031,32 @@ describe('multiTierStreamManagement', () => {
           } catch (error) {
             thrown.push(error)
           } finally {
-            now.mockRestore()
+            now.mock.restore()
           }
         })
 
         const answer = await streaming(service, buildEmitterConnection(), from)
         const stream = streamOf(delegate)
-        const opening = vi.spyOn(performance, 'now').mockReturnValue(moment)
+        const opening = mock.method(performance, 'now', () => moment)
 
         await fakeTime.advanceAsync(0)
-        opening.mockRestore()
+        opening.mock.restore()
 
         // A sample one interval after the first, five seconds later, is placed by its time's distance from the first, and the sample after a discontinuity at
         // that moment at the moment's own timestamp: the reopened run stands 450000 ticks after the first sample, and the later sample one interval after it.
-        const later = vi.spyOn(performance, 'now').mockReturnValue(moment + 5000)
+        const later = mock.method(performance, 'now', () => moment + 5000)
         stream.write(picture(3000n))
         stream.discontinuity()
         stream.write(picture(0n, true))
         await fakeTime.advanceAsync(0)
-        later.mockRestore()
+        later.mock.restore()
         await until(() => from.received.video.length === 3)
 
         const [inside, placed, reopened] = unprotected(answer, from, 'video').map(packet => packet.readUInt32BE(4))
 
-        expect(thrown).toEqual([])
-        expect([(placed - inside) >>> 0, (reopened - inside) >>> 0]).toEqual([3000, 450000])
-        expect(stream.statistics()).toEqual({
+        assert.deepEqual(thrown, [])
+        assert.deepEqual([(placed - inside) >>> 0, (reopened - inside) >>> 0], [3000, 450000])
+        assert.deepEqual(stream.statistics(), {
           packets: 3,
           bytes: 2 * (12 + setsAggregated(300)) + (12 + 300),
           drops: 0,
@@ -1065,7 +1073,7 @@ describe('multiTierStreamManagement', () => {
       const { delegate, service } = harness()
       const from = await endpoint()
 
-      delegate.tierDemandStarted.mockImplementationOnce(async (stream) => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async (stream) => {
         stream.write(tierStreamInitialization())
         stream.write(tierStreamFragment({
           picture: [
@@ -1080,15 +1088,15 @@ describe('multiTierStreamManagement', () => {
       const answer = await streaming(service, buildEmitterConnection(), from)
 
       // Nothing is sent inside the plugin's call: the pacer sends the picture and the sound in its own turn.
-      expect(streamOf(delegate).statistics().packets).toBe(0)
+      assert.equal(streamOf(delegate).statistics().packets, 0)
 
       await fakeTime.advanceAsync(0)
       await until(() => (from.received.video.length === 1) && (from.received.audio.length === 1))
 
-      expect(unprotected(answer, from, 'video').map(packet => packet.subarray(12).length)).toEqual([
+      assert.deepEqual(unprotected(answer, from, 'video').map(packet => packet.subarray(12).length), [
         setsAggregated(300),
       ])
-      expect(unprotected(answer, from, 'audio').map(packet => packet.subarray(12))).toEqual([
+      assert.deepEqual(unprotected(answer, from, 'audio').map(packet => packet.subarray(12)), [
         Buffer.alloc(60, 0x78),
       ])
     })
@@ -1099,18 +1107,18 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
+      mock.method(console, 'error', () => undefined)
       const { delegate, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const refused = crypto.randomUUID()
       await prepare(service, connection, from, refused)
-      delegate.tierDemandStarted.mockImplementation(async () => {
+      delegate.tierDemandStarted.mock.mockImplementation(async () => {
         throw new Error('The encoder is busy.')
       })
 
-      expect(await start(service, connection, refused)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, refused), RTPStreamingStatus.SUCCESS)
       await settle()
 
       // A stream of one picture sample and one sound sample larger than a payload, which a live demand would send and count as dropped.
@@ -1125,22 +1133,26 @@ describe('multiTierStreamManagement', () => {
         ],
       }))
 
-      expect(endedCalls(delegate)).toBe(0)
-      expect(refusedStream.statistics()).toEqual({
+      assert.equal(endedCalls(delegate), 0)
+      assert.deepEqual(refusedStream.statistics(), {
         packets: 0,
         bytes: 0,
         drops: 0,
         consumers: 0,
       })
-      expect(await end(service, connection, refused)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, refused), RTPStreamingStatus.SUCCESS)
 
       // A second session's Start is answered at once while its tier's start pends, and the start's own bound withdraws that start.
       const waiting = crypto.randomUUID()
       const waitingAnswer = await prepare(service, connection, from, waiting) as Prepared
-      delegate.tierDemandStarted.mockReset()
+
+      // The mock takes back its own answer, an unscripted start's, and forgets the refused session's start.
+      delegate.tierDemandStarted.mock.restore()
+      delegate.tierDemandStarted.mock.resetCalls()
+
       const pending = pendingStart(delegate)
 
-      expect(await start(service, connection, waiting)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, waiting), RTPStreamingStatus.SUCCESS)
 
       // The session's controller reports inside its liveness window, as a controller does throughout a view.
       const cutStream = streamOf(delegate)
@@ -1148,21 +1160,21 @@ describe('multiTierStreamManagement', () => {
       await reports(from, waitingAnswer)()
       await fakeTime.advanceAsync(9999)
 
-      expect(warn).not.toHaveBeenCalled()
+      assert.equal(warn.mock.callCount(), 0)
 
       await fakeTime.advanceAsync(1)
       await settle()
-      expect(warn).toHaveBeenCalledTimes(1)
-      expect(warn.mock.calls[0][0]).toContain('did not settle tierDemandStarted for the video tier 1')
-      expect(endedCalls(delegate)).toBe(1)
-      expect(signalOf(delegate, cutStream).aborted).toBe(true)
+      assert.equal(warn.mock.callCount(), 1)
+      assert.ok(warn.mock.calls[0].arguments[0].includes('did not settle tierDemandStarted for the video tier 1'))
+      assert.equal(endedCalls(delegate), 1)
+      assert.equal(signalOf(delegate, cutStream).aborted, true)
 
       // The withdrawal released what the start registered, and its later settling releases nothing more.
       pending.resolve()
       await settle()
 
-      expect(disposedOf(delegate, cutStream)).toBe(1)
-      expect(await end(service, connection, waiting)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(disposedOf(delegate, cutStream), 1)
+      assert.equal(await end(service, connection, waiting), RTPStreamingStatus.SUCCESS)
     })
 
     it('answers a Start at once whose tier\'s start never settles, the start\'s bound withdrawing it with one warning at 30 seconds and none before',
@@ -1171,29 +1183,29 @@ describe('multiTierStreamManagement', () => {
           fake: ['setTimeout'],
         })
         fakeTimeoutSignals()
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
+        mock.method(console, 'error', () => undefined)
         const { delegate, service } = harness()
         const from = await endpoint()
         const connection = buildEmitterConnection()
         const identifier = crypto.randomUUID()
         const answer = await prepare(service, connection, from, identifier) as Prepared
-        delegate.tierDemandStarted.mockImplementation(async () => new Promise<void>(() => undefined))
+        delegate.tierDemandStarted.mock.mockImplementation(async () => new Promise<void>(() => undefined))
 
-        expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(await start(service, connection, identifier), RTPStreamingStatus.SUCCESS)
 
         // The session's controller reports inside its liveness window, as a controller does throughout a view.
         await fakeTime.advanceAsync(20000)
         await reports(from, answer)()
         await fakeTime.advanceAsync(9999)
 
-        expect(warn).not.toHaveBeenCalled()
+        assert.equal(warn.mock.callCount(), 0)
 
         await fakeTime.advanceAsync(1)
         await settle()
-        expect(warn).toHaveBeenCalledTimes(1)
-        expect(warn.mock.calls[0][0]).toContain('did not settle tierDemandStarted for the video tier 1')
-        expect(await end(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(warn.mock.callCount(), 1)
+        assert.ok(warn.mock.calls[0].arguments[0].includes('did not settle tierDemandStarted for the video tier 1'))
+        assert.equal(await end(service, connection, identifier), RTPStreamingStatus.SUCCESS)
       })
 
     it('answers a Start at once whose tier\'s start never settles, the bound withdrawing the one demand it holds for both media with one warning and ending '
@@ -1202,7 +1214,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
@@ -1210,24 +1222,24 @@ describe('multiTierStreamManagement', () => {
       const answer = await prepare(service, connection, from, identifier) as Prepared
       const pending = pendingStart(delegate)
 
-      expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, identifier), RTPStreamingStatus.SUCCESS)
 
       // The session's controller reports inside its liveness window, as a controller does throughout a view.
       await fakeTime.advanceAsync(20000)
       await reports(from, answer)()
       await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - 20000)
       await settle()
-      expect(warn).toHaveBeenCalledTimes(1)
-      expect(delegate.tierDemandStarted).toHaveBeenCalledOnce()
-      expect(endedCalls(delegate)).toBe(1)
-      expect(signalOf(delegate, streamOf(delegate)).aborted).toBe(true)
+      assert.equal(warn.mock.callCount(), 1)
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 1)
+      assert.equal(endedCalls(delegate), 1)
+      assert.equal(signalOf(delegate, streamOf(delegate)).aborted, true)
 
       // The withdrawal released what the start registered, and its later settling releases nothing more.
       pending.resolve()
       await settle()
 
-      expect(disposedOf(delegate, streamOf(delegate))).toBe(1)
-      expect(await end(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(disposedOf(delegate, streamOf(delegate)), 1)
+      assert.equal(await end(service, connection, identifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('answers at once a Start that joins at 20 seconds a pending demand whose earlier Start\'s session closed at 10 seconds, the demand\'s bound '
@@ -1236,8 +1248,8 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { delegate, service } = harness()
       const earlierEndpoint = await endpoint()
       const laterEndpoint = await endpoint()
@@ -1250,23 +1262,26 @@ describe('multiTierStreamManagement', () => {
       pendingStart(delegate)
 
       // The earlier Start raises the demand and is answered at once, and its connection closes at 10 seconds, which leaves the demand ending.
-      expect(await start(service, earlier, earlierIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, earlier, earlierIdentifier), RTPStreamingStatus.SUCCESS)
 
       await fakeTime.advanceAsync(10000)
       earlier.emit('closed')
       await fakeTime.advanceAsync(10000)
 
-      expect(await start(service, later, laterIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, later, laterIdentifier), RTPStreamingStatus.SUCCESS)
 
       await fakeTime.advanceAsync(9999)
       await settle()
 
-      expect([warn.mock.calls.length, delegate.tierDemandStarted.mock.calls.length]).toEqual([0, 1])
+      assert.deepEqual([
+        warn.mock.callCount(),
+        delegate.tierDemandStarted.mock.callCount(),
+      ], [0, 1])
 
       await fakeTime.advanceAsync(1)
       await settle()
 
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(callArguments(warn), [
         [
           `MultiTierStreamingDelegate did not settle tierDemandStarted for the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" within 30 `
           + 'seconds: the demand is withdrawn and every join waiting on it is refused.',
@@ -1277,13 +1292,16 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(1000)
       await settle()
 
-      expect([delegate.tierDemandStarted.mock.calls.length, error.mock.calls.length]).toEqual([2, 0])
-      expect(await end(service, later, laterIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.deepEqual([
+        delegate.tierDemandStarted.mock.callCount(),
+        error.mock.callCount(),
+      ], [2, 0])
+      assert.equal(await end(service, later, laterIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('ends a demand whose last session leaves while its start is pending '
       + 'once the start resolves or rejects, releasing what the start registered once', async () => {
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'error', () => undefined)
       const { delegate, service } = harness()
       const from = await endpoint()
 
@@ -1293,12 +1311,12 @@ describe('multiTierStreamManagement', () => {
         await prepare(service, connection, from, sessionIdentifier)
         const pending = pendingStart(delegate)
 
-        expect(await start(service, connection, sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(await start(service, connection, sessionIdentifier), RTPStreamingStatus.SUCCESS)
         await settle()
         connection.emit('closed')
         await settle()
-        expect(disposedOf(delegate, streamOf(delegate))).toBe(0)
-        expect(signalOf(delegate, streamOf(delegate)).aborted).toBe(false)
+        assert.equal(disposedOf(delegate, streamOf(delegate)), 0)
+        assert.equal(signalOf(delegate, streamOf(delegate)).aborted, false)
 
         if (outcome === 'resolves') {
           pending.resolve()
@@ -1308,10 +1326,10 @@ describe('multiTierStreamManagement', () => {
         await settle()
 
         // A start that resolves ends its demand, and one that rejects is refused, each releasing once what the start registered.
-        expect({
+        assert.deepEqual({
           outcome,
           ended: disposedOf(delegate, streamOf(delegate)),
-        }).toEqual({
+        }, {
           outcome,
           ended: 1,
         })
@@ -1320,7 +1338,7 @@ describe('multiTierStreamManagement', () => {
 
     it('withdraws a demand whose start never settles at a reset or a destroy with one debug event and no warning or problem, and ends it no more at a later '
       + 'reset or destroy', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
 
       for (const ending of ['reset', 'destroy'] as const) {
         const { problems, reporter } = problemsOf()
@@ -1331,10 +1349,10 @@ describe('multiTierStreamManagement', () => {
         await prepare(service, connection, from, sessionIdentifier)
         const pending = pendingStart(delegate)
         const events = captureDebugEvents('HAP-NodeJS:Camera:Tier')
-        warn.mockClear()
+        warn.mock.resetCalls()
 
         // The Start is answered at once while its tier's start never settles, and the reset or the destroy ends its session.
-        expect(await start(service, connection, sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(await start(service, connection, sessionIdentifier), RTPStreamingStatus.SUCCESS)
         await settle()
 
         if (ending === 'reset') {
@@ -1346,24 +1364,24 @@ describe('multiTierStreamManagement', () => {
         // The library withdraws the start for its own reasons, the plugin having done nothing wrong, which is why it writes a debug event and raises no problem.
         const withdrawn = (): DebugEvent[] => events.filter(({ kind }) => kind === 'start-withdrawn')
 
-        expect({
+        assert.deepEqual({
           ending,
           ended: endedCalls(delegate),
           problems: problems.length,
-          warnings: warn.mock.calls.length,
+          warnings: warn.mock.callCount(),
           withdrawn: withdrawn().length,
-        }).toEqual({
+        }, {
           ending,
           ended: 1,
           problems: 0,
           warnings: 0,
           withdrawn: 1,
         })
-        expect(withdrawn().map(({ sensorUUID, sentence, tierId }) => ({
+        assert.deepEqual(withdrawn().map(({ sensorUUID, sentence, tierId }) => ({
           sensorUUID,
           sentence,
           tierId,
-        }))).toEqual([
+        })), [
           {
             sensorUUID: SENSOR_UUID.toLowerCase(),
             sentence: `HAP-NodeJS withdrew the pending start of the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" when its service ended `
@@ -1376,13 +1394,13 @@ describe('multiTierStreamManagement', () => {
         await management.destroy()
         await settle()
 
-        expect({
+        assert.deepEqual({
           ending,
           ended: endedCalls(delegate),
           problems: problems.length,
-          warnings: warn.mock.calls.length,
+          warnings: warn.mock.callCount(),
           withdrawn: withdrawn().length,
-        }).toEqual({
+        }, {
           ending,
           ended: 1,
           problems: 0,
@@ -1394,7 +1412,7 @@ describe('multiTierStreamManagement', () => {
         pending.resolve()
         await settle()
 
-        expect(disposedOf(delegate, streamOf(delegate))).toBe(1)
+        assert.equal(disposedOf(delegate, streamOf(delegate)), 1)
       }
     })
 
@@ -1418,11 +1436,11 @@ describe('multiTierStreamManagement', () => {
       management.handleFactoryReset()
       await settle()
 
-      expect([
+      assert.deepEqual([
         inside,
         disposedOf(delegate, stream),
         tier.demand,
-      ]).toEqual([
+      ], [
         [
           [
             'ended',
@@ -1435,13 +1453,13 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('hands each demand\'s end the stream its start received, at its last consumer\'s leave and at a withdrawal', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, management, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from)
 
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       expectEndsNameTheirStreams(delegate, 1)
 
       // A second Start is answered at once on video tier 2, whose start never settles until a reset withdraws that demand.
@@ -1449,19 +1467,19 @@ describe('multiTierStreamManagement', () => {
       await prepare(service, connection, from, waiting)
       const pending = pendingStart(delegate)
 
-      expect(await start(service, connection, waiting, 2)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, waiting, 2), RTPStreamingStatus.SUCCESS)
       await settle()
       management.handleFactoryReset()
 
       // The reset's withdrawal is the library's own, which is why it prints no warning.
-      expect(warn).not.toHaveBeenCalled()
+      assert.equal(warn.mock.callCount(), 0)
       expectEndsNameTheirStreams(delegate, 2)
 
       // The withdrawal released what the start registered, and its later settling releases nothing more.
       pending.resolve()
       await settle()
 
-      expect(disposedOf(delegate, streamOf(delegate, 2))).toBe(1)
+      assert.equal(disposedOf(delegate, streamOf(delegate, 2)), 1)
     })
 
     it('moves a Start\'s standing join onto its session at Success when its tier\'s start rejects, the session joining the tier again a second later and '
@@ -1471,17 +1489,17 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'error', () => undefined)
       const { delegate, management, service } = harness()
       const from = await endpoint()
       const refused = buildEmitterConnection()
       const refusedIdentifier = crypto.randomUUID()
       await prepare(service, refused, from, refusedIdentifier)
-      delegate.tierDemandStarted.mockImplementationOnce(async () => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
         throw new Error('The encoder is busy.')
       })
 
-      expect(await start(service, refused, refusedIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, refused, refusedIdentifier), RTPStreamingStatus.SUCCESS)
       await settle()
 
       // @ts-expect-error: private access
@@ -1496,12 +1514,12 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === 1)
 
-      expect([
+      assert.deepEqual([
         before,
         streamsOf(delegate, 1).length,
         streamOf(delegate).statistics().consumers,
         await start(service, refused, refusedIdentifier),
-      ]).toEqual([
+      ], [
         ['streaming', 1],
         2,
         2,
@@ -1510,10 +1528,10 @@ describe('multiTierStreamManagement', () => {
 
       const endedBefore = endedCalls(delegate)
 
-      expect(await end(service, refused, refusedIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, refused, refusedIdentifier), RTPStreamingStatus.SUCCESS)
       await settle()
 
-      expect(endedCalls(delegate) - endedBefore).toBe(1)
+      assert.equal(endedCalls(delegate) - endedBefore, 1)
     })
 
     it('keeps a demand whose only session left while its start was pending for a session that joins it, which it starts and serves with no end sent', async () => {
@@ -1534,12 +1552,12 @@ describe('multiTierStreamManagement', () => {
       pendingStart(delegate, pending)
 
       // The first Start is answered at once and its connection closes, which leaves the demand with no session while its start is still pending.
-      expect(await start(service, closing, left)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, closing, left), RTPStreamingStatus.SUCCESS)
       await settle()
       closing.emit('closed')
       await settle()
 
-      expect(await start(service, joining, joined)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, joining, joined), RTPStreamingStatus.SUCCESS)
       await settle()
       pending.resolve()
       await settle()
@@ -1549,10 +1567,10 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(0)
       await until(() => joiningEndpoint.received.video.length === 1)
 
-      expect(delegate.tierDemandStarted).toHaveBeenCalledOnce()
-      expect(endedCalls(delegate)).toBe(0)
-      expect(unprotected(answer, joiningEndpoint, 'video')).toHaveLength(1)
-      expect(stream.statistics()).toMatchObject({ packets: 1, consumers: 2 })
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 1)
+      assert.equal(endedCalls(delegate), 0)
+      assert.equal(unprotected(answer, joiningEndpoint, 'video').length, 1)
+      assert.partialDeepStrictEqual(stream.statistics(), { packets: 1, consumers: 2 })
     })
 
     it('keeps a session answered at once whose demand\'s stream fails after its start returned a pending promise, and ends the demand once its start '
@@ -1561,7 +1579,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
@@ -1570,18 +1588,18 @@ describe('multiTierStreamManagement', () => {
       await prepare(service, connection, from, identifier)
       pendingStart(delegate, pending)
 
-      expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, identifier), RTPStreamingStatus.SUCCESS)
       await settle()
       streamOf(delegate).fail('The encoder crashed.')
       await settle()
-      expect(endedCalls(delegate)).toBe(0)
+      assert.equal(endedCalls(delegate), 0)
 
       pending.resolve()
       await settle()
 
-      expect(endedCalls(delegate)).toBe(1)
-      expect(warn).toHaveBeenCalledOnce()
-      expect(await end(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(endedCalls(delegate), 1)
+      assert.equal(warn.mock.callCount(), 1)
+      assert.equal(await end(service, connection, identifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('logs a rejected tierDemandStarted once under its sentence, before its tier is asked for again', async () => {
@@ -1589,23 +1607,23 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { delegate, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const identifier = crypto.randomUUID()
       await prepare(service, connection, from, identifier)
-      delegate.tierDemandStarted.mockImplementationOnce(async () => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
         throw new Error('The video encoder is busy.')
       })
 
-      expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, identifier), RTPStreamingStatus.SUCCESS)
       await settle()
 
-      expect(error).toHaveBeenCalledOnce()
-      expect(String(error.mock.calls[0][0])).toMatch(/^MultiTierStreamingDelegate failed to start a tier demand: /)
-      expect(delegate.tierDemandStarted).toHaveBeenCalledOnce()
-      expect(await end(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(error.mock.callCount(), 1)
+      assert.match(String(error.mock.calls[0].arguments[0]), /^MultiTierStreamingDelegate failed to start a tier demand: /)
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 1)
+      assert.equal(await end(service, connection, identifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('refuses a demand whose tierDemandStarted throws in the calling turn as a rejection refuses it, answering Success and logging the throw once', async () => {
@@ -1613,33 +1631,33 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { delegate, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const identifier = crypto.randomUUID()
       await prepare(service, connection, from, identifier)
-      delegate.tierDemandStarted.mockImplementationOnce(() => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(() => {
         throw new Error('The video encoder is busy.')
       })
 
-      expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, identifier), RTPStreamingStatus.SUCCESS)
       await settle()
 
       const stream = streamOf(delegate)
       writeTierFrame(stream, 'video', sliceFrame(300))
       await fakeTime.advanceAsync(0)
 
-      expect(error).toHaveBeenCalledOnce()
-      expect(String(error.mock.calls[0][0])).toMatch(/^MultiTierStreamingDelegate failed to start a tier demand: /)
-      expect(stream.statistics()).toEqual({
+      assert.equal(error.mock.callCount(), 1)
+      assert.match(String(error.mock.calls[0].arguments[0]), /^MultiTierStreamingDelegate failed to start a tier demand: /)
+      assert.deepEqual(stream.statistics(), {
         packets: 0,
         bytes: 0,
         drops: 0,
         consumers: 0,
       })
-      expect(endedCalls(delegate)).toBe(0)
-      expect(await end(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(endedCalls(delegate), 0)
+      assert.equal(await end(service, connection, identifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('keeps the senders of a session whose tier\'s start is refused, the same senders carrying on at the tier\'s return, and the tier another session '
@@ -1648,7 +1666,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'error', () => undefined)
       const { delegate, management, service } = harness()
       const streamingEndpoint = await endpoint()
       const refusedEndpoint = await endpoint()
@@ -1658,11 +1676,11 @@ describe('multiTierStreamManagement', () => {
       await prepare(service, connection, refusedEndpoint, refused)
 
       // The Start raises video tier 2, whose start rejects, beside tier 1, which the first session streams.
-      delegate.tierDemandStarted.mockImplementationOnce(async () => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
         throw new Error('The second encoder is busy.')
       })
 
-      expect(await start(service, connection, refused, 2)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, refused, 2), RTPStreamingStatus.SUCCESS)
       await settle()
 
       // @ts-expect-error: private access
@@ -1673,14 +1691,14 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(1000)
       await settle()
 
-      expect([
+      assert.deepEqual([
         streamOf(delegate, 1).statistics().consumers,
         refusedStream.statistics().consumers,
         streamsOf(delegate, 2).length,
         streamOf(delegate, 2).statistics().consumers,
         senders.every(sender => sender !== undefined),
         (media.video.sender === senders[0]) && (media.audio.sender === senders[1]),
-      ]).toEqual([
+      ], [
         2,
         0,
         2,
@@ -1704,11 +1722,11 @@ describe('multiTierStreamManagement', () => {
         const answer = await prepare(service, connection, from, identifier) as Prepared
         pendingStart(delegate, pending)
 
-        expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(await start(service, connection, identifier), RTPStreamingStatus.SUCCESS)
 
         const stream = streamOf(delegate)
 
-        expect(stream.statistics().consumers).toBe(2)
+        assert.equal(stream.statistics().consumers, 2)
 
         writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
         await fakeTime.advanceAsync(0)
@@ -1721,11 +1739,11 @@ describe('multiTierStreamManagement', () => {
         await fakeTime.advanceAsync(34)
         await until(() => from.received.video.length === 2)
 
-        expect(unprotected(answer, from, 'video').map(packet => packet.subarray(12).length)).toEqual([
+        assert.deepEqual(unprotected(answer, from, 'video').map(packet => packet.subarray(12).length), [
           setsAggregated(300),
           300,
         ])
-        expect(stream.statistics()).toMatchObject({ packets: 2, consumers: 2 })
+        assert.partialDeepStrictEqual(stream.statistics(), { packets: 2, consumers: 2 })
       })
 
     it('keeps the session whose Start raised a demand its plugin fails inside tierDemandStarted, answering the Start Success and asking for the tier again '
@@ -1734,46 +1752,46 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const identifier = crypto.randomUUID()
       await prepare(service, connection, from, identifier)
-      delegate.tierDemandStarted.mockImplementationOnce((stream) => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce((stream) => {
         stream.use(disposableFor(delegate, stream))
         stream.fail('The encoder failed to open.')
       })
 
-      expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, identifier), RTPStreamingStatus.SUCCESS)
       await settle()
 
       const inStart = [
-        delegate.tierDemandStarted.mock.calls.length,
-        warn.mock.calls.length,
+        delegate.tierDemandStarted.mock.callCount(),
+        warn.mock.callCount(),
         endedCalls(delegate),
       ]
 
       await fakeTime.advanceAsync(999)
       await settle()
 
-      const before = delegate.tierDemandStarted.mock.calls.length
+      const before = delegate.tierDemandStarted.mock.callCount()
 
       await fakeTime.advanceAsync(1)
       await settle()
 
-      expect([
+      assert.deepEqual([
         inStart,
         before,
-        delegate.tierDemandStarted.mock.calls.length,
+        delegate.tierDemandStarted.mock.callCount(),
         streamOf(delegate).statistics().consumers,
-      ]).toEqual([
+      ], [
         [1, 1, 1],
         1,
         2,
         2,
       ])
-      expect(await end(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, identifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('tells of a view at once for a Start whose tier\'s start rejects and one whose plugin fails its stream inside the start, and of none for a Start '
@@ -1782,8 +1800,8 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
+      mock.method(console, 'error', () => undefined)
       const views: string[] = []
       const { delegate, service } = harness({
         onLiveViewEnded: () => views.push('ended'),
@@ -1804,21 +1822,21 @@ describe('multiTierStreamManagement', () => {
 
       // A demand whose start rejects and one whose plugin fails its stream inside its start each answer Success, and a Start naming a video tier the
       // sensor does not offer answers error.
-      delegate.tierDemandStarted.mockImplementationOnce(async () => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
         throw new Error('The encoder is busy.')
       })
 
-      expect(await start(service, rejected.connection, rejected.identifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(views).toEqual(['started'])
+      assert.equal(await start(service, rejected.connection, rejected.identifier), RTPStreamingStatus.SUCCESS)
+      assert.deepEqual(views, ['started'])
 
       await settle()
-      delegate.tierDemandStarted.mockImplementationOnce((stream) => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce((stream) => {
         stream.fail('The encoder failed to open.')
       })
 
-      expect(await start(service, failed.connection, failed.identifier, 2)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(views).toEqual(['started', 'started'])
-      expect(await start(service, refused.connection, refused.identifier, 9)).toBe(RTPStreamingStatus.ERROR)
+      assert.equal(await start(service, failed.connection, failed.identifier, 2), RTPStreamingStatus.SUCCESS)
+      assert.deepEqual(views, ['started', 'started'])
+      assert.equal(await start(service, refused.connection, refused.identifier, 9), RTPStreamingStatus.ERROR)
 
       for (const { connection, identifier } of sessions) {
         await end(service, connection, identifier)
@@ -1827,13 +1845,13 @@ describe('multiTierStreamManagement', () => {
       await settle()
       await until(() => udpSockets() === base)
 
-      expect(views).toEqual(['started', 'started', 'ended', 'ended'])
+      assert.deepEqual(views, ['started', 'started', 'ended', 'ended'])
     })
   })
 
   it('answers error to a Start naming a tier whose use is \'record\', raising no demand for it, as to one naming a tier the sensor does not offer, and '
     + 'streams a tier it offers', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    mock.method(console, 'warn', () => undefined)
     const { delegate, service } = harness({
       tiers: tierSetOf(RECORDED_ALONE_SENSOR),
     })
@@ -1854,11 +1872,11 @@ describe('multiTierStreamManagement', () => {
     await settle()
     await until(() => udpSockets() === base)
 
-    expect([
+    assert.deepEqual([
       answer,
       streamsOf(delegate, 4),
       streamsOf(delegate, 2).length,
-    ]).toEqual([RTPStreamingStatus.ERROR, [], 1])
+    ], [RTPStreamingStatus.ERROR, [], 1])
   })
 
   describe('the tier stream', () => {
@@ -1892,15 +1910,15 @@ describe('multiTierStreamManagement', () => {
         ] as const) {
           const packets = unprotected(answer, from, 'audio')
 
-          expect(packets.map(packet => packet.subarray(12).toString('hex'))).toEqual([
+          assert.deepEqual(packets.map(packet => packet.subarray(12).toString('hex')), [
             Buffer.alloc(60, tag).toString('hex'),
           ])
-          expect(packets.map(packet => packet[1] & 0x7F)).toEqual([110])
+          assert.deepEqual(packets.map(packet => packet[1] & 0x7F), [110])
         }
       })
 
     it('sends a stream with no Opus track as a tier without sound, its picture sent and nothing failed or warned', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
@@ -1920,15 +1938,15 @@ describe('multiTierStreamManagement', () => {
       await until(() => from.received.video.length === 1)
       await settle()
 
-      expect(from.received.audio).toEqual([])
-      expect(warn).not.toHaveBeenCalled()
-      expect(stream.statistics()).toEqual({
+      assert.deepEqual(from.received.audio, [])
+      assert.equal(warn.mock.callCount(), 0)
+      assert.deepEqual(stream.statistics(), {
         packets: 1,
         bytes: 12 + setsAggregated(300),
         drops: 0,
         consumers: 2,
       })
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('counts both media in the stream\'s statistics: each packet of picture and of sound sent, their bytes, and each sample of either dropped', async () => {
@@ -1950,7 +1968,7 @@ describe('multiTierStreamManagement', () => {
       }))
       await until(() => from.received.video.length === 1 && from.received.audio.length === 1)
 
-      expect(stream.statistics()).toEqual({
+      assert.deepEqual(stream.statistics(), {
         packets: 2,
         bytes: (12 + setsAggregated(300)) + (12 + 60),
         drops: 2,
@@ -1964,7 +1982,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const opus = {
         handler: 'soun',
         id: 2,
@@ -2004,7 +2022,7 @@ describe('multiTierStreamManagement', () => {
         const connection = buildEmitterConnection()
         const answer = await streaming(service, connection, from)
 
-        warn.mockClear()
+        warn.mock.resetCalls()
 
         for (const chunk of chunks) {
           streamOf(delegate).write(chunk)
@@ -2012,16 +2030,16 @@ describe('multiTierStreamManagement', () => {
 
         await settle()
 
-        expect(warn.mock.calls).toEqual([
+        assert.deepEqual(callArguments(warn), [
           [`HAP-NodeJS refused the stream of the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" (${reason}), and HAP-NodeJS asks for it `
             + 'again.'],
         ])
-        expect(endedCalls(delegate)).toBe(1)
+        assert.equal(endedCalls(delegate), 1)
 
         await fakeTime.advanceAsync(1000)
 
-        expect(streamsOf(delegate, 1)).toHaveLength(2)
-        expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(streamsOf(delegate, 1).length, 2)
+        assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       }
     })
 
@@ -2031,7 +2049,7 @@ describe('multiTierStreamManagement', () => {
           fake: ['setTimeout'],
         })
         fakeTimeoutSignals()
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const { delegate, service } = harness()
         const from = await endpoint()
         const connection = buildEmitterConnection()
@@ -2055,12 +2073,12 @@ describe('multiTierStreamManagement', () => {
 
         await settle()
 
-        expect(warn.mock.calls).toEqual([
+        assert.deepEqual(callArguments(warn), [
           [`HAP-NodeJS refused the stream of the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" (The stream's audio track's decode times `
             + 'do not rise: a sample is timed at or before the one before it.), and HAP-NodeJS asks for it again.'],
         ])
-        expect(endedCalls(delegate)).toBe(1)
-        expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(endedCalls(delegate), 1)
+        assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       })
 
     it('opens a new run of times for both media at the stream\'s discontinuity, each at its own rate', async () => {
@@ -2072,9 +2090,9 @@ describe('multiTierStreamManagement', () => {
       })
       fakeTimeoutSignals()
       const origin = Math.ceil(performance.now())
-      const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
+      const made = mock.method(performance, 'now', () => origin)
       const { delegate, service } = harness()
-      made.mockRestore()
+      made.mock.restore()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
       const stream = streamOf(delegate)
@@ -2101,20 +2119,20 @@ describe('multiTierStreamManagement', () => {
 
       // Five seconds after the first samples, a sample of each medium one step on keeps its run, and after the discontinuity each medium's next sample
       // opens a run of its own at that moment's timestamp at its own rate.
-      const now = vi.spyOn(performance, 'now').mockReturnValue(moment)
+      const now = mock.method(performance, 'now', () => moment)
       stream.write(tierStreamInitialization())
       stream.write(fragment(0n, 0n, true))
       await fakeTime.advanceAsync(0)
-      now.mockReturnValue(moment + 5000)
+      now.mock.mockImplementation(() => moment + 5000)
       stream.write(fragment(3000n, 960n))
       stream.discontinuity()
       stream.write(fragment(0n, 0n, true))
       await fakeTime.advanceAsync(0)
-      now.mockRestore()
+      now.mock.restore()
       await until(() => from.received.video.length === 3 && from.received.audio.length === 3)
 
-      expect(steps('video')).toEqual([3000, 5000 * 90])
-      expect(steps('audio')).toEqual([960, 5000 * 48])
+      assert.deepEqual(steps('video'), [3000, 5000 * 90])
+      assert.deepEqual(steps('audio'), [960, 5000 * 48])
     })
 
     it('places a picture and a sound written a fragment after it on one run, each at its presentation time\'s distance from the run\'s origin at its own '
@@ -2125,16 +2143,16 @@ describe('multiTierStreamManagement', () => {
       })
       fakeTimeoutSignals()
       const origin = performance.now()
-      const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
+      const made = mock.method(performance, 'now', () => origin)
       const { delegate, service } = harness()
-      made.mockRestore()
+      made.mock.restore()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
       const stream = streamOf(delegate)
 
       // A fragment of a keyframe alone decoded at 1 s arrives a second after the clock's making, and half a second later a fragment of the next picture and
       // a sound presented at 1.02 s.
-      const now = vi.spyOn(performance, 'now').mockReturnValue(origin + 1000)
+      const now = mock.method(performance, 'now', () => origin + 1000)
       stream.write(tierStreamInitialization())
       stream.write(tierStreamFragment({
         picture: [
@@ -2143,7 +2161,7 @@ describe('multiTierStreamManagement', () => {
         pictureTime: 90000n,
       }))
       await fakeTime.advanceAsync(0)
-      now.mockReturnValue(origin + 1500)
+      now.mock.mockImplementation(() => origin + 1500)
       stream.write(tierStreamFragment({
         picture: [
           pictureSample(sliceFrame(300).data),
@@ -2155,7 +2173,7 @@ describe('multiTierStreamManagement', () => {
         soundTime: 48960n,
       }))
       await fakeTime.advanceAsync(0)
-      now.mockRestore()
+      now.mock.restore()
       await until(() => from.received.video.length === 2 && from.received.audio.length === 1)
 
       const [picture, next] = unprotected(answer, from, 'video').map(packet => packet.readUInt32BE(4))
@@ -2163,21 +2181,23 @@ describe('multiTierStreamManagement', () => {
 
       // The run opened at the first picture's arrival, a second into the clock: the clock's offset stands 90,000 ticks before that picture, and the
       // sound stands 20 ms of its own ticks after the second the run opened at, not at its own arrival half a second later.
-      expect((next - picture) >>> 0).toBe(3000)
-      expect((picture - 90000) >>> 0).toBe((sound - 48000 - 960) >>> 0)
+      assert.equal((next - picture) >>> 0, 3000)
+      assert.equal((picture - 90000) >>> 0, (sound - 48000 - 960) >>> 0)
     })
 
     it('sends a view at home no sound while the camera\'s Microphone is muted and its picture all the while, and unmuted the next sound at the timestamp the '
       + 'clock gives it, unmarked, as if none were withheld', async () => {
-      // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds.
+      // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds. Its
+      // origin is a whole millisecond, which is why the run's second sound falls due exactly 20 ms after its first picture: on a fractional origin that sum
+      // can round up, which arms the pacer's timer a millisecond past the row's 20 ms step and sends that sound once the mute is off.
       fakeTime.install({
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      const origin = performance.now()
-      const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
+      const origin = Math.ceil(performance.now())
+      const made = mock.method(performance, 'now', () => origin)
       const { delegate, service, table } = harness()
-      made.mockRestore()
+      made.mock.restore()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
       const stream = streamOf(delegate)
@@ -2186,7 +2206,7 @@ describe('multiTierStreamManagement', () => {
 
       // A second after the clock's making, a fragment of a keyframe decoded at 1 s with sounds presented with it and 20 ms after it opens the run, the run's
       // first sound among those the mute holds back, and once the mute is off a fragment of the next picture and a sound presented at 1.04 s.
-      const now = vi.spyOn(performance, 'now').mockReturnValue(origin + 1000)
+      const now = mock.method(performance, 'now', () => origin + 1000)
       stream.write(tierStreamInitialization())
       stream.write(tierStreamFragment({
         picture: [
@@ -2200,7 +2220,7 @@ describe('multiTierStreamManagement', () => {
         soundTime: 48000n,
       }))
       await fakeTime.advanceAsync(0)
-      now.mockReturnValue(origin + 1500)
+      now.mock.mockImplementation(() => origin + 1500)
       await fakeTime.advanceAsync(20)
       await until(() => from.received.video.length === 1)
       table.muteMicrophone(false)
@@ -2215,9 +2235,9 @@ describe('multiTierStreamManagement', () => {
         soundTime: 49920n,
       }))
       // The sound falls due by its own decode time, 7 ms after the fragment's picture.
-      now.mockReturnValue(origin + 1510)
+      now.mock.mockImplementation(() => origin + 1510)
       await fakeTime.advanceAsync(10)
-      now.mockRestore()
+      now.mock.restore()
       await until(() => from.received.video.length === 2 && from.received.audio.length === 1)
       await settle()
 
@@ -2226,11 +2246,11 @@ describe('multiTierStreamManagement', () => {
 
       // The sound sent is the one written once the mute was off, 40 ms of its own ticks after the second the run opened at, and it carries no marker, since
       // the run's first sound was placed as the mute held it back.
-      expect(sounds.map(packet => packet.subarray(12))).toEqual([
+      assert.deepEqual(sounds.map(packet => packet.subarray(12)), [
         Buffer.alloc(60, 3),
       ])
-      expect((picture - 90000) >>> 0).toBe((sounds[0].readUInt32BE(4) - 48000 - 1920) >>> 0)
-      expect(sounds[0][1] & 0x80).toBe(0)
+      assert.equal((picture - 90000) >>> 0, (sounds[0].readUInt32BE(4) - 48000 - 1920) >>> 0)
+      assert.equal(sounds[0][1] & 0x80, 0)
     })
 
     it('opens each later run at a mark, an initialization segment and a forward jump past the highest timestamp placed for each medium, at one moment '
@@ -2243,9 +2263,9 @@ describe('multiTierStreamManagement', () => {
       })
       fakeTimeoutSignals()
       const origin = Math.ceil(performance.now())
-      const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
+      const made = mock.method(performance, 'now', () => origin)
       const { delegate, service } = harness()
-      made.mockRestore()
+      made.mock.restore()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
       const stream = streamOf(delegate)
@@ -2265,7 +2285,7 @@ describe('multiTierStreamManagement', () => {
 
       // Every run arrives in one moment, a second into the clock: the first, one after a mark, one after a new initialization segment, and one whose decode
       // times leap ten seconds ahead with no mark.
-      const now = vi.spyOn(performance, 'now').mockReturnValue(origin + 1000)
+      const now = mock.method(performance, 'now', () => origin + 1000)
       stream.write(tierStreamInitialization())
       stream.write(run(0n))
       stream.discontinuity()
@@ -2276,9 +2296,9 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(0)
 
       // The ended runs leave at once, and the last run's later samples at their decode times' distance from its first picture, the latest 60 ms on.
-      now.mockReturnValue(origin + 1060)
+      now.mock.mockImplementation(() => origin + 1060)
       await fakeTime.advanceAsync(60)
-      now.mockRestore()
+      now.mock.restore()
       await until(() => from.received.video.length === 8 && from.received.audio.length === 16)
 
       const sounds = unprotected(answer, from, 'audio')
@@ -2291,11 +2311,11 @@ describe('multiTierStreamManagement', () => {
       // Each run's samples stand past every earlier one of their medium, and the moment each run opened at, read from its first picture less its two frames
       // and from its first sound, is one moment for picture and sound to within a tick.
       for (const runs of [pictureRuns, soundRuns]) {
-        expect(runs.slice(1).every((samples, index) => Math.min(...samples) > Math.max(...runs.slice(0, index + 1).flat()))).toBe(true)
+        assert.equal(runs.slice(1).every((samples, index) => Math.min(...samples) > Math.max(...runs.slice(0, index + 1).flat())), true)
       }
 
-      expect(pictureRuns.map(([first], index) => Math.abs((first - 6000) / 90 - soundRuns[index][0] / 48) < 1 / 48)).toEqual([true, true, true, true])
-      expect(sounds.map(packet => (packet[1] & 0x80) !== 0)).toEqual([0, 1, 2, 3].flatMap(() => [true, false, false, false]))
+      assert.deepEqual(pictureRuns.map(([first], index) => Math.abs((first - 6000) / 90 - soundRuns[index][0] / 48) < 1 / 48), [true, true, true, true])
+      assert.deepEqual(sounds.map(packet => (packet[1] & 0x80) !== 0), [0, 1, 2, 3].flatMap(() => [true, false, false, false]))
     })
 
     it('lets a sound timed before its run\'s origin go and counts it, places a picture timed before the origin of a run a sound opened at that run\'s '
@@ -2306,16 +2326,16 @@ describe('multiTierStreamManagement', () => {
       })
       fakeTimeoutSignals()
       const origin = performance.now()
-      const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
+      const made = mock.method(performance, 'now', () => origin)
       const { delegate, service } = harness()
-      made.mockRestore()
+      made.mock.restore()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
       const stream = streamOf(delegate)
 
       // A second into the clock, a run a keyframe decoded at 1 s opens, whose fragment carries a sound timed 20 ms before that keyframe and one timed with
       // it.
-      const now = vi.spyOn(performance, 'now').mockReturnValue(origin + 1000)
+      const now = mock.method(performance, 'now', () => origin + 1000)
       stream.write(tierStreamInitialization())
       stream.write(tierStreamFragment({
         picture: [
@@ -2331,7 +2351,7 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(0)
 
       // A second later, after a mark, sounds timed from 5 s open a run, and a keyframe decoded at 4.9 s follows them.
-      now.mockReturnValue(origin + 2000)
+      now.mock.mockImplementation(() => origin + 2000)
       stream.discontinuity()
       stream.write(tierStreamFragment({
         sound: [
@@ -2352,17 +2372,17 @@ describe('multiTierStreamManagement', () => {
         pictureTime: 441000n,
       }))
       await fakeTime.advanceAsync(0)
-      now.mockRestore()
+      now.mock.restore()
       await until(() => from.received.video.length === 2)
 
       const offset = (unprotected(answer, from, 'video')[0].readUInt32BE(4) - 90000) >>> 0
       const ticks = (medium: StreamTierMedium): number[] => unprotected(answer, from, medium).map(packet => (packet.readUInt32BE(4) - offset) >>> 0)
 
-      expect([sentAlone, stream.statistics().drops]).toEqual([1, 1])
-      expect([
+      assert.deepEqual([sentAlone, stream.statistics().drops], [1, 1])
+      assert.deepEqual([
         ticks('video'),
         ticks('audio'),
-      ]).toEqual([
+      ], [
         [90000, 180000],
         [48000, 96000, 96960],
       ])
@@ -2397,7 +2417,7 @@ describe('multiTierStreamManagement', () => {
 
       const timestamps = unprotected(answer, from, 'video').map(packet => packet.readUInt32BE(4))
 
-      expect(timestamps.slice(1).map(timestamp => (timestamp - timestamps[0]) >>> 0)).toEqual([9000, 6000])
+      assert.deepEqual(timestamps.slice(1).map(timestamp => (timestamp - timestamps[0]) >>> 0), [9000, 6000])
     })
 
     it('makes no frame form for a half no consumer is joined to, a keyframe copied for none, and places its run all the same', async () => {
@@ -2410,7 +2430,7 @@ describe('multiTierStreamManagement', () => {
       const sound = scriptedFrameConsumer()
       const picture = scriptedFrameConsumer()
 
-      expect(await table.joinFrames(tier, 'audio', scriptedHolder(), sound).answer()).toBe('started')
+      assert.equal(await table.joinFrames(tier, 'audio', scriptedHolder(), sound).answer(), 'started')
 
       const stream = streamOf(delegate)
 
@@ -2428,14 +2448,14 @@ describe('multiTierStreamManagement', () => {
           soundSample(Buffer.alloc(60, 7)),
         ],
       })
-      const concat = vi.spyOn(Buffer, 'concat')
+      const concat = mock.method(Buffer, 'concat')
       stream.write(fragment)
       await fakeTime.advanceAsync(0)
 
-      expect(concat).not.toHaveBeenCalled()
-      expect(sound.taken).toHaveLength(1)
+      assert.equal(concat.mock.callCount(), 0)
+      assert.equal(sound.taken.length, 1)
 
-      concat.mockRestore()
+      concat.mock.restore()
       table.joinFrames(tier, 'video', scriptedHolder(), picture)
       stream.write(tierStreamFragment({
         picture: [
@@ -2447,14 +2467,14 @@ describe('multiTierStreamManagement', () => {
 
       // The picture's consumer joins behind the keyframe the pacer released to no one: its opening hands it that keyframe first, at the next picture's
       // release, with the run-opening flag unset, which a live release alone carries.
-      expect(picture.taken.map(({ frame, opensRun }) => [frame.time, opensRun])).toEqual([
+      assert.deepEqual(picture.taken.map(({ frame, opensRun }) => [frame.time, opensRun]), [
         [0, false],
         [33333, false],
       ])
     })
 
     it('writes the debug event of a withdrawn demand naming its video tier, and no warning', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, management, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
@@ -2463,18 +2483,18 @@ describe('multiTierStreamManagement', () => {
       // A second Start is answered at once on video tier 2, whose start never settles until a reset withdraws its demand.
       const waiting = crypto.randomUUID()
       await prepare(service, connection, from, waiting)
-      delegate.tierDemandStarted.mockImplementationOnce(async () => new Promise<void>(() => undefined))
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async () => new Promise<void>(() => undefined))
       const lines = captureDebug('HAP-NodeJS:Camera:Tier')
 
-      expect(await start(service, connection, waiting, 2)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, waiting, 2), RTPStreamingStatus.SUCCESS)
       await settle()
       management.handleFactoryReset()
 
-      expect(lines.filter(line => line.startsWith('HAP-NodeJS withdrew'))).toEqual([
+      assert.deepEqual(lines.filter(line => line.startsWith('HAP-NodeJS withdrew')), [
         `HAP-NodeJS withdrew the pending start of the video tier 2 of the video sensor "${SENSOR_UUID.toLowerCase()}" when its service ended every `
         + 'session: the demand is withdrawn and every join waiting on it is refused.',
       ])
-      expect(warn).not.toHaveBeenCalled()
+      assert.equal(warn.mock.callCount(), 0)
     })
   })
 
@@ -2485,7 +2505,7 @@ describe('multiTierStreamManagement', () => {
           fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        mock.method(console, 'warn', () => undefined)
         const { delegate, service } = harness()
         const from = await endpoint()
         const connection = buildEmitterConnection()
@@ -2502,14 +2522,14 @@ describe('multiTierStreamManagement', () => {
 
         const packets = unprotected(answer, from, 'video')
 
-        expect([
+        assert.deepEqual([
           streamsOf(delegate, 1).length,
           packets.map(packet => [
             packet.readUInt32BE(8),
             packet.subarray(12).length,
           ]),
           unbroken(packets),
-        ]).toEqual([
+        ], [
           2,
           [
             [
@@ -2523,14 +2543,14 @@ describe('multiTierStreamManagement', () => {
           ],
           true,
         ])
-        expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       })
 
     for (const { cause, script } of [
       {
         cause: 'a refused start',
         script: (delegate: ScriptedTierDelegate): void => {
-          delegate.tierDemandStarted.mockImplementationOnce(async () => {
+          delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
             throw new Error('The encoder is busy.')
           })
         },
@@ -2538,13 +2558,13 @@ describe('multiTierStreamManagement', () => {
       {
         cause: 'a start its bound cuts',
         script: (delegate: ScriptedTierDelegate): void => {
-          delegate.tierDemandStarted.mockImplementationOnce(async () => new Promise<void>(() => undefined))
+          delegate.tierDemandStarted.mock.mockImplementationOnce(async () => new Promise<void>(() => undefined))
         },
       },
       {
         cause: 'a stream failed inside its start',
         script: (delegate: ScriptedTierDelegate): void => {
-          delegate.tierDemandStarted.mockImplementationOnce((stream) => {
+          delegate.tierDemandStarted.mock.mockImplementationOnce((stream) => {
             stream.fail('The encoder failed to open.')
           })
         },
@@ -2555,8 +2575,8 @@ describe('multiTierStreamManagement', () => {
           fake: ['setTimeout'],
         })
         fakeTimeoutSignals()
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        mock.method(console, 'warn', () => undefined)
+        mock.method(console, 'error', () => undefined)
         const views: string[] = []
         const { delegate, service } = harness({
           onLiveViewEnded: () => views.push('ended'),
@@ -2588,13 +2608,13 @@ describe('multiTierStreamManagement', () => {
         await reports(from, answer)()
         await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - 20000)
 
-        expect([status, told, views]).toEqual([
+        assert.deepEqual([status, told, views], [
           RTPStreamingStatus.SUCCESS,
           ['started'],
           ['started'],
         ])
-        expect(await end(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
-        expect(views).toEqual(['started', 'ended'])
+        assert.equal(await end(service, connection, identifier), RTPStreamingStatus.SUCCESS)
+        assert.deepEqual(views, ['started', 'ended'])
       })
     }
 
@@ -2603,7 +2623,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       const { delegate, management, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
@@ -2611,9 +2631,9 @@ describe('multiTierStreamManagement', () => {
       // @ts-expect-error: private access
       const { stack } = management.sessions.get(answer.sessionIdentifier) as { stack: AsyncDisposableStack }
       const registrations = [
-        vi.spyOn(stack, 'adopt'),
-        vi.spyOn(stack, 'defer'),
-        vi.spyOn(stack, 'use'),
+        mock.method(stack, 'adopt'),
+        mock.method(stack, 'defer'),
+        mock.method(stack, 'use'),
       ]
       const report = reports(from, answer)
 
@@ -2631,20 +2651,20 @@ describe('multiTierStreamManagement', () => {
         }
       }
 
-      expect([
+      assert.deepEqual([
         streamsOf(delegate, 1).length,
-        registrations.map(({ mock }) => mock.calls.length),
-      ]).toEqual([
+        registrations.map(registration => registration.mock.callCount()),
+      ], [
         101,
         [0, 0, 0],
       ])
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('reports once, as HAP-NodeJS\'s own failure on the session, a wait on its tier\'s pending start that throws, its sentence naming the wait, the tier '
       + 'and the session', async () => {
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      vi.spyOn(TierHold.prototype, 'answer').mockImplementationOnce(() => {
+      mock.method(console, 'error', () => undefined)
+      mock.method(TierHold.prototype, 'answer').mock.mockImplementationOnce(() => {
         throw new Error('The answer cannot be read.')
       })
       const { problems, reporter } = problemsOf()
@@ -2655,27 +2675,24 @@ describe('multiTierStreamManagement', () => {
       await prepare(service, connection, from, identifier)
       const pending = pendingStart(delegate)
 
-      expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, identifier), RTPStreamingStatus.SUCCESS)
       await settle()
 
       // The sentence ends in the thrown value as rendered, its stack among it, which is why its opening alone is read.
-      expect(problems.filter((problem): problem is Extract<CameraProblem, { kind: 'library-failure' }> => problem.kind === 'library-failure')
-        .map(({ sensorUUID, sentence, sessionIdentifier }) => ({
-          sensorUUID,
-          sentence,
-          sessionIdentifier,
-        }))).toEqual([
+      const failures = problems.filter((problem): problem is Extract<CameraProblem, { kind: 'library-failure' | 'plugin-failure' }> => problem.kind === 'library-failure')
+
+      assert.deepEqual(failures.map(({ sensorUUID, sessionIdentifier }) => ({ sensorUUID, sessionIdentifier })), [
         {
           sensorUUID: SENSOR_UUID.toLowerCase(),
-          sentence: expect.stringMatching(new RegExp('^HAP-NodeJS failed to wait on the start of video tier 1 for the video and audio streams of multi-tier '
-            + `session ${identifier}: Error: The answer cannot be read\\.`)),
           sessionIdentifier: identifier,
         },
       ])
+      assert.match(failures[0].sentence, new RegExp('^HAP-NodeJS failed to wait on the start of video tier 1 for the video and audio streams of multi-tier '
+        + `session ${identifier}: Error: The answer cannot be read\\.`))
 
       pending.resolve()
 
-      expect(await end(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, identifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('writes the debug events of a loss and a return of its picture and its sound on the view at home\'s debug name, each naming the session, its tier, '
@@ -2684,7 +2701,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       const events = captureDebugEvents('HAP-NodeJS:Camera:MultiTier')
       const { delegate, service } = harness()
       const from = await endpoint()
@@ -2694,14 +2711,14 @@ describe('multiTierStreamManagement', () => {
       streamOf(delegate).fail('The encoder crashed.')
       await fakeTime.advanceAsync(1000)
 
-      expect(events.filter(({ kind }) => ['stream-lost', 'stream-returned'].includes(kind)).map(event => ({
+      assert.deepEqual(events.filter(({ kind }) => ['stream-lost', 'stream-returned'].includes(kind)).map(event => ({
         kind: event.kind,
         loss: event.loss,
         medium: event.medium,
         sentence: event.sentence,
         sessionIdentifier: event.sessionIdentifier,
         tierId: event.tierId,
-      }))).toEqual([
+      })), [
         ...['video', 'audio'].map(medium => ({
           kind: 'stream-lost',
           loss: 'failed',
@@ -2719,7 +2736,7 @@ describe('multiTierStreamManagement', () => {
           tierId: 1,
         })),
       ])
-      expect(await end(service, connection, sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
   })
 
@@ -2734,11 +2751,10 @@ describe('multiTierStreamManagement', () => {
 
     // Scripts the first start of the video tier given to wait on the deferred it answers, every other start starting at once as the scripted delegate's does.
     function pendingFirstStart(delegate: ScriptedTierDelegate, tierId: number, pending: Deferred = deferred()): Deferred {
-      const started = delegate.tierDemandStarted.getMockImplementation()!
       let pended = false
 
-      delegate.tierDemandStarted.mockImplementation(async (stream, signal) => {
-        await started(stream, signal)
+      delegate.tierDemandStarted.mock.mockImplementation(async (stream, signal) => {
+        unscriptedStart(delegate, stream, signal)
 
         if ((stream.tier.id === tierId) && !pended) {
           pended = true
@@ -2768,9 +2784,9 @@ describe('multiTierStreamManagement', () => {
       })
       await until(() => status !== undefined)
 
-      expect(status).toBe(RTPStreamingStatus.SUCCESS)
-      expect(streamsOf(delegate).map(stream => stream.tier.id)).toEqual([2, 1])
-      expect(table.videoTiers.get(1)!.demand!.waiting).toBe(true)
+      assert.equal(status, RTPStreamingStatus.SUCCESS)
+      assert.deepEqual(streamsOf(delegate).map(stream => stream.tier.id), [2, 1])
+      assert.equal(table.videoTiers.get(1)!.demand!.waiting, true)
 
       // Each tier's stream carries a sound of its own, which only the sound tier's reaches the session.
       for (const tierId of [1, 2]) {
@@ -2784,13 +2800,13 @@ describe('multiTierStreamManagement', () => {
       await until(() => from.received.audio.length === 1)
       await settle()
 
-      expect(unprotected(answer, from, 'audio').map(packet => packet.subarray(12))).toEqual([
+      assert.deepEqual(unprotected(answer, from, 'audio').map(packet => packet.subarray(12)), [
         Buffer.alloc(60, 1),
       ])
 
       pending.resolve()
 
-      expect(await end(service, connection, sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('takes a Start\'s sound from a tier no viewer is offered where it is the sound tier, raising that tier\'s demand for the view', async () => {
@@ -2817,10 +2833,10 @@ describe('multiTierStreamManagement', () => {
       await until(() => from.received.audio.length === 1)
       await settle()
 
-      expect([
+      assert.deepEqual([
         streamsOf(delegate).map(({ reason, tier }) => [tier.id, reason]),
         unprotected(answer, from, 'audio').map(packet => packet.subarray(12)),
-      ]).toEqual([
+      ], [
         [
           [2, 'view'],
           [4, 'view'],
@@ -2829,26 +2845,26 @@ describe('multiTierStreamManagement', () => {
           Buffer.alloc(60, 4),
         ],
       ])
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('joins a Start of the sound tier once for both media, as a Start of a tier joins it on a sensor whose tiers each carry their own sound', async () => {
-      const joins = vi.spyOn(TierTable.prototype, 'join')
+      const joins = mock.method(TierTable.prototype, 'join')
       const { service } = harness({ tiers: SHARED_TIERS })
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from, 1)
 
-      expect(joins.mock.calls.map(call => ({
+      assert.deepEqual(callArguments(joins).map(call => ({
         media: call[3],
         tierId: call[0].tierId,
-      }))).toEqual([
+      })), [
         {
           media: ['video', 'audio'],
           tierId: 1,
         },
       ])
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     for (const { cause } of [
@@ -2861,8 +2877,8 @@ describe('multiTierStreamManagement', () => {
           fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
+        const error = mock.method(console, 'error', () => undefined)
         const { delegate, service, table } = harness({ tiers: SHARED_TIERS })
         const pending = pendingFirstStart(delegate, 1)
         const from = await endpoint()
@@ -2870,7 +2886,7 @@ describe('multiTierStreamManagement', () => {
         const answer = await streaming(service, connection, from, 2)
         const soundTier = table.videoTiers.get(1)!
 
-        expect(streamsOf(delegate).map(stream => stream.tier.id)).toEqual([2, 1])
+        assert.deepEqual(streamsOf(delegate).map(stream => stream.tier.id), [2, 1])
 
         // The view's own tier hands over pictures that are no keyframe through the sound tier's bound, which keeps its demand inside its silence bounds and
         // sends the view nothing before its keyframe below, and the view's controller reports inside its liveness window.
@@ -2889,16 +2905,15 @@ describe('multiTierStreamManagement', () => {
 
         // The sound tier's start is told of as that tier's own problem, a rejection's or the bound's, and its demand has ended.
         const reported = [
-          ...error.mock.calls,
-          ...warn.mock.calls,
+          ...callArguments(error),
+          ...callArguments(warn),
         ].map(([line]) => String(line))
 
-        expect(reported).toEqual([
-          expect.stringMatching((cause === 'a refusal')
-            ? /^MultiTierStreamingDelegate failed to start a tier demand: /
-            : /did not settle tierDemandStarted for the video tier 1 /),
-        ])
-        expect(soundTier.demand).toBeUndefined()
+        assert.equal(reported.length, 1)
+        assert.match(reported[0], (cause === 'a refusal')
+          ? /^MultiTierStreamingDelegate failed to start a tier demand: /
+          : /did not settle tierDemandStarted for the video tier 1 /)
+        assert.equal(soundTier.demand, undefined)
 
         // The view's own tier writes a keyframe, timed past every picture it handed over through the bound, which the view is sent with no sound.
         writeTierFrame(streamOf(delegate, 2), 'video', keyframeWithSets(sliceFrame(300, DELEGATE_CALL_TIMEOUT * 1000)))
@@ -2906,7 +2921,7 @@ describe('multiTierStreamManagement', () => {
         await until(() => unprotected(answer, from, 'video').length === 1)
         await settle()
 
-        expect(unprotected(answer, from, 'audio')).toEqual([])
+        assert.deepEqual(unprotected(answer, from, 'audio'), [])
 
         // A second after the loss the view's sound asks for the sound tier again, whose new stream writes a sound the view is sent.
         await fakeTime.advanceAsync(1000)
@@ -2917,18 +2932,18 @@ describe('multiTierStreamManagement', () => {
         await fakeTime.advanceAsync(0)
         await until(() => unprotected(answer, from, 'audio').length === 1)
 
-        expect([
+        assert.deepEqual([
           streamsOf(delegate, 1).map(({ reason }) => reason),
           unprotected(answer, from, 'audio').map(packet => packet.subarray(12)),
           endsOf(delegate, 2),
-        ]).toEqual([
+        ], [
           ['view', 'view'],
           [
             Buffer.alloc(60, 1),
           ],
           0,
         ])
-        expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       })
     }
 
@@ -2938,7 +2953,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, service, table } = harness({ tiers: SHARED_TIERS })
       const from = await endpoint()
       const connection = buildEmitterConnection()
@@ -2955,7 +2970,7 @@ describe('multiTierStreamManagement', () => {
       streamOf(delegate, 1).fail('The sound encoder crashed.')
       await settle()
 
-      expect(endsOf(delegate, 1)).toBe(0)
+      assert.equal(endsOf(delegate, 1), 0)
 
       // The view's own tier streams on, its keyframe sent.
       writeTierFrame(streamOf(delegate, 2), 'video', keyframeWithSets(sliceFrame(300)))
@@ -2965,9 +2980,9 @@ describe('multiTierStreamManagement', () => {
       other.release()
       await settle()
 
-      expect(endsOf(delegate, 1)).toBe(1)
-      expect(unprotected(answer, from, 'audio')).toHaveLength(1)
-      expect(warn).toHaveBeenCalledOnce()
+      assert.equal(endsOf(delegate, 1), 1)
+      assert.equal(unprotected(answer, from, 'audio').length, 1)
+      assert.equal(warn.mock.callCount(), 1)
 
       // A second after the failure the view's sound asks for the sound tier again, whose new stream's sound the view is sent.
       await fakeTime.advanceAsync(1000)
@@ -2978,24 +2993,24 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(0)
       await until(() => from.received.audio.length === 2)
 
-      expect([
+      assert.deepEqual([
         streamsOf(delegate, 1).length,
         unprotected(answer, from, 'audio').map(packet => packet.subarray(12)),
-      ]).toEqual([
+      ], [
         2,
         [
           Buffer.alloc(60, 1),
           Buffer.alloc(60, 3),
         ],
       ])
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       await settle()
-      expect([1, 2].map(tierId => endsOf(delegate, tierId))).toEqual([2, 1])
+      assert.deepEqual([1, 2].map(tierId => endsOf(delegate, tierId)), [2, 1])
     })
 
     it('waits out at a view\'s Start a demand of the sound\'s tier that failed already while another holder keeps it, the tier ending as that holder '
       + 'releases and the view\'s sound raising the tier\'s next demand at once', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       const { delegate, service, table } = harness({ tiers: SHARED_TIERS })
       const soundTier = table.videoTiers.get(1)!
       // Another holder keeps the sound's tier past its failure, and the failed demand stands until that holder releases.
@@ -3014,18 +3029,18 @@ describe('multiTierStreamManagement', () => {
       other.release()
       await settle()
 
-      expect([
+      assert.deepEqual([
         waited,
         endsOf(delegate, 1),
         streamsOf(delegate, 1).map(({ reason }) => reason),
         soundTier.asks.armed,
-      ]).toEqual([
+      ], [
         [1, 1],
         1,
         ['recording', 'view'],
         false,
       ])
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('releases both holds of a view of another tier at its End, each tier\'s demand ending once', async () => {
@@ -3034,11 +3049,11 @@ describe('multiTierStreamManagement', () => {
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from, 2)
 
-      expect([1, 2].map(tierId => endsOf(delegate, tierId))).toEqual([0, 0])
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.deepEqual([1, 2].map(tierId => endsOf(delegate, tierId)), [0, 0])
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       await settle()
 
-      expect([1, 2].map(tierId => endsOf(delegate, tierId))).toEqual([1, 1])
+      assert.deepEqual([1, 2].map(tierId => endsOf(delegate, tierId)), [1, 1])
     })
 
     it('releases both standing joins of a session answered at once that ends while its own tier\'s start of another tier than the sound tier pends',
@@ -3050,21 +3065,21 @@ describe('multiTierStreamManagement', () => {
         const sessionIdentifier = crypto.randomUUID()
         await prepare(service, closing, from, sessionIdentifier)
 
-        expect(await start(service, closing, sessionIdentifier, 2)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(await start(service, closing, sessionIdentifier, 2), RTPStreamingStatus.SUCCESS)
         await settle()
 
-        expect(streamsOf(delegate).map(stream => stream.tier.id)).toEqual([2, 1])
+        assert.deepEqual(streamsOf(delegate).map(stream => stream.tier.id), [2, 1])
 
         closing.emit('closed')
         await settle()
 
         // The sound tier, started at once, ends with its one join released, and the view's own tier ends as its pending start settles.
-        expect([1, 2].map(tierId => endsOf(delegate, tierId))).toEqual([1, 0])
+        assert.deepEqual([1, 2].map(tierId => endsOf(delegate, tierId)), [1, 0])
 
         pending.resolve()
         await settle()
 
-        expect([1, 2].map(tierId => endsOf(delegate, tierId))).toEqual([1, 1])
+        assert.deepEqual([1, 2].map(tierId => endsOf(delegate, tierId)), [1, 1])
       })
 
     it('answers a keyframe request of a view of another tier from that tier\'s buffer, writing one keyframe-request debug event of outcome answered for '
@@ -3073,7 +3088,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotectRTCP')
+      const unprotect = mock.method(SRTPContext.prototype, 'unprotectRTCP')
       const { delegate, service } = harness({ tiers: SHARED_TIERS })
       const from = await endpoint()
       const connection = buildEmitterConnection()
@@ -3081,7 +3096,7 @@ describe('multiTierStreamManagement', () => {
       const events = captureDebugEvents('HAP-NodeJS:Camera:MultiTier')
 
       // The view holds its own tier for its picture and the sound tier for its sound.
-      expect(streamsOf(delegate).map(stream => stream.tier.id)).toEqual([2, 1])
+      assert.deepEqual(streamsOf(delegate).map(stream => stream.tier.id), [2, 1])
 
       writeTierFrame(streamOf(delegate, 2), 'video', keyframeWithSets(sliceFrame(300)))
       await fakeTime.advanceAsync(0)
@@ -3089,7 +3104,7 @@ describe('multiTierStreamManagement', () => {
 
       // The request opens the view again from the keyframe, which a live picture written after the turn a millisecond on hands it.
       sendDatagram(from, answer, 'video', new ReferenceSRTP(CONTROLLER_KEYS.video).protectRTCP(Buffer.from(PICTURE_LOSS, 'hex')))
-      await until(() => unprotect.mock.calls.length === 1)
+      await until(() => unprotect.mock.callCount() === 1)
       await fakeTime.advanceAsync(1)
       writeTierFrame(streamOf(delegate, 2), 'video', sliceFrame(300, 33333))
       await fakeTime.advanceAsync(200)
@@ -3097,11 +3112,11 @@ describe('multiTierStreamManagement', () => {
 
       const [live, opened] = unprotected(answer, from, 'video')
 
-      expect(events.filter(({ kind }) => kind === 'keyframe-request').map(({ outcome, tierId }) => ({ outcome, tierId }))).toEqual([
+      assert.deepEqual(events.filter(({ kind }) => kind === 'keyframe-request').map(({ outcome, tierId }) => ({ outcome, tierId })), [
         { outcome: 'answered', tierId: 2 },
       ])
-      expect(opened.subarray(12)).toEqual(live.subarray(12))
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.deepEqual(opened.subarray(12), live.subarray(12))
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('sends a view of another tier no sound of the sound tier while the camera\'s Microphone is muted, no consumer taking that tier\'s picture, and its '
@@ -3115,7 +3130,7 @@ describe('multiTierStreamManagement', () => {
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from, 2)
 
-      expect(table.videoTiers.get(1)!.demand!.halves.video.joined).toBe(0)
+      assert.equal(table.videoTiers.get(1)!.demand!.halves.video.joined, 0)
 
       table.muteMicrophone(true)
       writeTierFrame(streamOf(delegate, 1), 'audio', {
@@ -3125,7 +3140,7 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(500)
       await settle()
 
-      expect(from.received.audio).toEqual([])
+      assert.deepEqual(from.received.audio, [])
 
       table.muteMicrophone(false)
       writeTierFrame(streamOf(delegate, 1), 'audio', {
@@ -3135,22 +3150,20 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(500)
       await until(() => from.received.audio.length === 1)
 
-      expect(unprotected(answer, from, 'audio').map(packet => packet.subarray(12))).toEqual([
+      assert.deepEqual(unprotected(answer, from, 'audio').map(packet => packet.subarray(12)), [
         Buffer.alloc(60, 2),
       ])
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     // Scripts every start of the sound tier to reject, each other start running as the scripted delegate's does.
     function refusingSound(delegate: ScriptedTierDelegate): void {
-      const started = delegate.tierDemandStarted.getMockImplementation()!
-
-      delegate.tierDemandStarted.mockImplementation(async (stream, signal) => {
+      delegate.tierDemandStarted.mock.mockImplementation(async (stream, signal) => {
         if (stream.tier.id === 1) {
           throw new Error('The sound encoder is busy.')
         }
 
-        await started(stream, signal)
+        unscriptedStart(delegate, stream, signal)
       })
     }
 
@@ -3200,7 +3213,7 @@ describe('multiTierStreamManagement', () => {
           fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
-        vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        mock.method(console, 'error', () => undefined)
         const view = harness({ tiers: SHARED_TIERS })
         const { delegate, table } = view
 
@@ -3217,18 +3230,18 @@ describe('multiTierStreamManagement', () => {
         await ending({ ...view, answer, connection })
         await settle()
 
-        const starts = delegate.tierDemandStarted.mock.calls.length
+        const starts = delegate.tierDemandStarted.mock.callCount()
 
         await fakeTime.advanceAsync(60000)
 
-        expect([
+        assert.deepEqual([
           armed,
-          delegate.tierDemandStarted.mock.calls.length - starts,
+          delegate.tierDemandStarted.mock.callCount() - starts,
           endsOf(delegate, 2),
           [
             ...table.videoTiers.values(),
           ].map(({ asks, demand }) => [asks.armed, demand?.statistics().consumers ?? 0]),
-        ]).toEqual([
+        ], [
           true,
           0,
           1,
@@ -3247,13 +3260,13 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const onLiveViewStarted = vi.fn()
+      const onLiveViewStarted = mock.fn()
       const { delegate, global, service, table } = harness({ onLiveViewStarted, tiers: SHARED_TIERS })
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const sessionIdentifier = crypto.randomUUID()
 
-      delegate.tierDemandStarted.mockImplementation(() => {
+      delegate.tierDemandStarted.mock.mockImplementation(() => {
         global.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.OFF)
       })
       await prepare(service, connection, from, sessionIdentifier)
@@ -3262,14 +3275,14 @@ describe('multiTierStreamManagement', () => {
 
       await fakeTime.advanceAsync(60000)
 
-      expect([
+      assert.deepEqual([
         status,
         streamsOf(delegate).map(({ tier }) => tier.id),
-        onLiveViewStarted.mock.calls.length,
+        onLiveViewStarted.mock.callCount(),
         [
           ...table.videoTiers.values(),
         ].map(({ asks, demand }) => [asks.armed, demand?.statistics().consumers ?? 0]),
-      ]).toEqual([
+      ], [
         RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER,
         [2],
         0,
@@ -3292,7 +3305,7 @@ describe('multiTierStreamManagement', () => {
       const from = await endpoint()
       const connection = buildEmitterConnection()
 
-      delegate.tierDemandStarted.mockImplementation(async () => new Promise<void>(() => undefined))
+      delegate.tierDemandStarted.mock.mockImplementation(async () => new Promise<void>(() => undefined))
       await streaming(service, connection, from, 2)
       await settle()
 
@@ -3302,13 +3315,13 @@ describe('multiTierStreamManagement', () => {
       table.withdraw('as the camera went out of service: every join waiting on it is refused')
       await fakeTime.advanceAsync(60000)
 
-      expect([
+      assert.deepEqual([
         events.filter(({ kind }) => kind === 'stream-lost'),
         streamsOf(delegate).map(({ tier }) => tier.id),
         [
           ...table.videoTiers.values(),
         ].map(({ asks, demand }) => [asks.armed, demand?.statistics().consumers ?? 0]),
-      ]).toEqual([
+      ], [
         [],
         [2, 1],
         [
@@ -3326,7 +3339,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, table } = harness()
       const pending = deferred()
       pendingStart(delegate, pending)
@@ -3338,30 +3351,30 @@ describe('multiTierStreamManagement', () => {
         second.answer(),
       ])
 
-      expect([first.waiting, second.waiting]).toEqual([true, true])
+      assert.deepEqual([first.waiting, second.waiting], [true, true])
 
       await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT)
       pending.resolve()
 
-      expect(await answers).toEqual(['cut', 'cut'])
-      expect(warn).toHaveBeenCalledOnce()
-      expect(signalOf(delegate, streamOf(delegate)).aborted).toBe(true)
+      assert.deepEqual(await answers, ['cut', 'cut'])
+      assert.equal(warn.mock.callCount(), 1)
+      assert.equal(signalOf(delegate, streamOf(delegate)).aborted, true)
 
       // The withdrawal released what the start registered, and its later settling releases nothing more.
       await settle()
 
-      expect(disposedOf(delegate, streamOf(delegate))).toBe(1)
+      assert.equal(disposedOf(delegate, streamOf(delegate)), 1)
 
       first.release()
       second.release()
       await settle()
 
-      expect(delegate.tierDemandStarted).toHaveBeenCalledOnce()
-      expect(disposedOf(delegate, streamOf(delegate))).toBe(1)
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 1)
+      assert.equal(disposedOf(delegate, streamOf(delegate)), 1)
     })
 
     it('answers refused to a join into a failed demand, and calls the route of a consumer waiting on the demand once when its stream fails', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, table } = harness()
       const pending = deferred()
       pendingStart(delegate, pending)
@@ -3373,23 +3386,23 @@ describe('multiTierStreamManagement', () => {
       streamOf(delegate).fail('The encoder crashed.')
       streamOf(delegate).fail('The encoder crashed again.')
 
-      expect(waitingHolder.tierFailed).toHaveBeenCalledOnce()
-      expect(await answer).toBe('refused')
+      assert.equal(waitingHolder.tierFailed.mock.callCount(), 1)
+      assert.equal(await answer, 'refused')
 
       // The failed demand stands until its last join releases, and a join into it in the meantime is answered as refused, even once its start resolves.
       const late = table.joinFrames(tier, 'video', scriptedHolder(), scriptedFrameConsumer())
       pending.resolve()
 
-      expect(await late.answer()).toBe('refused')
-      expect(late.started).toBe(false)
-      expect(warn).toHaveBeenCalledOnce()
+      assert.equal(await late.answer(), 'refused')
+      assert.equal(late.started, false)
+      assert.equal(warn.mock.callCount(), 1)
 
       waiting.release()
       late.release()
       await settle()
 
-      expect(delegate.tierDemandStarted).toHaveBeenCalledOnce()
-      expect(endedCalls(delegate)).toBe(1)
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 1)
+      assert.equal(endedCalls(delegate), 1)
     })
 
     it('hands a frame consumer joining a tier whose start is pending every frame written during the wait, and answers it started once the start resolves',
@@ -3410,13 +3423,13 @@ describe('multiTierStreamManagement', () => {
         writeTierFrame(stream, 'video', sliceFrame(300, 33333))
         await fakeTime.advanceAsync(34)
 
-        expect(hold.waiting).toBe(true)
-        expect(consumer.taken.map(({ frame }) => frame.time)).toEqual([0, 33333])
-        expect(stream.statistics().consumers).toBe(1)
+        assert.equal(hold.waiting, true)
+        assert.deepEqual(consumer.taken.map(({ frame }) => frame.time), [0, 33333])
+        assert.equal(stream.statistics().consumers, 1)
 
         pending.resolve()
 
-        expect(await answer).toBe('started')
+        assert.equal(await answer, 'started')
 
         hold.release()
         await settle()
@@ -3427,54 +3440,54 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'error', () => undefined)
       const { delegate, table } = harness()
-      delegate.tierDemandStarted.mockImplementationOnce(async () => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
         throw new Error('The video encoder is busy.')
       })
       const consumer = scriptedFrameConsumer()
       const hold = table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), consumer)
 
-      expect(await hold.answer()).toBe('refused')
+      assert.equal(await hold.answer(), 'refused')
 
       writeTierFrame(streamOf(delegate), 'video', sliceFrame(300))
       await fakeTime.advanceAsync(0)
       hold.release()
       await settle()
 
-      expect(consumer.taken).toEqual([])
-      expect(endedCalls(delegate)).toBe(0)
+      assert.deepEqual(consumer.taken, [])
+      assert.equal(endedCalls(delegate), 0)
     })
 
     it('answers refused to a frame consumer joining a demand whose stream has failed, and ends the demand once at its last release', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, table } = harness()
       const tier = table.videoTiers.get(1)!
       const first = table.joinFrames(tier, 'video', scriptedHolder(), scriptedFrameConsumer())
 
-      expect(await first.answer()).toBe('started')
+      assert.equal(await first.answer(), 'started')
 
       streamOf(delegate).fail('The encoder crashed.')
       const late = table.joinFrames(tier, 'video', scriptedHolder(), scriptedFrameConsumer())
 
-      expect(await late.answer()).toBe('refused')
-      expect(late.started).toBe(false)
+      assert.equal(await late.answer(), 'refused')
+      assert.equal(late.started, false)
 
       first.release()
       await settle()
 
-      expect(endedCalls(delegate)).toBe(0)
+      assert.equal(endedCalls(delegate), 0)
 
       late.release()
       await settle()
 
-      expect(delegate.tierDemandStarted).toHaveBeenCalledOnce()
-      expect(endedCalls(delegate)).toBe(1)
-      expect(warn).toHaveBeenCalledOnce()
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 1)
+      assert.equal(endedCalls(delegate), 1)
+      assert.equal(warn.mock.callCount(), 1)
     })
 
     it('calls the route of each of two frame consumers joining one pending demand once when its stream fails, and answers each refused', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       const { delegate, table } = harness()
       const pending = deferred()
       pendingStart(delegate, pending)
@@ -3488,8 +3501,8 @@ describe('multiTierStreamManagement', () => {
 
       streamOf(delegate).fail('The encoder crashed.')
 
-      expect(holders.map(({ tierFailed }) => tierFailed.mock.calls.length)).toEqual([1, 1])
-      expect(await answers).toEqual(['refused', 'refused'])
+      assert.deepEqual(holders.map(({ tierFailed }) => tierFailed.mock.callCount()), [1, 1])
+      assert.deepEqual(await answers, ['refused', 'refused'])
 
       pending.resolve()
 
@@ -3499,7 +3512,7 @@ describe('multiTierStreamManagement', () => {
 
       await settle()
 
-      expect(endedCalls(delegate)).toBe(1)
+      assert.equal(endedCalls(delegate), 1)
     })
 
     it('answers cut to both of two frame consumers joining one pending demand when its bound withdraws it, though the start resolves after',
@@ -3508,7 +3521,7 @@ describe('multiTierStreamManagement', () => {
           fake: ['setTimeout'],
         })
         fakeTimeoutSignals()
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const { delegate, table } = harness()
         const pending = deferred()
         pendingStart(delegate, pending)
@@ -3522,8 +3535,8 @@ describe('multiTierStreamManagement', () => {
         await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT)
         pending.resolve()
 
-        expect(await answers).toEqual(['cut', 'cut'])
-        expect(warn).toHaveBeenCalledOnce()
+        assert.deepEqual(await answers, ['cut', 'cut'])
+        assert.equal(warn.mock.callCount(), 1)
 
         for (const hold of holds) {
           hold.release()
@@ -3532,9 +3545,9 @@ describe('multiTierStreamManagement', () => {
         await settle()
 
         // The withdrawal aborted the start's signal once and released what the start registered, and its later settling released nothing more.
-        expect(delegate.tierDemandStarted).toHaveBeenCalledOnce()
-        expect(signalOf(delegate, streamOf(delegate)).aborted).toBe(true)
-        expect(disposedOf(delegate, streamOf(delegate))).toBe(1)
+        assert.equal(delegate.tierDemandStarted.mock.callCount(), 1)
+        assert.equal(signalOf(delegate, streamOf(delegate)).aborted, true)
+        assert.equal(disposedOf(delegate, streamOf(delegate)), 1)
       })
   })
 
@@ -3569,19 +3582,19 @@ describe('multiTierStreamManagement', () => {
       ] as const) {
         const packets = unprotected(answer, from, 'video')
 
-        expect(packets.map(packet => packet.subarray(12).toString('hex'))).toEqual(cuts)
-        expect(packets.map(packet => packet[1])).toEqual(cuts.map(() => 0x80 | 99))
-        expect(packets.map(packet => packet.readUInt32BE(8))).toEqual(cuts.map(() => answer.videoSSRC))
-        expect(packets.map(packet => (packet.readUInt16BE(2) - packets[0].readUInt16BE(2)) & 0xFFFF)).toEqual(cuts.map((_cut, index) => index))
+        assert.deepEqual(packets.map(packet => packet.subarray(12).toString('hex')), cuts)
+        assert.deepEqual(packets.map(packet => packet[1]), cuts.map(() => 0x80 | 99))
+        assert.deepEqual(packets.map(packet => packet.readUInt32BE(8)), cuts.map(() => answer.videoSSRC))
+        assert.deepEqual(packets.map(packet => (packet.readUInt16BE(2) - packets[0].readUInt16BE(2)) & 0xFFFF), cuts.map((_cut, index) => index))
       }
 
-      expect(stream.statistics()).toEqual({
+      assert.deepEqual(stream.statistics(), {
         packets: 2 * cuts.length,
         bytes: 2 * cuts.reduce((total, cut) => total + 12 + cut.length / 2, 0),
         drops: 0,
         consumers: 4,
       })
-      expect(firstEndpoint.received.audio).toEqual([])
+      assert.deepEqual(firstEndpoint.received.audio, [])
     })
 
     it('drops and counts a malformed sample of the stream, a picture whose unit runs past its end and a sound of no octets, throwing nothing, and sends '
@@ -3601,7 +3614,7 @@ describe('multiTierStreamManagement', () => {
       const stream = streamOf(delegate)
 
       // A picture whose unit's length runs past its end and a sound of no octets, each in a fragment of its own.
-      expect(() => {
+      assert.doesNotThrow(() => {
         stream.write(tierStreamInitialization())
         stream.write(tierStreamFragment({
           picture: [
@@ -3613,9 +3626,9 @@ describe('multiTierStreamManagement', () => {
             soundSample(Buffer.alloc(0)),
           ],
         }))
-      }).not.toThrow()
+      })
 
-      expect(stream.statistics()).toEqual({
+      assert.deepEqual(stream.statistics(), {
         packets: 0,
         bytes: 0,
         drops: 2,
@@ -3636,17 +3649,17 @@ describe('multiTierStreamManagement', () => {
         [first, firstEndpoint],
         [second, secondEndpoint],
       ] as const) {
-        expect(unprotected(answer, from, 'video').map(packet => packet.subarray(12).toString('hex'))).toEqual(HEVC.frames[0].cuts[CUT])
+        assert.deepEqual(unprotected(answer, from, 'video').map(packet => packet.subarray(12).toString('hex')), HEVC.frames[0].cuts[CUT])
       }
 
-      expect(stream.statistics()).toEqual({
+      assert.deepEqual(stream.statistics(), {
         packets: 2,
         bytes: 2 * (12 + HEVC.frames[0].cuts[CUT][0].length / 2),
         drops: 2,
         consumers: 4,
       })
-      expect(await end(service, firstConnection, first.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(await end(service, secondConnection, second.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, firstConnection, first.sessionIdentifier), RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, secondConnection, second.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       await until(() => udpSockets() === base)
     })
 
@@ -3656,7 +3669,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
@@ -3669,7 +3682,7 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(0)
       sent.push(...held.map(send => send.sent))
 
-      expect(complete(held)).toBe(frames[0])
+      assert.equal(complete(held), frames[0])
 
       for (const [index, packets] of frames.slice(1).entries()) {
         writeTierFrame(stream, 'video', burstFrame(packets, (index + 1) * 66667))
@@ -3680,7 +3693,7 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(201)
       sent.push(...held.map(send => send.sent))
 
-      expect(complete(held)).toBe(1000 - frames[0])
+      assert.equal(complete(held), 1000 - frames[0])
 
       // Every packet goes out under the session's key and the tier's payload type, numbered on, the marker on each frame's last packet, and each frame's
       // fragments carry its slice, the keyframe's after the aggregation packet of its parameter sets.
@@ -3691,15 +3704,15 @@ describe('multiTierStreamManagement', () => {
         ? count - 1
         : count)
 
-      expect(packets.map(packet => packet[1] & 0x7F)).toEqual(packets.map(() => TIERS.videoStreamTiers.payloadType))
-      expect(packets.every((packet, index) => ((packet.readUInt16BE(2) - packets[0].readUInt16BE(2)) & 0xFFFF) === index)).toBe(true)
-      expect(packets.flatMap((packet, index) => (packet[1] & 0x80) === 0
+      assert.deepEqual(packets.map(packet => packet[1] & 0x7F), packets.map(() => TIERS.videoStreamTiers.payloadType))
+      assert.equal(packets.every((packet, index) => ((packet.readUInt16BE(2) - packets[0].readUInt16BE(2)) & 0xFFFF) === index), true)
+      assert.deepEqual(packets.flatMap((packet, index) => (packet[1] & 0x80) === 0
         ? []
-        : [index])).toEqual(ends)
-      expect((packets[0][12] >> 1) & 0x3F).toBe(48)
-      expect(fragments.map((count, index) => Buffer.concat(packets.slice(ends[index] + 1 - count, ends[index] + 1).map(packet => packet.subarray(15)))
-        .equals(burstFrame(count).data.subarray(4 + SLICE.length)))).toEqual(frames.map(() => true))
-      expect(stream.statistics()).toMatchObject({ packets: 1000, drops: 0 })
+        : [index]), ends)
+      assert.equal((packets[0][12] >> 1) & 0x3F, 48)
+      assert.deepEqual(fragments.map((count, index) => Buffer.concat(packets.slice(ends[index] + 1 - count, ends[index] + 1).map(packet => packet.subarray(15)))
+        .equals(burstFrame(count).data.subarray(4 + SLICE.length))), frames.map(() => true))
+      assert.partialDeepStrictEqual(stream.statistics(), { packets: 1000, drops: 0 })
     })
 
     it('keeps every datagram in flight intact and completing in order when its pool grows with its ring\'s oldest buffer the hundred-and-first', async () => {
@@ -3707,7 +3720,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       const from = await endpoint()
       await streaming(service, buildEmitterConnection(), from)
@@ -3717,21 +3730,21 @@ describe('multiTierStreamManagement', () => {
       writeTierFrame(stream, 'video', burstKeyframe(100, 0))
       await fakeTime.advanceAsync(0)
 
-      expect(complete(held)).toBe(100)
+      assert.equal(complete(held), 100)
 
       // The burst grows the pool past the ring's end, and the frame after part of it completes takes the buffers those completions free.
       writeTierFrame(stream, 'video', burstFrame(450, 66667))
       await fakeTime.advanceAsync(67)
 
-      expect(held).toHaveLength(450)
-      expect(complete(held, 200)).toBe(200)
+      assert.equal(held.length, 450)
+      assert.equal(complete(held, 200), 200)
 
       writeTierFrame(stream, 'video', burstFrame(100, 133333))
       await fakeTime.advanceAsync(67)
 
-      expect(held).toHaveLength(350)
-      expect(complete(held)).toBe(350)
-      expect(stream.statistics()).toMatchObject({ packets: 650, drops: 0 })
+      assert.equal(held.length, 350)
+      assert.equal(complete(held), 350)
+      assert.partialDeepStrictEqual(stream.statistics(), { packets: 650, drops: 0 })
     })
 
     it('grows a video sender\'s pool for a burst of 300 packets in one allocation of as many buffers again as it holds, 256 buffers\' octets', async () => {
@@ -3739,7 +3752,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       const from = await endpoint()
       await streaming(service, buildEmitterConnection(), from)
@@ -3754,16 +3767,16 @@ describe('multiTierStreamManagement', () => {
 
       stream.write(tierStreamInitialization())
 
-      const alloc = vi.spyOn(Buffer, 'alloc')
+      const alloc = mock.method(Buffer, 'alloc')
 
       stream.write(burst)
       await fakeTime.advanceAsync(0)
 
       // Each pooled buffer holds the largest packet the demand cuts and its SRTP tag.
-      expect(alloc.mock.calls).toEqual([
+      assert.deepEqual(callArguments(alloc), [
         [256 * (CUT + 10)],
       ])
-      expect(complete(held)).toBe(300)
+      assert.equal(complete(held), 300)
     })
 
     it('counts each send whose completion reports an error, logging the first at debug and the rest as a count at the end, and streams on', async () => {
@@ -3771,7 +3784,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
@@ -3790,12 +3803,12 @@ describe('multiTierStreamManagement', () => {
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
       await fakeTime.advanceAsync(34)
 
-      expect(held).toHaveLength(1)
-      expect(complete(held)).toBe(1)
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(lines.filter(line => line.includes('failed to send a packet: send EHOSTUNREACH'))).toHaveLength(1)
-      expect(lines.filter(line => line.includes('failed to send 2 more packets.'))).toHaveLength(1)
-      expect(stream.statistics()).toMatchObject({ packets: 4, drops: 0 })
+      assert.equal(held.length, 1)
+      assert.equal(complete(held), 1)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
+      assert.equal(lines.filter(line => line.includes('failed to send a packet: send EHOSTUNREACH')).length, 1)
+      assert.equal(lines.filter(line => line.includes('failed to send 2 more packets.')).length, 1)
+      assert.partialDeepStrictEqual(stream.statistics(), { packets: 4, drops: 0 })
     })
 
     it('refuses and counts each packet a burst sends past its pool\'s ceiling, and sends a later frame whole', async () => {
@@ -3803,7 +3816,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       const from = await endpoint()
       await streaming(service, buildEmitterConnection(), from)
@@ -3813,16 +3826,16 @@ describe('multiTierStreamManagement', () => {
       writeTierFrame(stream, 'video', burstKeyframe(2100, 0))
       await fakeTime.advanceAsync(0)
 
-      expect(held).toHaveLength(2048)
-      expect(stream.statistics()).toMatchObject({ packets: 2048, drops: 2100 - 2048 })
-      expect(complete(held)).toBe(2048)
+      assert.equal(held.length, 2048)
+      assert.partialDeepStrictEqual(stream.statistics(), { packets: 2048, drops: 2100 - 2048 })
+      assert.equal(complete(held), 2048)
 
       writeTierFrame(stream, 'video', burstFrame(10, 66667))
       await fakeTime.advanceAsync(67)
 
-      expect(held).toHaveLength(10)
-      expect(complete(held)).toBe(10)
-      expect(stream.statistics()).toMatchObject({ packets: 2058, drops: 2100 - 2048 })
+      assert.equal(held.length, 10)
+      assert.equal(complete(held), 10)
+      assert.partialDeepStrictEqual(stream.statistics(), { packets: 2058, drops: 2100 - 2048 })
     })
 
     it('numbers each packet a session\'s sender refuses at its pool\'s ceiling, and that session reads a gap of exactly the refused packets, while a session '
@@ -3831,7 +3844,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       const first = await endpoint()
       const second = await endpoint()
@@ -3868,17 +3881,17 @@ describe('multiTierStreamManagement', () => {
       const firstPackets = read(firstAnswer, firstSent)
       const secondPackets = read(secondAnswer, secondSent)
 
-      expect(stream.statistics()).toMatchObject({ drops: 52 })
-      expect(firstPackets.map(packet => (packet.readUInt16BE(2) - firstPackets[0].readUInt16BE(2)) & 0xFFFF)).toEqual([
+      assert.partialDeepStrictEqual(stream.statistics(), { drops: 52 })
+      assert.deepEqual(firstPackets.map(packet => (packet.readUInt16BE(2) - firstPackets[0].readUInt16BE(2)) & 0xFFFF), [
         ...Array.from({ length: 2048 }, (_packet, index) => index),
         2100,
         2101,
         2102,
       ])
-      expect([
+      assert.deepEqual([
         secondPackets.length,
         unbroken(secondPackets),
-      ]).toEqual([2103, true])
+      ], [2103, true])
     })
   })
 
@@ -3891,7 +3904,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       const first = await endpoint()
       const second = await endpoint()
@@ -3924,7 +3937,7 @@ describe('multiTierStreamManagement', () => {
         }
       }
 
-      expect([firstSent.video.length, firstSent.audio.length]).toEqual([2300, 140])
+      assert.deepEqual([firstSent.video.length, firstSent.audio.length], [2300, 140])
 
       const secondAnswer = await streaming(service, buildEmitterConnection(), second)
       const secondHeld = heldSockets(accessorySockets(createSocket))
@@ -3934,18 +3947,18 @@ describe('multiTierStreamManagement', () => {
       // moves the edge. The sound joins the live releases, sent none of the sound the buffer kept.
       await fakeTime.advanceAsync(1)
 
-      expect([secondHeld.video.length, secondHeld.audio.length]).toEqual([0, 0])
+      assert.deepEqual([secondHeld.video.length, secondHeld.audio.length], [0, 0])
 
       // A live picture moves the edge past the whole stretch, and its release reaches each session: the opening's turn hands the keyframe and the next
       // picture, and the turns after it hand nothing while no send completes.
       writeTierFrame(stream, 'video', sliceFrame(300, 3000000))
       await fakeTime.advanceAsync(1)
 
-      expect([secondHeld.video.length, secondHeld.audio.length]).toEqual([1800, 0])
+      assert.deepEqual([secondHeld.video.length, secondHeld.audio.length], [1800, 0])
 
       await fakeTime.advanceAsync(5)
 
-      expect(secondHeld.video).toHaveLength(1800)
+      assert.equal(secondHeld.video.length, 1800)
 
       for (const medium of MEDIA) {
         secondSent[medium].push(...flush(secondHeld[medium]))
@@ -3966,7 +3979,7 @@ describe('multiTierStreamManagement', () => {
         return sent.map(datagram => reference.unprotect(datagram)!)
       }
 
-      expect(stream.statistics()).toMatchObject({ drops: 0 })
+      assert.partialDeepStrictEqual(stream.statistics(), { drops: 0 })
 
       for (const [answer, sent, sounds] of [
         [firstAnswer, firstSent, 140],
@@ -3975,11 +3988,11 @@ describe('multiTierStreamManagement', () => {
         const video = read(answer, 'video', sent.video)
         const audio = read(answer, 'audio', sent.audio)
 
-        expect([video.length, audio.length]).toEqual([2301, sounds])
-        expect([
+        assert.deepEqual([video.length, audio.length], [2301, sounds])
+        assert.deepEqual([
           unbroken(video),
           unbroken(audio),
-        ]).toEqual([true, true])
+        ], [true, true])
       }
     })
 
@@ -4014,7 +4027,7 @@ describe('multiTierStreamManagement', () => {
         [firstAnswer, first],
         [secondAnswer, second],
       ] as const) {
-        expect(unbroken(unprotected(answer, from, 'video'))).toBe(true)
+        assert.equal(unbroken(unprotected(answer, from, 'video')), true)
       }
     })
 
@@ -4038,7 +4051,7 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(50)
       await until(() => from.received.video.length === 5)
 
-      expect(unprotected(answer, from, 'video').map(packet => packet.readUInt16BE(2))).toEqual([
+      assert.deepEqual(unprotected(answer, from, 'video').map(packet => packet.readUInt16BE(2)), [
         SEQUENCE_RANGE - 3,
         SEQUENCE_RANGE - 2,
         SEQUENCE_RANGE - 1,
@@ -4053,7 +4066,7 @@ describe('multiTierStreamManagement', () => {
           fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
-        const createSocket = vi.spyOn(dgram, 'createSocket')
+        const createSocket = mock.method(dgram, 'createSocket')
         const { delegate, service } = harness()
         const first = await endpoint()
         const second = await endpoint()
@@ -4079,18 +4092,19 @@ describe('multiTierStreamManagement', () => {
 
         const secondSockets = accessorySockets(createSocket)
         const secondHeld = heldSockets(secondSockets)
-        const reports = (): number => vi.mocked(secondSockets.video.send).mock.calls.filter(([, completion]) => typeof completion !== 'function').length
+        const send = secondSockets.video.send as Mock<Socket['send']>
+        const reports = (): number => send.mock.calls.filter(({ arguments: [, completion] }) => typeof completion !== 'function').length
 
         writeTierFrame(stream, 'video', sliceFrame(300, 200000))
         await fakeTime.advanceAsync(2499)
 
-        expect(secondHeld.video).toHaveLength(1300)
-        expect(reports()).toBe(0)
+        assert.equal(secondHeld.video.length, 1300)
+        assert.equal(reports(), 0)
 
         await fakeTime.advanceAsync(1)
 
-        expect(secondHeld.video).toHaveLength(1300)
-        expect(reports()).toBe(1)
+        assert.equal(secondHeld.video.length, 1300)
+        assert.equal(reports(), 1)
       })
 
     it('sends a session behind the live releases a frame of its opening larger than its sender\'s pool at once, the packets past the pool\'s ceiling '
@@ -4099,7 +4113,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, management, service, table } = harness()
       const from = await endpoint()
 
@@ -4121,28 +4135,28 @@ describe('multiTierStreamManagement', () => {
       const held = heldSockets(accessorySockets(createSocket))
       // @ts-expect-error: private access
       const { media } = management.sessions.get(answer.sessionIdentifier)
-      const released = vi.spyOn(TierPacer.prototype, 'release')
+      const released = mock.method(TierPacer.prototype, 'release')
 
-      expect([media.video.sender.capacity, media.audio.sender.capacity]).toEqual([2048, 128])
+      assert.deepEqual([media.video.sender.capacity, media.audio.sender.capacity], [2048, 128])
 
       // A live picture written after the join moves the edge past the stretch at 67 ms, and that turn sends the keyframe's packets to the pool's ceiling
       // and counts the rest as drops, and the picture behind it waits for room, which the turn after the sends complete hands it with the live picture.
       writeTierFrame(stream, 'video', sliceFrame(300, 66667))
       await fakeTime.advanceAsync(17)
 
-      expect(held.video).toHaveLength(2048)
-      expect(stream.statistics().drops).toBe(52)
+      assert.equal(held.video.length, 2048)
+      assert.equal(stream.statistics().drops, 52)
 
       flush(held.video)
       await fakeTime.advanceAsync(1)
 
-      expect(held.video).toHaveLength(11)
+      assert.equal(held.video.length, 11)
 
       flush(held.video)
-      released.mockClear()
+      released.mock.resetCalls()
       await fakeTime.advanceAsync(1000)
 
-      expect(released).not.toHaveBeenCalled()
+      assert.equal(released.mock.callCount(), 0)
     })
 
     for (const { ending } of [
@@ -4154,7 +4168,7 @@ describe('multiTierStreamManagement', () => {
           fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
-        const createSocket = vi.spyOn(dgram, 'createSocket')
+        const createSocket = mock.method(dgram, 'createSocket')
         const { delegate, management, service } = harness()
         const first = await endpoint()
         const second = await endpoint()
@@ -4181,7 +4195,7 @@ describe('multiTierStreamManagement', () => {
         writeTierFrame(stream, 'video', sliceFrame(300, 200000))
         await fakeTime.advanceAsync(105)
 
-        expect(secondHeld.video).toHaveLength(1300)
+        assert.equal(secondHeld.video.length, 1300)
 
         if (ending === 'reset') {
           management.handleFactoryReset()
@@ -4194,7 +4208,7 @@ describe('multiTierStreamManagement', () => {
         await fakeTime.advanceAsync(1000)
         await settle()
 
-        expect(secondHeld.video).toHaveLength(0)
+        assert.equal(secondHeld.video.length, 0)
       })
     }
 
@@ -4204,9 +4218,9 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const createSocket = vi.spyOn(dgram, 'createSocket')
-      const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotectRTCP')
+      mock.method(console, 'warn', () => undefined)
+      const createSocket = mock.method(dgram, 'createSocket')
+      const unprotect = mock.method(SRTPContext.prototype, 'unprotectRTCP')
       const { delegate, service } = harness()
       const first = await endpoint()
       const second = await endpoint()
@@ -4253,7 +4267,7 @@ describe('multiTierStreamManagement', () => {
 
       // The first session's controller reports a lost picture, and a picture written after the turn a millisecond on moves the live edge past the stretch.
       sendDatagram(first, firstAnswer, 'video', new ReferenceSRTP(CONTROLLER_KEYS.video).protectRTCP(Buffer.from(PICTURE_LOSS, 'hex')))
-      await until(() => unprotect.mock.calls.length === 1)
+      await until(() => unprotect.mock.callCount() === 1)
       writeTierFrame(stream, 'video', sliceFrame(302, 66667))
       sound(40000)
       await fakeTime.advanceAsync(50)
@@ -4266,13 +4280,13 @@ describe('multiTierStreamManagement', () => {
 
       // The first session is sent the keyframe and the picture after it live, and then the stretch again from that keyframe with the picture written after
       // the request, each one millisecond past the highest picture placed before the request's turn plus its distance from the keyframe over fifty, at 90 kHz.
-      expect(firstVideo.map(packet => packet.length)).toEqual([
+      assert.deepEqual(firstVideo.map(packet => packet.length), [
         ...secondVideo.slice(0, 2),
         ...secondVideo,
       ].map(packet => packet.length))
-      expect(firstVideo.slice(2).map(stamp)).toEqual([0, 100 / 3, 200 / 3].map(distance => openingStamp(highest, distance) % 0x100000000))
-      expect(read(firstAnswer, 'audio', sent.first.audio).map(stamp)).toEqual(read(secondAnswer, 'audio', sent.second.audio).map(stamp))
-      expect(sent.first.audio).toHaveLength(3)
+      assert.deepEqual(firstVideo.slice(2).map(stamp), [0, 100 / 3, 200 / 3].map(distance => openingStamp(highest, distance) % 0x100000000))
+      assert.deepEqual(read(firstAnswer, 'audio', sent.first.audio).map(stamp), read(secondAnswer, 'audio', sent.second.audio).map(stamp))
+      assert.equal(sent.first.audio.length, 3)
     })
 
     it('stamps the answer to a lost picture at home over a stretch past the heaviest maximum at the speed that holds its burst to fifty times it', async () => {
@@ -4280,8 +4294,8 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const createSocket = vi.spyOn(dgram, 'createSocket')
-      const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotectRTCP')
+      const createSocket = mock.method(dgram, 'createSocket')
+      const unprotect = mock.method(SRTPContext.prototype, 'unprotectRTCP')
       const { delegate, service } = harness()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
@@ -4308,7 +4322,7 @@ describe('multiTierStreamManagement', () => {
 
       // The controller reports a lost picture, and a picture written after the turn a millisecond on moves the live edge past the stretch.
       sendDatagram(from, answer, 'video', new ReferenceSRTP(CONTROLLER_KEYS.video).protectRTCP(Buffer.from(PICTURE_LOSS, 'hex')))
-      await until(() => unprotect.mock.calls.length === 1)
+      await until(() => unprotect.mock.callCount() === 1)
       writeTierFrame(stream, 'video', sliceFrame(302, 66667))
       await fakeTime.advanceAsync(50)
       collect()
@@ -4317,8 +4331,8 @@ describe('multiTierStreamManagement', () => {
       const reference = new ReferenceSRTP(answer.videoSRTPParameters)
       const stamps = sent.map(datagram => reference.unprotect(datagram)!.readUInt32BE(4)).filter((stamp, index, all) => stamp !== all[index - 1])
 
-      expect(rate).toBe(6250)
-      expect(stamps.slice(2)).toEqual([0, 100 / 3, 200 / 3].map(distance => openingStamp(stamps[1], distance, 50 * 5000 / rate) % 0x100000000))
+      assert.equal(rate, 6250)
+      assert.deepEqual(stamps.slice(2), [0, 100 / 3, 200 / 3].map(distance => openingStamp(stamps[1], distance, 50 * 5000 / rate) % 0x100000000))
     })
 
     it('passes by a request while a session\'s own opening waits on its room, the opening running on unrestarted, and answers one once the session is level',
@@ -4327,9 +4341,9 @@ describe('multiTierStreamManagement', () => {
           fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const createSocket = vi.spyOn(dgram, 'createSocket')
-        const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotectRTCP')
+        mock.method(console, 'warn', () => undefined)
+        const createSocket = mock.method(dgram, 'createSocket')
+        const unprotect = mock.method(SRTPContext.prototype, 'unprotectRTCP')
         const { delegate, service } = harness()
         const first = await endpoint()
         const second = await endpoint()
@@ -4357,27 +4371,27 @@ describe('multiTierStreamManagement', () => {
         writeTierFrame(stream, 'video', sliceFrame(300, 200000))
         await fakeTime.advanceAsync(105)
 
-        expect(secondHeld.video).toHaveLength(1300)
+        assert.equal(secondHeld.video.length, 1300)
 
         // A request while the opening waits on its room is passed by: the turn after the sends complete hands the opening on with the picture after the
         // keyframe and the live picture, and no keyframe again.
         sendDatagram(second, secondAnswer, 'video', reference.protectRTCP(Buffer.from(PICTURE_LOSS, 'hex')))
-        await until(() => unprotect.mock.calls.length === 1)
+        await until(() => unprotect.mock.callCount() === 1)
         flush(secondHeld.video)
         await fakeTime.advanceAsync(1)
 
-        expect(secondHeld.video).toHaveLength(1001)
+        assert.equal(secondHeld.video.length, 1001)
 
         // A request once the session is level is answered: a live picture written after the turn a millisecond on moves the edge, and the session is sent the
         // keyframe again.
         flush(secondHeld.video)
         sendDatagram(second, secondAnswer, 'video', reference.protectRTCP(Buffer.from(PICTURE_LOSS, 'hex')))
-        await until(() => unprotect.mock.calls.length === 2)
+        await until(() => unprotect.mock.callCount() === 2)
         await fakeTime.advanceAsync(1)
         writeTierFrame(stream, 'video', sliceFrame(301, 400000))
         await fakeTime.advanceAsync(200)
 
-        expect(secondHeld.video).toHaveLength(1300)
+        assert.equal(secondHeld.video.length, 1300)
       })
 
     it('writes one debug line for each authenticated picture loss indication, naming the session, its video tier and what the request came to', async () => {
@@ -4385,17 +4399,17 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotectRTCP')
+      const unprotect = mock.method(SRTPContext.prototype, 'unprotectRTCP')
       const { delegate, service } = harness()
       const first = await endpoint()
       const second = await endpoint()
       const reference = new ReferenceSRTP(CONTROLLER_KEYS.video)
       // A controller's picture loss indication on a session's video socket, waited on until the session has read it.
       const request = async (from: Endpoint, answer: Prepared): Promise<void> => {
-        const read = unprotect.mock.calls.length
+        const read = unprotect.mock.callCount()
 
         sendDatagram(from, answer, 'video', reference.protectRTCP(Buffer.from(PICTURE_LOSS, 'hex')))
-        await until(() => unprotect.mock.calls.length > read)
+        await until(() => unprotect.mock.callCount() > read)
       }
       // Each session streams video tier 3, an identifier no sensor's audio tier carries. The tier a line names is told apart from the audio tier's.
       const firstAnswer = await streaming(service, buildEmitterConnection(), first, 3)
@@ -4423,7 +4437,8 @@ describe('multiTierStreamManagement', () => {
         [firstAnswer, 'answered from this keyframe already'],
       ]
 
-      expect(lines.filter(line => line.includes('takes a keyframe request')).map(line => line.slice(line.indexOf('Multi-tier session')))).toEqual(
+      assert.deepEqual(
+        lines.filter(line => line.includes('takes a keyframe request')).map(line => line.slice(line.indexOf('Multi-tier session'))),
         asked.map(([answer, outcome]) => `Multi-tier session ${answer.sessionIdentifier} takes a keyframe request on video tier 3: ${outcome}.`),
       )
     })
@@ -4435,24 +4450,24 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { delegate, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const base = udpSockets()
       const answer = await streaming(service, connection, from)
       const firstStream = streamOf(delegate)
-      delegate.disposals.get(firstStream)!.mockImplementationOnce(() => {
+      delegate.disposals.get(firstStream)!.mock.mockImplementationOnce(() => {
         throw new Error('The encoder would not stop.')
       })
 
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       await settle()
       await until(() => udpSockets() === base)
 
-      await expect(readSetupEndpoints(service, connection)).resolves.toBe('AgEC')
-      expect(endedCalls(delegate)).toBe(1)
-      expect(error.mock.calls.filter(([line]) => String(line).startsWith('MultiTierStreamingDelegate failed to end a tier demand: '))).toHaveLength(1)
+      assert.equal(await readSetupEndpoints(service, connection), 'AgEC')
+      assert.equal(endedCalls(delegate), 1)
+      assert.equal(callArguments(error).filter(([line]) => String(line).startsWith('MultiTierStreamingDelegate failed to end a tier demand: ')).length, 1)
 
       const next = await endpoint()
       const later = await streaming(service, buildEmitterConnection(), next)
@@ -4471,23 +4486,23 @@ describe('multiTierStreamManagement', () => {
       await until(() => next.received.video.length === 1)
       await settle()
 
-      expect(secondStream).not.toBe(firstStream)
-      expect(next.received.video).toHaveLength(1)
-      expect(unprotected(later, next, 'video').map(packet => packet.subarray(12).toString('hex'))).toEqual(HEVC.frames[0].cuts[CUT])
-      expect(firstStream.statistics()).toEqual({
+      assert.notEqual(secondStream, firstStream)
+      assert.equal(next.received.video.length, 1)
+      assert.deepEqual(unprotected(later, next, 'video').map(packet => packet.subarray(12).toString('hex')), HEVC.frames[0].cuts[CUT])
+      assert.deepEqual(firstStream.statistics(), {
         packets: 0,
         bytes: 0,
         drops: 0,
         consumers: 0,
       })
-      expect(secondStream.statistics().packets).toBe(1)
+      assert.equal(secondStream.statistics().packets, 1)
 
       const prepared = crypto.randomUUID()
       await prepare(service, connection, from, prepared)
 
-      expect(await end(service, connection, prepared)).toBe(RTPStreamingStatus.NO_SUCH_STREAM)
-      expect(await start(service, connection, prepared)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-      expect(await end(service, connection, UNKNOWN_SESSION)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await end(service, connection, prepared), RTPStreamingStatus.NO_SUCH_STREAM)
+      assert.equal(await start(service, connection, prepared), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await end(service, connection, UNKNOWN_SESSION), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
     })
 
     it('ends every session of a closing connection, closing its sockets, ending its demands, releasing its answers and removing its listeners', async () => {
@@ -4503,8 +4518,8 @@ describe('multiTierStreamManagement', () => {
       await settle()
       await until(() => udpSockets() === base)
 
-      expect(endedCalls(delegate)).toBe(1)
-      expect(closing.listenerCount('closed')).toBe(listeners)
+      assert.equal(endedCalls(delegate), 1)
+      assert.equal(closing.listenerCount('closed'), listeners)
     })
 
     it('ends every session and releases every answer, a sessionless busy among them, when the camera or the service\'s streaming enabled turns off', async () => {
@@ -4523,17 +4538,17 @@ describe('multiTierStreamManagement', () => {
         const refused = buildEmitterConnection()
         const answer = await streaming(h.service, owner, from)
         const busy = crypto.randomUUID()
-        expect(await prepare(h.service, refused, from, busy)).toEqual({ status: SetupEndpointsStatus.BUSY, sessionIdentifier: busy })
+        assert.deepEqual(await prepare(h.service, refused, from, busy), { status: SetupEndpointsStatus.BUSY, sessionIdentifier: busy })
 
         turnOff(h)
         await settle()
         await until(() => udpSockets() === base)
 
-        expect(h.service.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
-        await expect(readSetupEndpoints(h.service, refused)).resolves.toBe('AgEC')
-        await expect(readSetupEndpoints(h.service, owner)).resolves.toBe('AgEC')
-        expect(await start(h.service, owner, answer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-        expect(await prepare(h.service, owner, from, busy)).toEqual({ status: SetupEndpointsStatus.ERROR, sessionIdentifier: busy })
+        assert.equal(h.service.getCharacteristic(Characteristic.StatusActive).value, false)
+        assert.equal(await readSetupEndpoints(h.service, refused), 'AgEC')
+        assert.equal(await readSetupEndpoints(h.service, owner), 'AgEC')
+        assert.equal(await start(h.service, owner, answer.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+        assert.deepEqual(await prepare(h.service, owner, from, busy), { status: SetupEndpointsStatus.ERROR, sessionIdentifier: busy })
       }
     })
 
@@ -4547,12 +4562,15 @@ describe('multiTierStreamManagement', () => {
         throw new Error('The state could not be saved.')
       })
 
-      await expect(service.getCharacteristic(Characteristic.StreamingEnabled).handleSetRequest(false, buildEmitterConnection())).rejects.toBeDefined()
+      await assert.rejects(
+        service.getCharacteristic(Characteristic.StreamingEnabled).handleSetRequest(false, buildEmitterConnection()),
+        (reason: unknown) => reason !== undefined,
+      )
       await settle()
       await until(() => udpSockets() === base)
 
-      await expect(readSetupEndpoints(service, connection)).resolves.toBe('AgEC')
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await readSetupEndpoints(service, connection), 'AgEC')
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
     })
 
     it('keeps every session on a tier its stream fails, with one warning, and asks the plugin for the tier once a second later for both', async () => {
@@ -4560,7 +4578,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, service } = harness()
       const from = await endpoint()
       const first = buildEmitterConnection()
@@ -4574,25 +4592,25 @@ describe('multiTierStreamManagement', () => {
       await settle()
 
       const failed = [
-        warn.mock.calls.length,
+        warn.mock.callCount(),
         endedCalls(delegate),
       ]
 
       await fakeTime.advanceAsync(1000)
 
-      expect([
+      assert.deepEqual([
         failed,
         streamsOf(delegate, 1).length,
         streamOf(delegate).statistics().consumers,
-      ]).toEqual([
+      ], [
         [1, 1],
         2,
         4,
       ])
-      expect(warn.mock.calls[0][0]).toBe(`The plugin failed the stream of the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" (The encoder `
-        + 'crashed.), and HAP-NodeJS asks for it again.')
-      expect(await end(service, first, firstAnswer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(await end(service, second, secondAnswer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(warn.mock.calls[0].arguments[0], `The plugin failed the stream of the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" (The encoder `
+      + 'crashed.), and HAP-NodeJS asks for it again.')
+      assert.equal(await end(service, first, firstAnswer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, second, secondAnswer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('clears each medium\'s sender as a streaming session ends', async () => {
@@ -4603,9 +4621,9 @@ describe('multiTierStreamManagement', () => {
       // @ts-expect-error: private access
       const { media } = management.sessions.get(answer.sessionIdentifier)
 
-      expect([media.video.sender, media.audio.sender].every(sender => sender !== undefined)).toBe(true)
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect([media.video.sender, media.audio.sender]).toEqual([undefined, undefined])
+      assert.equal([media.video.sender, media.audio.sender].every(sender => sender !== undefined), true)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
+      assert.deepEqual([media.video.sender, media.audio.sender], [undefined, undefined])
     })
 
     it('warns nothing and ends no session for a stale stream\'s fail after its demand ended, a later session on the tier streaming on', async () => {
@@ -4613,7 +4631,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, service } = harness()
       const from = await endpoint()
       const next = await endpoint()
@@ -4622,7 +4640,7 @@ describe('multiTierStreamManagement', () => {
       const ended = await streaming(service, ending, from)
       const stale = streamOf(delegate)
 
-      expect(await end(service, ending, ended.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, ending, ended.sessionIdentifier), RTPStreamingStatus.SUCCESS)
 
       const answer = await streaming(service, later, next)
       stale.fail('The stopped encoder crashed.')
@@ -4631,9 +4649,9 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(0)
       await until(() => next.received.video.length === 1)
 
-      expect(warn).not.toHaveBeenCalled()
-      expect(unprotected(answer, next, 'video')).toHaveLength(1)
-      expect(await end(service, later, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(warn.mock.callCount(), 0)
+      assert.equal(unprotected(answer, next, 'video').length, 1)
+      assert.equal(await end(service, later, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('throws nothing from a frame written at every turn while a streaming session\'s exit runs', async () => {
@@ -4641,7 +4659,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const logged = mock.method(console, 'error', () => undefined)
       const { delegate, management, service } = harness()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
@@ -4683,9 +4701,9 @@ describe('multiTierStreamManagement', () => {
 
       await exiting
 
-      expect(thrown).toEqual([])
-      expect(logged.mock.calls.filter(([line]) => String(line).includes('consumer of the'))).toEqual([])
-      expect(stream.statistics().consumers).toBe(0)
+      assert.deepEqual(thrown, [])
+      assert.deepEqual(callArguments(logged).filter(([line]) => String(line).includes('consumer of the')), [])
+      assert.equal(stream.statistics().consumers, 0)
     })
 
     it('throws nothing from a frame written at every turn while a session answered at once exits as its demand\'s start pends', async () => {
@@ -4693,7 +4711,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const logged = mock.method(console, 'error', () => undefined)
       const { delegate, management, service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
@@ -4702,7 +4720,7 @@ describe('multiTierStreamManagement', () => {
       await prepare(service, connection, from, identifier)
       pendingStart(delegate, pending)
 
-      expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, identifier), RTPStreamingStatus.SUCCESS)
       await settle()
       const stream = streamOf(delegate)
       const thrown: unknown[] = []
@@ -4718,7 +4736,7 @@ describe('multiTierStreamManagement', () => {
         }
       }
 
-      expect(stream.statistics().consumers).toBe(2)
+      assert.equal(stream.statistics().consumers, 2)
 
       // A frame goes in at each of the exit's microtask turns, and at each turn of the event loop between them, and the mock clock moves on a frame's
       // length at each: a frame falls due in a turn of the pacer's, until the exit has resolved, as the streaming exit's row reads.
@@ -4742,13 +4760,13 @@ describe('multiTierStreamManagement', () => {
       await exiting
       pending.resolve()
 
-      expect(thrown).toEqual([])
-      expect(logged.mock.calls.filter(([line]) => String(line).includes('consumer of the'))).toEqual([])
-      expect(stream.statistics().consumers).toBe(0)
+      assert.deepEqual(thrown, [])
+      assert.deepEqual(callArguments(logged).filter(([line]) => String(line).includes('consumer of the')), [])
+      assert.equal(stream.statistics().consumers, 0)
     })
 
     it('ends a session whose socket reports an error, with one debug line, the emit throwing nothing', async () => {
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
@@ -4757,7 +4775,7 @@ describe('multiTierStreamManagement', () => {
       const { video } = accessorySockets(createSocket)
       const lines = captureDebug('HAP-NodeJS:Camera:MultiTier')
 
-      expect(() => video.emit('error', Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }))).not.toThrow()
+      assert.doesNotThrow(() => video.emit('error', Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })))
 
       // The lines the emit wrote, read apart from those the session's end writes as the row waits on it.
       const emitted = lines.length
@@ -4765,8 +4783,8 @@ describe('multiTierStreamManagement', () => {
       await settle()
       await until(() => udpSockets() === base)
 
-      expect(lines.slice(0, emitted).filter(line => line.includes('reports an error'))).toHaveLength(1)
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(lines.slice(0, emitted).filter(line => line.includes('reports an error')).length, 1)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
     })
 
     for (const { ending } of [
@@ -4784,7 +4802,7 @@ describe('multiTierStreamManagement', () => {
         await streaming(service, buildEmitterConnection(), from)
 
         const stream = streamOf(delegate)
-        const released = vi.spyOn(TierPacer.prototype, 'release')
+        const released = mock.method(TierPacer.prototype, 'release')
 
         // A keyframe sent at once and the next picture, written in the same moment, held a frame's length behind it when the session ends.
         writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
@@ -4799,13 +4817,13 @@ describe('multiTierStreamManagement', () => {
         }
 
         await until(() => endedCalls(delegate) === 1)
-        released.mockClear()
+        released.mock.resetCalls()
         await fakeTime.advanceAsync(1000)
         await settle()
 
-        expect(released).not.toHaveBeenCalled()
-        expect(stream.statistics().packets).toBe(1)
-        expect(from.received.video).toHaveLength(1)
+        assert.equal(released.mock.callCount(), 0)
+        assert.equal(stream.statistics().packets, 1)
+        assert.equal(from.received.video.length, 1)
       })
     }
   })
@@ -4816,23 +4834,23 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotectRTCP')
-      const timeout = vi.spyOn(globalThis, 'setTimeout')
+      const unprotect = mock.method(SRTPContext.prototype, 'unprotectRTCP')
+      const timeout = mock.method(globalThis, 'setTimeout')
       // The hold's entry each keyframe request the session reads goes to.
-      const requests = vi.spyOn(TierHold.prototype, 'answerKeyframeRequest')
+      const requests = mock.method(TierHold.prototype, 'answerKeyframeRequest')
       const { service } = harness()
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from)
       const reference = new ReferenceSRTP(CONTROLLER_KEYS.video)
-      const arrived = async (count: number): Promise<void> => until(() => unprotect.mock.calls.length === count)
-      const livenessWindows = (): number => timeout.mock.calls.filter(([, delay]) => delay === 25000).length
+      const arrived = async (count: number): Promise<void> => until(() => unprotect.mock.callCount() === count)
+      const livenessWindows = (): number => callArguments(timeout).filter(([, delay]) => delay === 25000).length
 
       sendDatagram(from, answer, 'video', reference.protectRTCP(Buffer.from(RECEIVER_REPORT, 'hex')))
       await arrived(1)
 
-      expect(livenessWindows()).toBe(1)
-      expect(requests).not.toHaveBeenCalled()
+      assert.equal(livenessWindows(), 1)
+      assert.equal(requests.mock.callCount(), 0)
 
       const pictureLoss = reference.protectRTCP(Buffer.from(PICTURE_LOSS, 'hex'))
       sendDatagram(from, answer, 'video', pictureLoss)
@@ -4840,7 +4858,7 @@ describe('multiTierStreamManagement', () => {
       sendDatagram(from, answer, 'video', reference.protectRTCP(Buffer.from(FULL_INTRA_REQUEST, 'hex')))
       await arrived(3)
 
-      expect(requests).toHaveBeenCalledTimes(2)
+      assert.equal(requests.mock.callCount(), 2)
 
       const tampered = reference.protectRTCP(Buffer.from(PICTURE_LOSS, 'hex'))
       tampered[10] ^= 0x01
@@ -4848,15 +4866,15 @@ describe('multiTierStreamManagement', () => {
       sendDatagram(from, answer, 'video', pictureLoss)
       await arrived(5)
 
-      expect(requests).toHaveBeenCalledTimes(2)
-      expect(livenessWindows()).toBe(1)
+      assert.equal(requests.mock.callCount(), 2)
+      assert.equal(livenessWindows(), 1)
 
       // A picture loss indication that authenticates on the audio socket asks for nothing.
       sendDatagram(from, answer, 'audio', new ReferenceSRTP(CONTROLLER_KEYS.audio).protectRTCP(Buffer.from(PICTURE_LOSS, 'hex')))
       await arrived(6)
 
-      expect(requests).toHaveBeenCalledTimes(2)
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(requests.mock.callCount(), 2)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('ends a session that never reports at the liveness window from its Start and not before, and one silent for the window after a report at the '
@@ -4895,9 +4913,9 @@ describe('multiTierStreamManagement', () => {
       await span(9999, 25000)
       await span(1, 34999, 0)
 
-      expect(open).toEqual([2, 2, 1, 1, 0])
-      expect(await end(service, silent, quiet.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-      expect(await end(service, reporting, reported.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.deepEqual(open, [2, 2, 1, 1, 0])
+      assert.equal(await end(service, silent, quiet.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await end(service, reporting, reported.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
     })
 
     it('sends a video sender report at 2.5 seconds with its SSRC and counts, none for silent audio, and wraps the NTP seconds in 2036', async () => {
@@ -4917,7 +4935,7 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(2499)
       await settle()
 
-      expect(reports()).toEqual([])
+      assert.deepEqual(reports(), [])
 
       await fakeTime.advanceAsync(1)
       await until(() => reports().length === 1)
@@ -4925,22 +4943,22 @@ describe('multiTierStreamManagement', () => {
       const reference = new ReferenceSRTP(answer.videoSRTPParameters)
       const report = reference.unprotectRTCP(reports()[0])!
 
-      expect(report).toHaveLength(28)
-      expect(report.subarray(0, 4).toString('hex')).toBe('80c80006')
-      expect(report.readUInt32BE(4)).toBe(answer.videoSSRC)
-      expect(report.readUInt32BE(20)).toBe(1)
-      expect(report.readUInt32BE(24)).toBe(setsAggregated(300))
-      expect(from.received.audio).toEqual([])
+      assert.equal(report.length, 28)
+      assert.equal(report.subarray(0, 4).toString('hex'), '80c80006')
+      assert.equal(report.readUInt32BE(4), answer.videoSSRC)
+      assert.equal(report.readUInt32BE(20), 1)
+      assert.equal(report.readUInt32BE(24), setsAggregated(300))
+      assert.deepEqual(from.received.audio, [])
 
       // The clock answers 2036 only while the next report's timer fires.
       const in2036 = Date.UTC(2036, 1, 8)
-      const now = vi.spyOn(Date, 'now').mockReturnValue(in2036)
+      const now = mock.method(Date, 'now', () => in2036)
       await fakeTime.advanceAsync(7000)
-      now.mockRestore()
+      now.mock.restore()
       await until(() => reports().length >= 2)
 
-      expect(reference.unprotectRTCP(reports()[1])!.readUInt32BE(8)).toBe((Math.floor(in2036 / 1000) + 2208988800) % 0x100000000)
-      expect(from.received.audio).toEqual([])
+      assert.equal(reference.unprotectRTCP(reports()[1])!.readUInt32BE(8), (Math.floor(in2036 / 1000) + 2208988800) % 0x100000000)
+      assert.deepEqual(from.received.audio, [])
     })
 
     it('writes the video sender report\'s NTP fraction from the milliseconds past the clock\'s second', async () => {
@@ -4958,13 +4976,14 @@ describe('multiTierStreamManagement', () => {
       await until(() => from.received.video.length === 1)
 
       // The clock answers three milliseconds past a second only while the report's timer fires.
-      const now = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2036, 1, 8) + 3)
+      const pastSecond = Date.UTC(2036, 1, 8) + 3
+      const now = mock.method(Date, 'now', () => pastSecond)
       await fakeTime.advanceAsync(2500)
-      now.mockRestore()
+      now.mock.restore()
       await until(() => reports().length === 1)
 
       // Three milliseconds are three thousandths of the fraction word's 2^32, floored.
-      expect(new ReferenceSRTP(answer.videoSRTPParameters).unprotectRTCP(reports()[0])!.readUInt32BE(12)).toBe(0x00C49BA5)
+      assert.equal(new ReferenceSRTP(answer.videoSRTPParameters).unprotectRTCP(reports()[0])!.readUInt32BE(12), 0x00C49BA5)
     })
 
     it('writes the video sender report\'s RTP timestamp as the last frame\'s, advanced by the time since its write at the clock\'s rate', async () => {
@@ -4993,8 +5012,8 @@ describe('multiTierStreamManagement', () => {
       const reference = new ReferenceSRTP(answer.videoSRTPParameters)
       const [first, last] = from.received.video.filter(datagram => datagram[1] !== 200).map(datagram => reference.unprotect(datagram)!.readUInt32BE(4))
 
-      expect((last - first) >>> 0).toBe(3000)
-      expect(reference.unprotectRTCP(reports()[0])!.readUInt32BE(16)).toBe((last + 1000 * 90) >>> 0)
+      assert.equal((last - first) >>> 0, 3000)
+      assert.equal(reference.unprotectRTCP(reports()[0])!.readUInt32BE(16), (last + 1000 * 90) >>> 0)
     })
 
     it('advances a report\'s RTP timestamp by the steady time since the write when the time of day steps back an hour, stating that time\'s NTP time', async () => {
@@ -5014,17 +5033,17 @@ describe('multiTierStreamManagement', () => {
 
       // The time of day stands an hour behind only while the report's timer fires, a second of the steady clock after the write.
       const stepped = Date.now() - 3600 * 1000
-      const now = vi.spyOn(Date, 'now').mockReturnValue(stepped)
+      const now = mock.method(Date, 'now', () => stepped)
       await fakeTime.advanceAsync(1000)
-      now.mockRestore()
+      now.mock.restore()
       await until(() => reports().length === 1)
 
       const reference = new ReferenceSRTP(answer.videoSRTPParameters)
       const [placed] = unprotected(answer, from, 'video').map(packet => packet.readUInt32BE(4))
       const report = reference.unprotectRTCP(reports()[0])!
 
-      expect(report.readUInt32BE(16)).toBe((placed + 1000 * 90) >>> 0)
-      expect(report.readUInt32BE(8)).toBe((Math.floor(stepped / 1000) + 2208988800) % 0x100000000)
+      assert.equal(report.readUInt32BE(16), (placed + 1000 * 90) >>> 0)
+      assert.equal(report.readUInt32BE(8), (Math.floor(stepped / 1000) + 2208988800) % 0x100000000)
     })
   })
 
@@ -5068,14 +5087,14 @@ describe('multiTierStreamManagement', () => {
 
       const timestamps = unprotected(answer, from, 'video').map(packet => packet.readUInt32BE(4))
 
-      expect(consumer.taken.map(({ frame }) => [frame.time, frame.keyframe === true])).toEqual([frames[0], frames[1], frames[3]].map(({ keyframe, time }) => [
+      assert.deepEqual(consumer.taken.map(({ frame }) => [frame.time, frame.keyframe === true]), [frames[0], frames[1], frames[3]].map(({ keyframe, time }) => [
         time,
         keyframe === true,
       ]))
-      expect(consumer.taken.map(({ data }) => data.equals(sliceFrame(300).data))).toEqual([true, true, true])
-      expect(consumer.taken.map(({ timestamp }) => timestamp >>> 0)).toEqual(timestamps)
-      expect(consumer.taken.map(({ opensRun }) => opensRun)).toEqual([true, false, true])
-      expect(stream.statistics()).toMatchObject({ packets: 3, drops: 1 })
+      assert.deepEqual(consumer.taken.map(({ data }) => data.equals(sliceFrame(300).data)), [true, true, true])
+      assert.deepEqual(consumer.taken.map(({ timestamp }) => timestamp >>> 0), timestamps)
+      assert.deepEqual(consumer.taken.map(({ opensRun }) => opensRun), [true, false, true])
+      assert.partialDeepStrictEqual(stream.statistics(), { packets: 3, drops: 1 })
     })
 
     it('raises a demand for a frame consumer alone, hands it frames and cuts none, and ends the demand once at its release', async () => {
@@ -5083,21 +5102,21 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const cut = vi.spyOn(FrameCutter.prototype, 'cut')
+      const cut = mock.method(FrameCutter.prototype, 'cut')
       const { delegate, table } = harness()
       const consumer = scriptedFrameConsumer()
       const hold = table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), consumer)
 
-      expect(await hold.answer()).toBe('started')
+      assert.equal(await hold.answer(), 'started')
 
       const stream = streamOf(delegate)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
       await fakeTime.advanceAsync(34)
 
-      expect(consumer.taken).toHaveLength(2)
-      expect(cut).not.toHaveBeenCalled()
-      expect(stream.statistics()).toEqual({
+      assert.equal(consumer.taken.length, 2)
+      assert.equal(cut.mock.callCount(), 0)
+      assert.deepEqual(stream.statistics(), {
         packets: 0,
         bytes: 0,
         drops: 0,
@@ -5108,16 +5127,22 @@ describe('multiTierStreamManagement', () => {
       hold.release()
       await settle()
 
-      expect(delegate.tierDemandStarted).toHaveBeenCalledOnce()
-      expect(endedCalls(delegate)).toBe(1)
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 1)
+      assert.equal(endedCalls(delegate), 1)
     })
 
     it('counts a session once for each medium it takes and a frame consumer once on one demand, three consumers', async () => {
+      // The frame consumer's demand is still live as the row ends, and its silence clock with it. The fake clock drops that timer, which on real time would end
+      // in a later row.
+      fakeTime.install({
+        fake: ['setTimeout'],
+      })
+      fakeTimeoutSignals()
       const { delegate, service, table } = harness()
       await streaming(service, buildEmitterConnection(), await endpoint())
       table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), scriptedFrameConsumer())
 
-      expect(streamOf(delegate).statistics().consumers).toBe(3)
+      assert.equal(streamOf(delegate).statistics().consumers, 3)
     })
 
     it('calls a frame consumer\'s route once and keeps the session beside it when the tier\'s stream fails', async () => {
@@ -5125,7 +5150,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       const { delegate, service, table } = harness()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, await endpoint())
@@ -5137,8 +5162,8 @@ describe('multiTierStreamManagement', () => {
       await settle()
       hold.release()
 
-      expect(holder.tierFailed).toHaveBeenCalledOnce()
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(holder.tierFailed.mock.callCount(), 1)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('logs a frame consumer\'s throwing hand-over once and ends it through its route, the write throwing nothing and the next consumer taking the frame', async () => {
@@ -5146,7 +5171,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { delegate, table } = harness()
       const tier = table.videoTiers.get(1)!
       const throwingHolder = scriptedHolder()
@@ -5158,17 +5183,20 @@ describe('multiTierStreamManagement', () => {
       const next = scriptedFrameConsumer()
       table.joinFrames(tier, 'video', scriptedHolder(), next)
 
-      expect(await throwing.answer()).toBe('started')
+      assert.equal(await throwing.answer(), 'started')
 
       const stream = streamOf(delegate)
 
-      expect(() => writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))).not.toThrow()
-      expect(() => writeTierFrame(stream, 'video', sliceFrame(300, 33333))).not.toThrow()
+      assert.doesNotThrow(() => writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0))))
+      assert.doesNotThrow(() => writeTierFrame(stream, 'video', sliceFrame(300, 33333)))
       await fakeTime.advanceAsync(34)
-      expect(error).toHaveBeenCalledOnce()
-      expect(String(error.mock.calls[0][0])).toMatch(/^A frame consumer of the picture of the video tier 1 of the video sensor ".+" failed to take a frame, and it /)
-      expect(throwingHolder.tierFailed).toHaveBeenCalledOnce()
-      expect(next.taken).toHaveLength(2)
+      assert.equal(error.mock.callCount(), 1)
+      assert.match(
+        String(error.mock.calls[0].arguments[0]),
+        /^A frame consumer of the picture of the video tier 1 of the video sensor ".+" failed to take a frame, and it /,
+      )
+      assert.equal(throwingHolder.tierFailed.mock.callCount(), 1)
+      assert.equal(next.taken.length, 2)
     })
 
     it('completes the walk past a frame consumer whose hand-over ends its own holder, and passes it over once its release has run', async () => {
@@ -5196,25 +5224,25 @@ describe('multiTierStreamManagement', () => {
         table.joinFrames(tier, 'video', scriptedHolder(), consumer)
       }
 
-      expect(await ending.answer()).toBe('started')
+      assert.equal(await ending.answer(), 'started')
 
       const stream = streamOf(delegate)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
       await fakeTime.advanceAsync(0)
 
-      expect([
+      assert.deepEqual([
         ended.taken.length,
         ...after.map(({ taken }) => taken.length),
-      ]).toEqual([1, 1, 1])
+      ], [1, 1, 1])
 
       await settle()
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
       await fakeTime.advanceAsync(34)
 
-      expect([
+      assert.deepEqual([
         ended.taken.length,
         ...after.map(({ taken }) => taken.length),
-      ]).toEqual([1, 2, 2])
+      ], [1, 2, 2])
     })
 
     it('hands a frame consumer joining a video tier another consumer streams none of the frames released before its join, counting in consumers from '
@@ -5235,25 +5263,25 @@ describe('multiTierStreamManagement', () => {
 
       // Each consumer takes the tier's sound, which joins the live releases at once: its join alone decides what it is handed, where a consumer of the
       // picture opens from the keyframe the buffer keeps.
-      expect(await table.joinFrames(tier, 'audio', scriptedHolder(), streamer).answer()).toBe('started')
+      assert.equal(await table.joinFrames(tier, 'audio', scriptedHolder(), streamer).answer(), 'started')
 
       const stream = streamOf(delegate)
       writeTierFrame(stream, 'audio', sound(0))
       writeTierFrame(stream, 'audio', sound(33333))
       await fakeTime.advanceAsync(34)
 
-      expect(stream.statistics().consumers).toBe(1)
+      assert.equal(stream.statistics().consumers, 1)
 
       table.joinFrames(tier, 'audio', scriptedHolder(), consumer)
 
-      expect(consumer.taken).toEqual([])
-      expect(stream.statistics().consumers).toBe(2)
+      assert.equal(consumer.taken.length, 0)
+      assert.equal(stream.statistics().consumers, 2)
 
       writeTierFrame(stream, 'audio', sound(66667))
       await fakeTime.advanceAsync(34)
 
-      expect(consumer.taken.map(({ frame }) => frame.time)).toEqual([66667])
-      expect(streamer.taken.map(({ frame }) => frame.time)).toEqual([0, 33333, 66667])
+      assert.deepEqual(consumer.taken.map(({ frame }) => frame.time), [66667])
+      assert.deepEqual(streamer.taken.map(({ frame }) => frame.time), [0, 33333, 66667])
     })
 
     it('hands a frame consumer carrying a member named send every frame through its join, and sends it no packet', async () => {
@@ -5262,22 +5290,22 @@ describe('multiTierStreamManagement', () => {
       })
       fakeTimeoutSignals()
       const { delegate, table } = harness()
-      const send = vi.fn<(packet: Buffer, octets: number, now: number) => boolean>(() => true)
+      const send = mock.fn<(packet: Buffer, octets: number, now: number) => boolean>(() => true)
       const consumer = {
         ...scriptedFrameConsumer(),
         send,
       }
 
-      expect(await table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), consumer).answer()).toBe('started')
+      assert.equal(await table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), consumer).answer(), 'started')
 
       const stream = streamOf(delegate)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
       await fakeTime.advanceAsync(34)
 
-      expect(consumer.taken.map(({ frame }) => frame.time)).toEqual([0, 33333])
-      expect(send).not.toHaveBeenCalled()
-      expect(stream.statistics()).toMatchObject({ packets: 0, consumers: 1 })
+      assert.deepEqual(consumer.taken.map(({ frame }) => frame.time), [0, 33333])
+      assert.equal(send.mock.callCount(), 0)
+      assert.partialDeepStrictEqual(stream.statistics(), { packets: 0, consumers: 1 })
     })
 
     it('hands a frame consumer raising a demand the stream written inside its tierDemandStarted', async () => {
@@ -5289,7 +5317,7 @@ describe('multiTierStreamManagement', () => {
       const tier = table.videoTiers.get(1)!
       const raiser = scriptedFrameConsumer()
 
-      delegate.tierDemandStarted.mockImplementationOnce(async (stream) => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async (stream) => {
         stream.write(tierStreamInitialization())
         stream.write(tierStreamFragment({
           picture: [
@@ -5298,9 +5326,9 @@ describe('multiTierStreamManagement', () => {
         }))
       })
 
-      expect(await table.joinFrames(tier, 'video', scriptedHolder(), raiser).answer()).toBe('started')
+      assert.equal(await table.joinFrames(tier, 'video', scriptedHolder(), raiser).answer(), 'started')
       await fakeTime.advanceAsync(0)
-      expect(raiser.taken.map(({ frame }) => frame.time)).toEqual([0])
+      assert.deepEqual(raiser.taken.map(({ frame }) => frame.time), [0])
     })
   })
 
@@ -5315,16 +5343,16 @@ describe('multiTierStreamManagement', () => {
       })
       fakeTimeoutSignals()
       const origin = Math.ceil(performance.now())
-      const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
+      const made = mock.method(performance, 'now', () => origin)
       const { delegate, service } = harness()
-      made.mockRestore()
+      made.mock.restore()
       const firstEndpoint = await endpoint()
       const secondEndpoint = await endpoint()
       const first = await streaming(service, buildEmitterConnection(), firstEndpoint, 1)
       const second = await streaming(service, buildEmitterConnection(), secondEndpoint, 2)
 
       // Each tier's first frame, its keyframe, arrives a second after the management was made.
-      const now = vi.spyOn(performance, 'now').mockReturnValue(origin + 1000)
+      const now = mock.method(performance, 'now', () => origin + 1000)
       writeTierFrame(streamOf(delegate, 1), 'video', keyframeWithSets(sliceFrame(300, 5000000)))
       writeTierFrame(streamOf(delegate, 2), 'video', keyframeWithSets(sliceFrame(200, 9000000)))
       writeTierFrame(streamOf(delegate), 'audio', {
@@ -5335,9 +5363,9 @@ describe('multiTierStreamManagement', () => {
 
       // The sound, in a fragment of its own, falls due on its picture's schedule two seconds after that picture, and the steady clock stands half a second
       // past that as the pacer releases it: its release stands apart from its presentation's distance and only one run places it two seconds on.
-      now.mockReturnValue(origin + 3500)
+      now.mock.mockImplementation(() => origin + 3500)
       await fakeTime.advanceAsync(2000)
-      now.mockRestore()
+      now.mock.restore()
       await until(() => firstEndpoint.received.video.length === 1 && secondEndpoint.received.video.length === 1 && firstEndpoint.received.audio.length === 1)
 
       const [videoOne] = unprotected(first, firstEndpoint, 'video').map(packet => packet.readUInt32BE(4))
@@ -5346,8 +5374,8 @@ describe('multiTierStreamManagement', () => {
 
       // Tier 1's picture opens its demand's one run, and the sound written in the same moment and timed two seconds after it stands two seconds of its
       // ticks after that moment.
-      expect(videoTwo).toBe(videoOne)
-      expect((videoOne - 90000) >>> 0).toBe((audio - 48000 - 2 * 48000) >>> 0)
+      assert.equal(videoTwo, videoOne)
+      assert.equal((videoOne - 90000) >>> 0, (audio - 48000 - 2 * 48000) >>> 0)
     })
 
     it('places a frame written after a malformed one at its own moment, which the malformed frame never moved', async () => {
@@ -5359,9 +5387,9 @@ describe('multiTierStreamManagement', () => {
       })
       fakeTimeoutSignals()
       const origin = Math.ceil(performance.now())
-      const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
+      const made = mock.method(performance, 'now', () => origin)
       const { delegate, service } = harness()
-      made.mockRestore()
+      made.mock.restore()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
       const stream = streamOf(delegate)
@@ -5369,24 +5397,24 @@ describe('multiTierStreamManagement', () => {
 
       // A frame placed at its own moment, three seconds in, stands seventeen seconds of ticks before a discontinuity placed at twenty seconds in. Had the
       // malformed frame at time zero opened the run, the frame timed ten seconds would stand ten seconds in, and the two only ten seconds of ticks apart.
-      const now = vi.spyOn(performance, 'now').mockReturnValue(moment)
+      const now = mock.method(performance, 'now', () => moment)
       writeTierFrame(stream, 'video', {
         data: Buffer.from('0000000a0201', 'hex'),
         time: 0,
       })
-      now.mockReturnValue(moment + 3000)
+      now.mock.mockImplementation(() => moment + 3000)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 10000000)))
       await fakeTime.advanceAsync(0)
-      now.mockReturnValue(moment + 20000)
+      now.mock.mockImplementation(() => moment + 20000)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 10000000, true)))
       await fakeTime.advanceAsync(0)
-      now.mockRestore()
+      now.mock.restore()
       await until(() => from.received.video.length === 2)
 
       const [placed, reopened] = unprotected(answer, from, 'video').map(packet => packet.readUInt32BE(4))
 
-      expect((reopened - placed) >>> 0).toBe(17000 * 90)
-      expect(stream.statistics().drops).toBe(1)
+      assert.equal((reopened - placed) >>> 0, 17000 * 90)
+      assert.equal(stream.statistics().drops, 1)
     })
 
     it('keeps a frame in its run when the time of day steps back an hour before it, and opens a later discontinuity at its steady moment\'s timestamp', async () => {
@@ -5398,9 +5426,9 @@ describe('multiTierStreamManagement', () => {
       })
       fakeTimeoutSignals()
       const origin = Math.ceil(performance.now())
-      const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
+      const made = mock.method(performance, 'now', () => origin)
       const { delegate, service } = harness()
-      made.mockRestore()
+      made.mock.restore()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
       const stream = streamOf(delegate)
@@ -5409,25 +5437,25 @@ describe('multiTierStreamManagement', () => {
 
       // The clocks answer each write's moments only while it runs: the time of day steps back an hour between the first two writes, while the steady clock moves
       // forty milliseconds, and the discontinuity comes five seconds of the steady clock after that.
-      const now = vi.spyOn(performance, 'now').mockReturnValue(steady)
-      const time = vi.spyOn(Date, 'now').mockReturnValue(day)
+      const now = mock.method(performance, 'now', () => steady)
+      const time = mock.method(Date, 'now', () => day)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
       await fakeTime.advanceAsync(0)
-      now.mockReturnValue(steady + 40)
-      time.mockReturnValue(day - 3600 * 1000)
+      now.mock.mockImplementation(() => steady + 40)
+      time.mock.mockImplementation(() => day - 3600 * 1000)
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
       await fakeTime.advanceAsync(0)
-      now.mockReturnValue(steady + 5040)
+      now.mock.mockImplementation(() => steady + 5040)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0, true)))
       await fakeTime.advanceAsync(0)
-      now.mockRestore()
-      time.mockRestore()
+      now.mock.restore()
+      time.mock.restore()
       await until(() => from.received.video.length === 3)
 
       const [first, second, reopened] = unprotected(answer, from, 'video').map(packet => packet.readUInt32BE(4))
 
-      expect((second - first) >>> 0).toBe(3000)
-      expect((reopened - first) >>> 0).toBe(5040 * 90)
+      assert.equal((second - first) >>> 0, 3000)
+      assert.equal((reopened - first) >>> 0, 5040 * 90)
     })
 
     it('keeps one run for sixty frames of a 30 fps source written in one turn, each frame\'s packet 3000 ticks after the one before, warning nothing', async () => {
@@ -5435,8 +5463,8 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const warn = mock.method(console, 'warn', () => undefined)
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
@@ -5458,9 +5486,9 @@ describe('multiTierStreamManagement', () => {
       const reference = new ReferenceSRTP(answer.videoSRTPParameters)
       const timestamps = held.map(send => reference.unprotect(send.sent)!.readUInt32BE(4))
 
-      expect(complete(held)).toBe(60)
-      expect(timestamps.slice(1).map((timestamp, index) => (timestamp - timestamps[index]) >>> 0)).toEqual(timestamps.slice(1).map(() => 3000))
-      expect(warn).not.toHaveBeenCalled()
+      assert.equal(complete(held), 60)
+      assert.deepEqual(timestamps.slice(1).map((timestamp, index) => (timestamp - timestamps[index]) >>> 0), timestamps.slice(1).map(() => 3000))
+      assert.equal(warn.mock.callCount(), 0)
     })
   })
 
@@ -5499,7 +5527,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, service, table } = harness()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
@@ -5511,7 +5539,7 @@ describe('multiTierStreamManagement', () => {
       writeTierFrame(stream, 'video', lacking)
       await fakeTime.advanceAsync(0)
 
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(callArguments(warn), [
         [sentence],
       ])
 
@@ -5519,12 +5547,12 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(34)
       await until(() => from.received.video.length === 2 * payloadsOf(lacking).length)
 
-      expect(unprotected(answer, from, 'video').map(packet => packet.subarray(12).toString('hex'))).toEqual([
+      assert.deepEqual(unprotected(answer, from, 'video').map(packet => packet.subarray(12).toString('hex')), [
         ...payloadsOf(lacking),
         ...payloadsOf(lacking),
       ])
-      expect(consumer.taken.map(({ data }) => data.equals(lacking.data))).toEqual([true, true])
-      expect(warn).toHaveBeenCalledOnce()
+      assert.deepEqual(consumer.taken.map(({ data }) => data.equals(lacking.data)), [true, true])
+      assert.equal(warn.mock.callCount(), 1)
     })
 
     it('warns nothing for a keyframe carrying all three sets, a frame not marked a keyframe or an audio frame', async () => {
@@ -5532,11 +5560,11 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, table } = harness()
 
-      expect(await table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), scriptedFrameConsumer()).answer()).toBe('started')
-      expect(await table.joinFrames(table.videoTiers.get(1)!, 'audio', scriptedHolder(), scriptedFrameConsumer()).answer()).toBe('started')
+      assert.equal(await table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), scriptedFrameConsumer()).answer(), 'started')
+      assert.equal(await table.joinFrames(table.videoTiers.get(1)!, 'audio', scriptedHolder(), scriptedFrameConsumer()).answer(), 'started')
 
       writeTierFrame(streamOf(delegate), 'video', keyframeOf([32, 33, 34]))
       writeTierFrame(streamOf(delegate), 'video', {
@@ -5550,7 +5578,7 @@ describe('multiTierStreamManagement', () => {
       })
       await fakeTime.advanceAsync(34)
 
-      expect(warn).not.toHaveBeenCalled()
+      assert.equal(warn.mock.callCount(), 0)
     })
 
     it('reads a stream\'s keyframe with the parameter sets its initialization segment carries, sending them in it and warning nothing, and warns once for '
@@ -5559,14 +5587,14 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, table } = harness()
       const sets = [32, 33, 34].map(type => nalUnit(Buffer.from([type << 1, 0x01]), 12))
       const slice = nalUnit(Buffer.from([0x26, 0x01]), 300)
       const consumers = [1, 2].map(() => scriptedFrameConsumer())
 
       for (const [index, consumer] of consumers.entries()) {
-        expect(await table.joinFrames(table.videoTiers.get(index + 1)!, 'video', scriptedHolder(), consumer).answer()).toBe('started')
+        assert.equal(await table.joinFrames(table.videoTiers.get(index + 1)!, 'video', scriptedHolder(), consumer).answer(), 'started')
       }
 
       for (const [tierId, parameterSets] of [
@@ -5583,7 +5611,7 @@ describe('multiTierStreamManagement', () => {
 
       await fakeTime.advanceAsync(0)
 
-      expect(consumers.map(({ taken }) => taken.map(({ data }) => data.toString('hex')))).toEqual([
+      assert.deepEqual(consumers.map(({ taken }) => taken.map(({ data }) => data.toString('hex'))), [
         [
           tierFrameData([...sets, slice]).toString('hex'),
         ],
@@ -5591,7 +5619,7 @@ describe('multiTierStreamManagement', () => {
           tierFrameData([slice]).toString('hex'),
         ],
       ])
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(callArguments(warn), [
         [
           sentence.replace('video tier 1', 'video tier 2'),
         ],
@@ -5604,7 +5632,7 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, service, table } = harness()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
@@ -5624,11 +5652,11 @@ describe('multiTierStreamManagement', () => {
       await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === payloadsOf(holding).length)
 
-      expect(unprotected(answer, from, 'video').map(packet => packet.subarray(12).toString('hex'))).toEqual(payloadsOf(holding))
-      expect(consumer.taken.map(({ data }) => data.toString('hex'))).toEqual([
+      assert.deepEqual(unprotected(answer, from, 'video').map(packet => packet.subarray(12).toString('hex')), payloadsOf(holding))
+      assert.deepEqual(consumer.taken.map(({ data }) => data.toString('hex')), [
         holding.data.toString('hex'),
       ])
-      expect(warn).not.toHaveBeenCalled()
+      assert.equal(warn.mock.callCount(), 0)
     })
 
     it('warns again for the first such keyframe of a new demand of the tier', async () => {
@@ -5636,12 +5664,12 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, table } = harness()
       const tier = table.videoTiers.get(1)!
       const first = table.joinFrames(tier, 'video', scriptedHolder(), scriptedFrameConsumer())
 
-      expect(await first.answer()).toBe('started')
+      assert.equal(await first.answer(), 'started')
 
       writeTierFrame(streamOf(delegate), 'video', keyframeOf([33, 34]))
       writeTierFrame(streamOf(delegate), 'video', keyframeOf([33, 34], 33333))
@@ -5649,13 +5677,13 @@ describe('multiTierStreamManagement', () => {
       first.release()
       await settle()
 
-      expect(await table.joinFrames(tier, 'video', scriptedHolder(), scriptedFrameConsumer()).answer()).toBe('started')
+      assert.equal(await table.joinFrames(tier, 'video', scriptedHolder(), scriptedFrameConsumer()).answer(), 'started')
 
       writeTierFrame(streamOf(delegate), 'video', keyframeOf([33, 34]))
       await fakeTime.advanceAsync(0)
 
-      expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
-      expect(warn.mock.calls).toEqual([
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 2)
+      assert.deepEqual(callArguments(warn), [
         [sentence],
         [sentence],
       ])
@@ -5666,7 +5694,7 @@ describe('multiTierStreamManagement', () => {
     it('writes each authenticated talkback packet whole to one sink, each in its own datagram\'s buffer with the tag behind it, and ends the sink at End', async () => {
       const { delegate, service } = harness()
       const { packets, release, start: startSink } = keepingSink()
-      delegate.talkbackStarted.mockImplementation(startSink)
+      delegate.talkbackStarted.mock.mockImplementation(startSink)
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from)
@@ -5685,27 +5713,27 @@ describe('multiTierStreamManagement', () => {
         await until(() => packets.length === index + 1)
       }
 
-      expect(delegate.talkbackStarted.mock.calls.map(([talker]) => talker.sensorUUID)).toEqual([
+      assert.deepEqual(callArguments(delegate.talkbackStarted).map(([talker]) => talker.sensorUUID), [
         SENSOR_UUID.toLowerCase(),
       ])
-      expect(packets).toEqual(plain)
-      expect(new Set(packets.map(packet => packet.buffer)).size).toBe(packets.length)
+      assert.deepEqual(packets, plain)
+      assert.equal(new Set(packets.map(packet => packet.buffer)).size, packets.length)
 
       for (const [index, packet] of packets.entries()) {
-        expect(packet.byteOffset).toBe(0)
-        expect(Buffer.from(packet.buffer, packet.length)).toEqual(sent[index].subarray(packet.length))
+        assert.equal(packet.byteOffset, 0)
+        assert.deepEqual(Buffer.from(packet.buffer, packet.length), sent[index].subarray(packet.length))
       }
 
-      expect(release).not.toHaveBeenCalled()
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(release).toHaveBeenCalledOnce()
+      assert.equal(release.mock.callCount(), 0)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
+      assert.equal(release.mock.callCount(), 1)
     })
 
     it('drops talkback before Start, tampered, of another SSRC or payload type, too short, on the video socket or replayed, logging a refusal once', async () => {
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       const { sink, packets } = keepingSink()
-      delegate.talkbackStarted.mockReturnValue(sink)
+      delegate.talkbackStarted.mock.mockImplementation(() => sink)
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const identifier = crypto.randomUUID()
@@ -5716,7 +5744,7 @@ describe('multiTierStreamManagement', () => {
 
       audio.emit('message', reference.protect(talkbackPacket(1)))
 
-      expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(service, connection, identifier), RTPStreamingStatus.SUCCESS)
 
       const tampered = reference.protect(talkbackPacket(2))
       tampered[20] ^= 0x01
@@ -5739,25 +5767,25 @@ describe('multiTierStreamManagement', () => {
       audio.emit('message', accepted)
       audio.emit('message', replay)
 
-      expect(await end(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(packets).toEqual([
+      assert.equal(await end(service, connection, identifier), RTPStreamingStatus.SUCCESS)
+      assert.deepEqual(packets, [
         talkbackPacket(8),
       ])
-      expect(delegate.talkbackStarted).toHaveBeenCalledOnce()
-      expect(lines.filter(line => line.includes('drops a talkback datagram'))).toHaveLength(1)
-      expect(lines.filter(line => line.includes('dropped 1 more talkback datagram'))).toHaveLength(1)
+      assert.equal(delegate.talkbackStarted.mock.callCount(), 1)
+      assert.equal(lines.filter(line => line.includes('drops a talkback datagram')).length, 1)
+      assert.equal(lines.filter(line => line.includes('dropped 1 more talkback datagram')).length, 1)
     })
 
     it('unprotects and drops talkback while the camera\'s Speaker is muted, starting no sink and keeping a started one, writes a packet first seen '
       + 'unmuted, and refuses one that arrived muted and arrives again as a replay', async () => {
       let muted = true
-      const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotect')
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const unprotect = mock.method(SRTPContext.prototype, 'unprotect')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness({
         speakerMuted: () => muted,
       })
       const { packets, release, start: startSink } = keepingSink()
-      delegate.talkbackStarted.mockImplementation(startSink)
+      delegate.talkbackStarted.mock.mockImplementation(startSink)
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from)
@@ -5768,16 +5796,19 @@ describe('multiTierStreamManagement', () => {
       const lines = captureDebug('HAP-NodeJS:Camera:MultiTier')
 
       tampered[20] ^= 0x01
-      unprotect.mockClear()
+      unprotect.mock.resetCalls()
 
       // Each datagram is handed over as a copy, since the session unprotects one it reads in its own buffer. A packet that arrived muted can arrive again.
       audio.emit('message', Buffer.from(sent[0]))
 
-      expect([delegate.talkbackStarted.mock.calls.length, unprotect.mock.calls.length]).toEqual([0, 1])
+      assert.deepEqual([
+        delegate.talkbackStarted.mock.callCount(),
+        unprotect.mock.callCount(),
+      ], [0, 1])
 
       audio.emit('message', tampered)
 
-      expect(lines.filter(line => line.includes('drops a talkback datagram'))).toHaveLength(1)
+      assert.equal(lines.filter(line => line.includes('drops a talkback datagram')).length, 1)
 
       muted = false
       audio.emit('message', Buffer.from(sent[0]))
@@ -5785,27 +5816,27 @@ describe('multiTierStreamManagement', () => {
       muted = true
       audio.emit('message', Buffer.from(sent[2]))
 
-      expect(packets).toEqual([
+      assert.deepEqual(packets, [
         talkbackPacket(2),
       ])
-      expect(release).not.toHaveBeenCalled()
-      expect(delegate.talkbackStarted).toHaveBeenCalledOnce()
-      expect(unprotect).toHaveBeenCalledTimes(5)
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(release).toHaveBeenCalledOnce()
-      expect(lines.filter(line => line.includes('drops a talkback datagram'))).toHaveLength(1)
-      expect(lines.filter(line => line.includes('dropped 1 more talkback datagram'))).toHaveLength(1)
+      assert.equal(release.mock.callCount(), 0)
+      assert.equal(delegate.talkbackStarted.mock.callCount(), 1)
+      assert.equal(unprotect.mock.callCount(), 5)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
+      assert.equal(release.mock.callCount(), 1)
+      assert.equal(lines.filter(line => line.includes('drops a talkback datagram')).length, 1)
+      assert.equal(lines.filter(line => line.includes('dropped 1 more talkback datagram')).length, 1)
     })
 
     it('follows the controller\'s SRTP index through a mute of more than half the sequence range, writing each packet after it in order to the sink the '
       + 'first packet started', async () => {
       let muted = false
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness({
         speakerMuted: () => muted,
       })
       const { packets, start: startSink } = keepingSink()
-      delegate.talkbackStarted.mockImplementation(startSink)
+      delegate.talkbackStarted.mock.mockImplementation(startSink)
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from)
@@ -5829,19 +5860,19 @@ describe('multiTierStreamManagement', () => {
         audio.emit('message', reference.protect(talkbackPacket(sequence)))
       }
 
-      expect(packets).toEqual([1, ...unmuted].map(sequence => talkbackPacket(sequence)))
-      expect(delegate.talkbackStarted).toHaveBeenCalledOnce()
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.deepEqual(packets, [1, ...unmuted].map(sequence => talkbackPacket(sequence)))
+      assert.equal(delegate.talkbackStarted.mock.callCount(), 1)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
     })
 
     it('declines talkback for a delegate without talkbackStarted, one that answers undefined and one that throws, unprotecting and asking once', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotect')
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const error = mock.method(console, 'error', () => undefined)
+      const unprotect = mock.method(SRTPContext.prototype, 'unprotect')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { tierDemandStarted } = scriptedTierDelegate()
       const answering = scriptedTierDelegate()
       const throwing = scriptedTierDelegate()
-      throwing.talkbackStarted.mockImplementation(() => {
+      throwing.talkbackStarted.mock.mockImplementation(() => {
         throw new Error('The decoder would not start.')
       })
 
@@ -5858,34 +5889,37 @@ describe('multiTierStreamManagement', () => {
         const answer = await streaming(service, connection, from)
         const { audio } = accessorySockets(createSocket)
         const reference = new ReferenceSRTP(CONTROLLER_KEYS.audio)
-        unprotect.mockClear()
+        unprotect.mock.resetCalls()
 
         audio.emit('message', reference.protect(talkbackPacket(1)))
         audio.emit('message', reference.protect(talkbackPacket(2)))
 
-        expect(unprotect).toHaveBeenCalledOnce()
-        expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(unprotect.mock.callCount(), 1)
+        assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       }
 
-      expect([answering.talkbackStarted.mock.calls.length, throwing.talkbackStarted.mock.calls.length]).toEqual([1, 1])
-      expect(error.mock.calls.filter(([line]) => String(line).startsWith('MultiTierStreamingDelegate failed to start talkback: '))).toHaveLength(1)
+      assert.deepEqual([
+        answering.talkbackStarted.mock.callCount(),
+        throwing.talkbackStarted.mock.callCount(),
+      ], [1, 1])
+      assert.equal(callArguments(error).filter(([line]) => String(line).startsWith('MultiTierStreamingDelegate failed to start talkback: ')).length, 1)
     })
 
     it('writes synchronously to a sink whose write and whose talker\'s cleanup throw, logging the first failed write, the disposal and a count of the rest, '
       + 'and answers End', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const error = mock.method(console, 'error', () => undefined)
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       // The sink is a decoder class's instance, registered on its talker as it is answered, and its throwing disposal is the talker's cleanup.
       const sink = {
-        [Symbol.dispose]: vi.fn<() => void>(() => {
+        [Symbol.dispose]: mock.fn<() => void>(() => {
           throw new Error('The decoder would not close.')
         }),
-        write: vi.fn<TalkbackSink['write']>(() => {
+        write: mock.fn<TalkbackSink['write']>(() => {
           throw new Error('The decoder is full.')
         }),
       }
-      delegate.talkbackStarted.mockImplementation(talker => talker.use(sink))
+      delegate.talkbackStarted.mock.mockImplementation(talker => talker.use(sink))
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from)
@@ -5893,13 +5927,13 @@ describe('multiTierStreamManagement', () => {
       const reference = new ReferenceSRTP(CONTROLLER_KEYS.audio)
 
       for (const sequence of [1, 2, 3]) {
-        expect(() => audio.emit('message', reference.protect(talkbackPacket(sequence)))).not.toThrow()
-        expect(sink.write).toHaveBeenCalledTimes(sequence)
+        assert.doesNotThrow(() => audio.emit('message', reference.protect(talkbackPacket(sequence))))
+        assert.equal(sink.write.mock.callCount(), sequence)
       }
 
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(sink[Symbol.dispose]).toHaveBeenCalledOnce()
-      expect(error.mock.calls.map(([line]) => String(line).split(':')[0])).toEqual([
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
+      assert.equal(sink[Symbol.dispose].mock.callCount(), 1)
+      assert.deepEqual(callArguments(error).map(([line]) => String(line).split(':')[0]), [
         'TalkbackSink failed to write a packet',
         `MultiTierStreamingDelegate failed to end the talkback of multi-tier session ${answer.sessionIdentifier}`,
         `TalkbackSink failed 2 more writes before multi-tier session ${answer.sessionIdentifier} ended.`,
@@ -5907,10 +5941,10 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('ends a sink once, after its last write, at End, at its connection\'s close and at destroy, and writes it nothing after', async () => {
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, management, service } = harness()
       const sinks: KeepingSink[] = []
-      delegate.talkbackStarted.mockImplementation((talker) => {
+      delegate.talkbackStarted.mock.mockImplementation((talker) => {
         const kept = keepingSink()
         sinks.push(kept)
 
@@ -5933,27 +5967,27 @@ describe('multiTierStreamManagement', () => {
         sessions.push({ answer, talk })
       }
 
-      expect(await end(service, ending, sessions[0].answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, ending, sessions[0].answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
       closing.emit('closed')
       await settle()
       await management.destroy()
 
-      for (const [index, { release, sink }] of sinks.entries()) {
+      for (const [index, { calls, release, sink }] of sinks.entries()) {
         sessions[index].talk(3)
 
-        expect(sink.write).toHaveBeenCalledTimes(2)
-        expect(release).toHaveBeenCalledOnce()
-        expect(release.mock.invocationCallOrder[0]).toBeGreaterThan(Math.max(...sink.write.mock.invocationCallOrder))
+        assert.equal(sink.write.mock.callCount(), 2)
+        assert.equal(release.mock.callCount(), 1)
+        assert.deepEqual(calls, ['write', 'write', 'release'])
       }
 
-      expect(sinks).toHaveLength(sessions.length)
+      assert.equal(sinks.length, sessions.length)
     })
 
     it('gives each streaming session a sink of its own, written only its own controller\'s talkback', async () => {
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       const sinks: KeepingSink[] = []
-      delegate.talkbackStarted.mockImplementation(() => {
+      delegate.talkbackStarted.mock.mockImplementation(() => {
         const kept = keepingSink()
         sinks.push(kept)
 
@@ -5971,9 +6005,9 @@ describe('multiTierStreamManagement', () => {
       secondSockets.audio.emit('message', secondReference.protect(talkbackPacket(10)))
       firstSockets.audio.emit('message', firstReference.protect(talkbackPacket(2)))
 
-      expect(first.sessionIdentifier).not.toBe(second.sessionIdentifier)
-      expect(delegate.talkbackStarted).toHaveBeenCalledTimes(2)
-      expect(sinks.map(({ packets }) => packets)).toEqual([
+      assert.notEqual(first.sessionIdentifier, second.sessionIdentifier)
+      assert.equal(delegate.talkbackStarted.mock.callCount(), 2)
+      assert.deepEqual(sinks.map(({ packets }) => packets), [
         [
           talkbackPacket(1),
           talkbackPacket(2),
@@ -5990,10 +6024,10 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       const sinks: KeepingSink[] = []
-      delegate.talkbackStarted.mockImplementation((talker) => {
+      delegate.talkbackStarted.mock.mockImplementation((talker) => {
         const kept = keepingSink()
         sinks.push(kept)
 
@@ -6024,15 +6058,15 @@ describe('multiTierStreamManagement', () => {
         streamOf(delegate),
       ], 5000, { advance: advanceAsync, from: 20000000 })
 
-      expect(await end(service, talking, talked.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await end(service, talking, talked.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
 
       await keepStreaming([
         streamOf(delegate),
       ], 10000, { advance: advanceAsync, from: 25000000 })
 
-      expect(await end(service, reporting, reported.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-      expect(sinks).toHaveLength(2)
-      expect(sinks.map(({ release }) => release.mock.calls.length)).toEqual([1, 1])
+      assert.equal(await end(service, reporting, reported.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(sinks.length, 2)
+      assert.deepEqual(sinks.map(({ release }) => release.mock.callCount()), [1, 1])
     })
 
     it('starts no talkback in an exit, ends at once a sink whose delegate ended the session, and keeps the session and its sink through a write that '
@@ -6041,9 +6075,9 @@ describe('multiTierStreamManagement', () => {
         fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotect')
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      mock.method(console, 'warn', () => undefined)
+      const unprotect = mock.method(SRTPContext.prototype, 'unprotect')
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, management, service } = harness()
       const from = await endpoint()
 
@@ -6054,22 +6088,22 @@ describe('multiTierStreamManagement', () => {
       exitingSockets.audio.emit('message', new ReferenceSRTP(CONTROLLER_KEYS.audio).protect(talkbackPacket(1)))
       await exited
 
-      expect(unprotect).not.toHaveBeenCalled()
-      expect(delegate.talkbackStarted).not.toHaveBeenCalled()
+      assert.equal(unprotect.mock.callCount(), 0)
+      assert.equal(delegate.talkbackStarted.mock.callCount(), 0)
 
       // A delegate whose call ends the session before it answers a sink.
       const ended = await streaming(service, buildEmitterConnection(), from)
       const endedSockets = accessorySockets(createSocket)
       const endedSink = keepingSink()
-      delegate.talkbackStarted.mockImplementationOnce((talker) => {
+      delegate.talkbackStarted.mock.mockImplementationOnce((talker) => {
         void management.endSession(ended.sessionIdentifier)
 
         return endedSink.start(talker)
       })
 
-      expect(() => endedSockets.audio.emit('message', new ReferenceSRTP(CONTROLLER_KEYS.audio).protect(talkbackPacket(1)))).not.toThrow()
-      expect(endedSink.release).toHaveBeenCalledOnce()
-      expect(endedSink.sink.write).not.toHaveBeenCalled()
+      assert.doesNotThrow(() => endedSockets.audio.emit('message', new ReferenceSRTP(CONTROLLER_KEYS.audio).protect(talkbackPacket(1))))
+      assert.equal(endedSink.release.mock.callCount(), 1)
+      assert.equal(endedSink.sink.write.mock.callCount(), 0)
 
       // A sink whose write fails its tier's stream, which loses the tier and ends no session: nothing is released inside that write.
       const failingConnection = buildEmitterConnection()
@@ -6078,13 +6112,13 @@ describe('multiTierStreamManagement', () => {
       const reference = new ReferenceSRTP(CONTROLLER_KEYS.audio)
       const calls: string[] = []
       const failingSink = {
-        write: vi.fn<TalkbackSink['write']>(() => {
+        write: mock.fn<TalkbackSink['write']>(() => {
           calls.push('write')
           streamOf(delegate).fail('The decoder failed.')
           calls.push('write returns')
         }),
       }
-      delegate.talkbackStarted.mockImplementationOnce((talker) => {
+      delegate.talkbackStarted.mock.mockImplementationOnce((talker) => {
         talker.defer(() => calls.push('release'))
 
         return failingSink
@@ -6096,11 +6130,11 @@ describe('multiTierStreamManagement', () => {
 
       const written = [...calls]
 
-      expect(await end(service, failingConnection, failing.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect([
+      assert.equal(await end(service, failingConnection, failing.sessionIdentifier), RTPStreamingStatus.SUCCESS)
+      assert.deepEqual([
         written,
         calls.slice(written.length),
-      ]).toEqual([
+      ], [
         [
           'write',
           'write returns',
@@ -6112,18 +6146,18 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('counts each rejection of an async write as a failed write, logging the first and a count of the rest, and answers End with none left unhandled', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const error = mock.method(console, 'error', () => undefined)
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       let writes = 0
-      // A plain async write rather than a mock, because a mock's own tracking of the promise it returns would handle the rejection the session must handle.
+      // A plain async write, whose rejected promise nothing but the session can handle.
       const sink: TalkbackSink = {
         write: async () => {
           writes++
           throw new Error('The decoder is full.')
         },
       }
-      delegate.talkbackStarted.mockReturnValue(sink)
+      delegate.talkbackStarted.mock.mockImplementation(() => sink)
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from)
@@ -6142,27 +6176,27 @@ describe('multiTierStreamManagement', () => {
         audio.emit('message', reference.protect(talkbackPacket(2)))
         await settle()
 
-        expect(writes).toBe(2)
-        expect(error.mock.calls.map(([line]) => String(line).split(':')[0])).toEqual(['TalkbackSink failed to write a packet'])
-        expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+        assert.equal(writes, 2)
+        assert.deepEqual(callArguments(error).map(([line]) => String(line).split(':')[0]), ['TalkbackSink failed to write a packet'])
+        assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
         await settle()
       } finally {
         process.off('unhandledRejection', collect)
       }
 
-      expect(error.mock.calls.map(([line]) => String(line).split(':')[0])).toEqual([
+      assert.deepEqual(callArguments(error).map(([line]) => String(line).split(':')[0]), [
         'TalkbackSink failed to write a packet',
         `TalkbackSink failed 1 more write before multi-tier session ${answer.sessionIdentifier} ended.`,
       ])
-      expect(unhandled).toEqual([])
+      assert.deepEqual(unhandled, [])
     })
 
     it('declines an answer whose then cannot be read, throwing nothing from the socket, logging one line and neither asking again nor writing it', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const error = mock.method(console, 'error', () => undefined)
+      const createSocket = mock.method(dgram, 'createSocket')
       const { sink, packets } = keepingSink()
       const { delegate, service } = harness()
-      const dispose = vi.fn<() => void>()
+      const dispose = mock.fn<() => void>()
       // A sink whose then getter throws, which means the read that asks whether the answer is a promise is the read that throws.
       const unreadable = {
         [Symbol.dispose]: dispose,
@@ -6171,27 +6205,27 @@ describe('multiTierStreamManagement', () => {
           throw new Error('The answer cannot be read.')
         },
       }
-      delegate.talkbackStarted.mockReturnValue(unreadable as unknown as TalkbackSink)
+      delegate.talkbackStarted.mock.mockImplementation(() => unreadable as unknown as TalkbackSink)
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from)
       const { audio } = accessorySockets(createSocket)
       const reference = new ReferenceSRTP(CONTROLLER_KEYS.audio)
 
-      expect(() => audio.emit('message', reference.protect(talkbackPacket(1)))).not.toThrow()
-      expect(() => audio.emit('message', reference.protect(talkbackPacket(2)))).not.toThrow()
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.doesNotThrow(() => audio.emit('message', reference.protect(talkbackPacket(1))))
+      assert.doesNotThrow(() => audio.emit('message', reference.protect(talkbackPacket(2))))
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
 
-      expect(delegate.talkbackStarted).toHaveBeenCalledOnce()
-      expect(packets).toEqual([])
-      expect(sink.write).not.toHaveBeenCalled()
-      expect(dispose).not.toHaveBeenCalled()
-      expect(error.mock.calls.map(([line]) => String(line).split(':')[0])).toEqual(['MultiTierStreamingDelegate failed to start talkback'])
+      assert.equal(delegate.talkbackStarted.mock.callCount(), 1)
+      assert.deepEqual(packets, [])
+      assert.equal(sink.write.mock.callCount(), 0)
+      assert.equal(dispose.mock.callCount(), 0)
+      assert.deepEqual(callArguments(error).map(([line]) => String(line).split(':')[0]), ['MultiTierStreamingDelegate failed to start talkback'])
     })
 
     it('counts the rejection of a thenable a write returns that is no promise as a failed write, logging the first and a count of the rest', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const createSocket = vi.spyOn(dgram, 'createSocket')
+      const error = mock.method(console, 'error', () => undefined)
+      const createSocket = mock.method(dgram, 'createSocket')
       const { delegate, service } = harness()
       // Every write answers a thenable that rejects as its then is called and is no Promise, which means only a read of then reaches its rejection.
       const rejecting = {
@@ -6200,7 +6234,7 @@ describe('multiTierStreamManagement', () => {
       const sink: TalkbackSink = {
         write: (() => rejecting) as unknown as TalkbackSink['write'],
       }
-      delegate.talkbackStarted.mockReturnValue(sink)
+      delegate.talkbackStarted.mock.mockImplementation(() => sink)
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from)
@@ -6210,8 +6244,8 @@ describe('multiTierStreamManagement', () => {
       audio.emit('message', reference.protect(talkbackPacket(1)))
       audio.emit('message', reference.protect(talkbackPacket(2)))
 
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(error.mock.calls.map(([line]) => String(line).split(':')[0])).toEqual([
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
+      assert.deepEqual(callArguments(error).map(([line]) => String(line).split(':')[0]), [
         'TalkbackSink failed to write a packet',
         `TalkbackSink failed 1 more write before multi-tier session ${answer.sessionIdentifier} ended.`,
       ])
@@ -6225,15 +6259,15 @@ describe('multiTierStreamManagement', () => {
       const connection = buildEmitterConnection()
       const base = udpSockets()
 
-      expect(management.serialize()).toEqual({ streamingEnabled: true })
+      assert.deepEqual(management.serialize(), { streamingEnabled: true })
 
       management.deserialize({ streamingEnabled: false })
 
-      expect(management.serialize()).toEqual({ streamingEnabled: false })
+      assert.deepEqual(management.serialize(), { streamingEnabled: false })
 
       management.deserialize({ streamingEnabled: 'on' } as unknown as { streamingEnabled: boolean })
 
-      expect(management.serialize()).toEqual({ streamingEnabled: false })
+      assert.deepEqual(management.serialize(), { streamingEnabled: false })
 
       management.handleFactoryReset()
       const answer = await streaming(service, connection, from)
@@ -6242,9 +6276,9 @@ describe('multiTierStreamManagement', () => {
       await settle()
       await until(() => udpSockets() === base)
 
-      expect(management.serialize()).toEqual({ streamingEnabled: true })
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-      await expect(management.endSession(UNKNOWN_SESSION)).resolves.toBeUndefined()
+      assert.deepEqual(management.serialize(), { streamingEnabled: true })
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await management.endSession(UNKNOWN_SESSION), undefined)
 
       await streaming(service, connection, from)
       await Promise.all([
@@ -6254,7 +6288,7 @@ describe('multiTierStreamManagement', () => {
       await until(() => udpSockets() === base)
 
       const sessionIdentifier = crypto.randomUUID()
-      expect(await prepare(service, connection, from, sessionIdentifier)).toEqual({ status: SetupEndpointsStatus.ERROR, sessionIdentifier })
+      assert.deepEqual(await prepare(service, connection, from, sessionIdentifier), { status: SetupEndpointsStatus.ERROR, sessionIdentifier })
     })
 
     it('reports each change of streaming enabled with the sensor, views at home, the value and the reason', async () => {
@@ -6266,7 +6300,7 @@ describe('multiTierStreamManagement', () => {
       management.deserialize({ streamingEnabled: false })
       management.handleFactoryReset()
 
-      expect(changes).toEqual([
+      assert.deepEqual(changes, [
         {
           reason: 'write',
           sensorUUID: SENSOR_UUID.toLowerCase(),
@@ -6297,22 +6331,22 @@ describe('multiTierStreamManagement', () => {
     it('reports a write after a restore under the write\'s reason, and a write that leaves the value as it stands reaches no hook or delegate', async () => {
       const { changes, management, service } = harness()
       const streamingEnabled = service.getCharacteristic(Characteristic.StreamingEnabled)
-      const saves = vi.fn()
+      const saves = mock.fn()
 
       management.setupStateChangeDelegate(saves)
       management.deserialize({ streamingEnabled: false })
       await streamingEnabled.handleSetRequest(true, buildEmitterConnection())
 
-      expect(changes.map(({ reason, value }) => [reason, value])).toEqual([
+      assert.deepEqual(changes.map(({ reason, value }) => [reason, value]), [
         ['restore', false],
         ['write', true],
       ])
 
-      saves.mockClear()
+      saves.mock.resetCalls()
       await streamingEnabled.handleSetRequest(true, buildEmitterConnection())
 
-      expect(changes).toHaveLength(2)
-      expect(saves).not.toHaveBeenCalled()
+      assert.equal(changes.length, 2)
+      assert.equal(saves.mock.callCount(), 0)
     })
   })
 
@@ -6332,7 +6366,7 @@ describe('multiTierStreamManagement', () => {
       accessoryInfo.displayName = 'Camera'
       accessoryInfo.category = Categories.IP_CAMERA
       accessoryInfo.pincode = '031-45-154'
-      accessoryInfo.save = vi.fn()
+      accessoryInfo.save = mock.fn()
 
       const clientKeyPair = generateEd25519KeyPair()
       clientInfo = {
@@ -6343,7 +6377,8 @@ describe('multiTierStreamManagement', () => {
       accessoryInfo.addPairedClient(clientUsername, clientInfo.publicKey, PermissionTypes.ADMIN)
 
       // The published accessory loads the paired record above in place of a stored one, as the legacy stream's paired rows do.
-      vi.spyOn(AccessoryInfo, 'load').mockReturnValue(accessoryInfo)
+      const paired = accessoryInfo
+      mock.method(AccessoryInfo, 'load', () => paired)
       accessory = new Accessory('Camera', uuid.generate('multi-tier stream management over paired connections'))
       clients = []
     })
@@ -6362,15 +6397,13 @@ describe('multiTierStreamManagement', () => {
       fakeTimeoutSignals()
       const { delegate, service } = harness()
       accessory.addService(service)
-      const listening: Promise<[port: number, hostname: string]> = awaitEventOnce(accessory, AccessoryEventTypes.LISTENING)
-      await accessory.publish({
+      const port = await publishOnLoopback(accessory, {
         username: serverUsername,
         pincode: accessoryInfo.pincode,
         category: Categories.IP_CAMERA,
         advertiser: MDNSAdvertiser.BONJOUR,
         port: 0,
       })
-      const [port] = await listening
 
       const client = new HAPHTTPClient('127.0.0.1', port)
       await client.connect()
@@ -6409,15 +6442,15 @@ describe('multiTierStreamManagement', () => {
       const [read] = (await client.sendCharacteristicRead([setupEndpoints])).body.characteristics
       const answer = decodeSetupEndpointsResponse((read as { value: string }).value) as Prepared
 
-      expect(answer.status).toBe(SetupEndpointsStatus.SUCCESS)
-      expect(await command({
+      assert.equal(answer.status, SetupEndpointsStatus.SUCCESS)
+      assert.deepEqual(await command({
         sessionIdentifier,
         command: RTPStreamingCommand.START,
         videoTier: 2,
         videoSSRC: CONTROLLER_SSRCS.video,
         audioTier: 1,
         audioSSRC: CONTROLLER_SSRCS.audio,
-      })).toEqual({ sessionIdentifier, status: RTPStreamingStatus.SUCCESS })
+      }), { sessionIdentifier, status: RTPStreamingStatus.SUCCESS })
 
       // One keyframe of a slice of 1000 octets and its parameter sets, which goes as one aggregation packet at either family's size, the slice its last unit.
       const unit = nalUnit(SLICE, 1000)
@@ -6430,10 +6463,10 @@ describe('multiTierStreamManagement', () => {
 
       const plain = new ReferenceSRTP(answer.videoSRTPParameters).unprotect(from.received.video[0])!
 
-      expect(plain.readUInt32BE(8)).toBe(answer.videoSSRC)
-      expect(plain.subarray(12)).toHaveLength(setsAggregated(1000))
-      expect(plain.subarray(plain.length - unit.length).equals(unit)).toBe(true)
-      expect(await command({ sessionIdentifier, command: RTPStreamingCommand.END })).toEqual({ sessionIdentifier, status: RTPStreamingStatus.SUCCESS })
+      assert.equal(plain.readUInt32BE(8), answer.videoSSRC)
+      assert.equal(plain.subarray(12).length, setsAggregated(1000))
+      assert.equal(plain.subarray(plain.length - unit.length).equals(unit), true)
+      assert.deepEqual(await command({ sessionIdentifier, command: RTPStreamingCommand.END }), { sessionIdentifier, status: RTPStreamingStatus.SUCCESS })
     })
 
     /* A controller in insecure mode writes on a plain connection with the pincode in its Authorization header, as the insecure rows of the HAP server's
@@ -6444,15 +6477,13 @@ describe('multiTierStreamManagement', () => {
       + 'Authorization header', async () => {
       const { service } = harness()
       accessory.addService(service)
-      const listening: Promise<[port: number, hostname: string]> = awaitEventOnce(accessory, AccessoryEventTypes.LISTENING)
-      await accessory.publish({
+      const port = await publishOnLoopback(accessory, {
         username: serverUsername,
         pincode: accessoryInfo.pincode,
         category: Categories.IP_CAMERA,
         advertiser: MDNSAdvertiser.BONJOUR,
         port: 0,
       }, true)
-      const [port] = await listening
 
       const client = new HAPHTTPClient('127.0.0.1', port)
       await client.connect()
@@ -6480,20 +6511,19 @@ describe('multiTierStreamManagement', () => {
       const read = await client.writeHTTPRequest('GET', `/characteristics?id=${aid}.${iid}`, undefined, authorized)
       const { characteristics } = JSON.parse(read.body.toString()) as { characteristics: { status?: HAPStatus, value: string }[] }
 
-      expect([
+      assert.deepEqual([
         written.statusCode,
         read.statusCode,
         characteristics.map(({ status = HAPStatus.SUCCESS }) => status),
-        decodeSetupEndpointsResponse(characteristics[0].value),
-      ]).toMatchObject([
+      ], [
         HAPHTTPCode.NO_CONTENT,
         HAPHTTPCode.OK,
         [HAPStatus.SUCCESS],
-        {
-          status: SetupEndpointsStatus.SUCCESS,
-          sessionIdentifier,
-        },
       ])
+      assert.partialDeepStrictEqual(decodeSetupEndpointsResponse(characteristics[0].value), {
+        status: SetupEndpointsStatus.SUCCESS,
+        sessionIdentifier,
+      })
     })
   })
 
@@ -6566,11 +6596,13 @@ describe('multiTierStreamManagement', () => {
       const map = configured(camera)
       const tables = [SENSOR, SECOND_SENSOR].map(sensor => tableOf(camera, sensor.uuid))
 
-      expect(tables[0]).not.toBe(tables[1])
-      expect(tables.map(table => table.sensorUUID)).toEqual([SENSOR, SECOND_SENSOR].map(sensor => sensor.uuid.toLowerCase()))
-      expect(tables.map(table => MultiTierStreamManagement.serviceKey(table.streamTiers.sensorUUID))).toEqual([SERVICE_KEY, SECOND_KEY])
-      expect([SERVICE_KEY, SECOND_KEY].map(key => multiTierServiceOf(map, key).getCharacteristic(Characteristic.SupportedVideoStreamTiers).value))
-        .toEqual(tables.map(table => encodeSupportedVideoStreamTiers(table.streamTiers.videoStreamTiers)))
+      assert.notEqual(tables[0], tables[1])
+      assert.deepEqual(tables.map(table => table.sensorUUID), [SENSOR, SECOND_SENSOR].map(sensor => sensor.uuid.toLowerCase()))
+      assert.deepEqual(tables.map(table => MultiTierStreamManagement.serviceKey(table.streamTiers.sensorUUID)), [SERVICE_KEY, SECOND_KEY])
+      assert.deepEqual(
+        [SERVICE_KEY, SECOND_KEY].map(key => multiTierServiceOf(map, key).getCharacteristic(Characteristic.SupportedVideoStreamTiers).value),
+        tables.map(table => encodeSupportedVideoStreamTiers(table.streamTiers.videoStreamTiers)),
+      )
     })
 
     it('answers a sensor\'s best tier: the most pixels, the higher target bitrate between two of one size, and the earlier advertised between two of both',
@@ -6584,10 +6616,10 @@ describe('multiTierStreamManagement', () => {
           width,
         })))?.identifier
 
-        expect(bestOf([1280, 768], [1920, 1000], [1920, 1700], [640, 180])).toBe(3)
-        expect(bestOf([1920, 1700], [1920, 1700])).toBe(1)
-        expect(bestOf([640, 180], [1280, 768])).toBe(2)
-        expect(bestOf()).toBeUndefined()
+        assert.equal(bestOf([1280, 768], [1920, 1000], [1920, 1700], [640, 180]), 3)
+        assert.equal(bestOf([1920, 1700], [1920, 1700]), 1)
+        assert.equal(bestOf([640, 180], [1280, 768]), 2)
+        assert.equal(bestOf(), undefined)
       })
 
     it('holds every tier a sensor uses and, apart, the tiers it offers in their advertised order, each offered tier carrying the very stream tier object '
@@ -6599,34 +6631,36 @@ describe('multiTierStreamManagement', () => {
         webrtc: webRTCStreamingOptions(),
       }))
       cameras.push(camera)
-      const handed = vi.spyOn(camera as unknown as { webRTCStreamManagementOptions: () => WebRTCStreamManagementOptions[] }, 'webRTCStreamManagementOptions')
+      const handed = mock.method(camera as unknown as { webRTCStreamManagementOptions: () => WebRTCStreamManagementOptions[] }, 'webRTCStreamManagementOptions')
 
       const map = configured(camera)
 
-      const webRTCOptions = handed.mock.results.at(-1)!.value as WebRTCStreamManagementOptions[]
+      const webRTCOptions = handed.mock.calls.at(-1)!.result!
 
-      expect(webRTCOptions.map(options => options.sensorUUID)).toEqual(sensors.map(sensor => sensor.uuid.toLowerCase()))
+      assert.deepEqual(webRTCOptions.map(options => options.sensorUUID), sensors.map(sensor => sensor.uuid.toLowerCase()))
 
       for (const { audioStreamTiers, sensorUUID, videoStreamTiers } of webRTCOptions) {
         const table = tableOf(camera, sensorUUID)
         const offeredTiers = Array.from(table.offeredTiers.values())
 
-        expect(Array.from(table.offeredTiers.keys())).toEqual(videoStreamTiers.tiers.map(tier => tier.identifier))
-        expect(multiTierServiceOf(map, MultiTierStreamManagement.serviceKey(sensorUUID)).getCharacteristic(Characteristic.SupportedVideoStreamTiers).value)
-          .toBe(encodeSupportedVideoStreamTiers(videoStreamTiers))
+        assert.deepEqual(Array.from(table.offeredTiers.keys()), videoStreamTiers.tiers.map(tier => tier.identifier))
+        assert.equal(
+          multiTierServiceOf(map, MultiTierStreamManagement.serviceKey(sensorUUID)).getCharacteristic(Characteristic.SupportedVideoStreamTiers).value,
+          encodeSupportedVideoStreamTiers(videoStreamTiers),
+        )
 
         for (const [index, tier] of offeredTiers.entries()) {
-          expect(tier.encoding).toBe(videoStreamTiers.tiers[index])
-          expect(table.videoTiers.get(tier.tierId)).toBe(tier)
+          assert.equal(tier.encoding, videoStreamTiers.tiers[index])
+          assert.equal(table.videoTiers.get(tier.tierId), tier)
         }
 
-        expect(table.audioTier.advertised).toBe(audioStreamTiers.tiers[0])
+        assert.equal(table.audioTier.advertised, audioStreamTiers.tiers[0])
       }
 
-      expect([SENSOR, SECOND_SENSOR].map(sensor => [
+      assert.deepEqual([SENSOR, SECOND_SENSOR].map(sensor => [
         Array.from(tableOf(camera, sensor.uuid).videoTiers.keys()),
         Array.from(tableOf(camera, sensor.uuid).offeredTiers.keys()),
-      ])).toEqual([
+      ]), [
         [
           [1, 2, 3, 4],
           [1, 2, 3],
@@ -6641,7 +6675,7 @@ describe('multiTierStreamManagement', () => {
     it('constructs one multi-tier stream service per video sensor under its key after the capabilities key, and none without the block', () => {
       const map = wiredCamera().constructServices()
 
-      expect(prefixedKeys(map)).toEqual([
+      assert.deepEqual(prefixedKeys(map), [
         CAPABILITIES_KEY,
         GLOBAL_KEY,
         SERVICE_KEY,
@@ -6650,9 +6684,9 @@ describe('multiTierStreamManagement', () => {
         SECOND_WEBRTC_KEY,
         ...RECORDING_KEYS,
       ])
-      expect(map[SERVICE_KEY]!.UUID).toBe(Service.CameraMultiTierRTPStreamManagement.UUID)
-      expect(map[SERVICE_KEY]!.subtype).toBe(SENSOR_UUID.toLowerCase())
-      expect(prefixedKeys(new CameraController(createCameraControllerOptions()).constructServices())).toEqual([])
+      assert.equal(map[SERVICE_KEY]!.UUID, Service.CameraMultiTierRTPStreamManagement.UUID)
+      assert.equal(map[SERVICE_KEY]!.subtype, SENSOR_UUID.toLowerCase())
+      assert.deepEqual(prefixedKeys(new CameraController(createCameraControllerOptions()).constructServices()), [])
     })
 
     it('keys each sensor\'s service and advertises its configuration in the plugin\'s order, the first Primary, for a camera given its package sensor first',
@@ -6660,7 +6694,7 @@ describe('multiTierStreamManagement', () => {
         const map = wiredCamera([SECOND_SENSOR, SENSOR]).constructServices()
         const decoded = decodeCameraCapabilities(map[CAPABILITIES_KEY]!.getCharacteristic(Characteristic.CameraCapabilitiesData).value as string)
 
-        expect(prefixedKeys(map)).toEqual([
+        assert.deepEqual(prefixedKeys(map), [
           CAPABILITIES_KEY,
           GLOBAL_KEY,
           SECOND_KEY,
@@ -6669,7 +6703,7 @@ describe('multiTierStreamManagement', () => {
           WEBRTC_KEY,
           ...RECORDING_KEYS,
         ])
-        expect(decoded.cameraSensors.map(({ sensorIntent, sensorType, sensorUUID }) => ({ sensorIntent, sensorType, sensorUUID }))).toEqual([
+        assert.deepEqual(decoded.cameraSensors.map(({ sensorIntent, sensorType, sensorUUID }) => ({ sensorIntent, sensorType, sensorUUID })), [
           {
             sensorIntent: CameraSensorIntent.PACKAGE,
             sensorType: CameraSensorType.PRIMARY,
@@ -6686,7 +6720,7 @@ describe('multiTierStreamManagement', () => {
     it('constructs every service in the order the accessory adds them, the block first, and links each sensor after the data stream service', () => {
       const map = wiredCamera().constructServices()
 
-      expect(Object.keys(map)).toEqual([
+      assert.deepEqual(Object.keys(map), [
         CAPABILITIES_KEY,
         GLOBAL_KEY,
         SERVICE_KEY,
@@ -6702,8 +6736,8 @@ describe('multiTierStreamManagement', () => {
         'cameraOperatingMode',
         'dataStreamTransportManagement',
       ])
-      expect(map.speaker).toBeUndefined()
-      expect(map.cameraEventRecordingManagement!.linkedServices).toEqual([
+      assert.equal(map.speaker, undefined)
+      assert.deepEqual(map.cameraEventRecordingManagement!.linkedServices, [
         map.dataStreamTransportManagement,
         map.motionService,
         map.occupancyService,
@@ -6716,10 +6750,10 @@ describe('multiTierStreamManagement', () => {
 
       const restored = wiredCamera().initWithServices(saved)!
 
-      expect(restored[SERVICE_KEY]).toBe(adopted)
-      expect(restored[SECOND_KEY]!.UUID).toBe(Service.CameraMultiTierRTPStreamManagement.UUID)
-      expect(restored[REMOVED_KEY]).toBeUndefined()
-      expect(prefixedKeys(restored)).toEqual([
+      assert.equal(restored[SERVICE_KEY], adopted)
+      assert.equal(restored[SECOND_KEY]!.UUID, Service.CameraMultiTierRTPStreamManagement.UUID)
+      assert.equal(restored[REMOVED_KEY], undefined)
+      assert.deepEqual(prefixedKeys(restored), [
         CAPABILITIES_KEY,
         GLOBAL_KEY,
         SERVICE_KEY,
@@ -6750,7 +6784,7 @@ describe('multiTierStreamManagement', () => {
       const service = multiTierServiceOf(map, SERVICE_KEY)
       const from = await endpoint()
 
-      expect(prefixedKeys(map)).toEqual([
+      assert.deepEqual(prefixedKeys(map), [
         CAPABILITIES_KEY,
         GLOBAL_KEY,
         SERVICE_KEY,
@@ -6759,20 +6793,20 @@ describe('multiTierStreamManagement', () => {
         SECOND_WEBRTC_KEY,
         ...RECORDING_KEYS,
       ])
-      expect(service.getCharacteristic(Characteristic.SupportedVideoStreamTiers).value).toBe(videoStreamTiers)
-      expect(await prepare(service, buildEmitterConnection(), from, crypto.randomUUID())).toMatchObject({ status: SetupEndpointsStatus.SUCCESS })
+      assert.equal(service.getCharacteristic(Characteristic.SupportedVideoStreamTiers).value, videoStreamTiers)
+      assert.partialDeepStrictEqual(await prepare(service, buildEmitterConnection(), from, crypto.randomUUID()), { status: SetupEndpointsStatus.SUCCESS })
     })
 
     it('serializes and restores each sensor\'s slice, carries a removed sensor\'s and a record without the block, and drops it at a reset', () => {
       const SENSOR_SLICE = SENSOR_UUID.toLowerCase()
       const SECOND_SLICE = SECOND_SENSOR.uuid.toLowerCase()
 
-      expect(wiredCamera().serialize()!.multiTierStreamManagements).toBeUndefined()
+      assert.equal(wiredCamera().serialize()!.multiTierStreamManagements, undefined)
 
       const camera = wiredCamera()
       configured(camera)
 
-      expect(camera.serialize()!.multiTierStreamManagements).toEqual({
+      assert.deepEqual(camera.serialize()!.multiTierStreamManagements, {
         [SENSOR_SLICE]: { streamingEnabled: true },
         [SECOND_SLICE]: { streamingEnabled: true },
       })
@@ -6787,15 +6821,15 @@ describe('multiTierStreamManagement', () => {
         },
       })
 
-      expect(multiTierServiceOf(map, SERVICE_KEY).getCharacteristic(Characteristic.StreamingEnabled).value).toBe(false)
-      expect(restored.serialize()!.multiTierStreamManagements).toEqual({
+      assert.equal(multiTierServiceOf(map, SERVICE_KEY).getCharacteristic(Characteristic.StreamingEnabled).value, false)
+      assert.deepEqual(restored.serialize()!.multiTierStreamManagements, {
         [SENSOR_SLICE]: { streamingEnabled: false },
         [SECOND_SLICE]: { streamingEnabled: false },
       })
 
       restored.handleFactoryReset()
 
-      expect(restored.serialize()!.multiTierStreamManagements).toEqual({
+      assert.deepEqual(restored.serialize()!.multiTierStreamManagements, {
         [SENSOR_SLICE]: { streamingEnabled: true },
       })
 
@@ -6808,22 +6842,22 @@ describe('multiTierStreamManagement', () => {
         multiTierStreamManagements: record,
       })
 
-      expect(plain.serialize()!.multiTierStreamManagements).toEqual(record)
+      assert.deepEqual(plain.serialize()!.multiTierStreamManagements, record)
 
       plain.handleFactoryReset()
 
-      expect(plain.serialize()!.multiTierStreamManagements).toBeUndefined()
+      assert.equal(plain.serialize()!.multiTierStreamManagements, undefined)
 
       // A record that is no plain object, or a slice that is none, restores nothing and throws nothing.
-      expect(() => restored.deserialize({
+      assert.doesNotThrow(() => restored.deserialize({
         streamManagements: [],
         multiTierStreamManagements: [] as unknown as Record<string, MultiTierStreamManagementState>,
-      })).not.toThrow()
-      expect(() => restored.deserialize({
+      }))
+      assert.doesNotThrow(() => restored.deserialize({
         streamManagements: [],
         multiTierStreamManagements: { [SENSOR_SLICE]: null } as unknown as Record<string, MultiTierStreamManagementState>,
-      })).not.toThrow()
-      expect(restored.serialize()!.multiTierStreamManagements).toEqual({
+      }))
+      assert.deepEqual(restored.serialize()!.multiTierStreamManagements, {
         [SENSOR_SLICE]: { streamingEnabled: true },
       })
     })
@@ -6842,16 +6876,16 @@ describe('multiTierStreamManagement', () => {
       await settle()
       await until(() => udpSockets() === base + 2)
 
-      expect(first.getCharacteristic(Characteristic.StatusActive).value).toBe(true)
-      expect(second.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
-      expect(await end(second, connection, secondAnswer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(first.getCharacteristic(Characteristic.StatusActive).value, true)
+      assert.equal(second.getCharacteristic(Characteristic.StatusActive).value, false)
+      assert.equal(await end(second, connection, secondAnswer.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
 
       map[GLOBAL_KEY]!.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.OFF)
       await settle()
       await until(() => udpSockets() === base)
 
-      expect(first.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
-      expect(await end(first, connection, firstAnswer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(first.getCharacteristic(Characteristic.StatusActive).value, false)
+      assert.equal(await end(first, connection, firstAnswer.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
     })
 
     for (const { leaving, back, leave } of [
@@ -6878,28 +6912,28 @@ describe('multiTierStreamManagement', () => {
         const statusActive = service.getCharacteristic(Characteristic.StatusActive)
         const from = await endpoint()
         const connection = buildEmitterConnection()
-        const createSocket = vi.spyOn(dgram, 'createSocket')
+        const createSocket = mock.method(dgram, 'createSocket')
         const moves: unknown[] = []
 
         statusActive.on(CharacteristicEventTypes.CHANGE, ({ newValue }) => moves.push(newValue))
         leave(camera)
 
-        await expect(writeSetup(service, connection, from)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-        await expect(readSetupEndpoints(service, connection)).resolves.toBe('AgEC')
-        await expect(statusActive.handleGetRequest()).resolves.toBe(true)
-        expect(createSocket).not.toHaveBeenCalled()
-        expect(moves).toEqual([])
+        await assert.rejects(writeSetup(service, connection, from), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        assert.equal(await readSetupEndpoints(service, connection), 'AgEC')
+        assert.equal(await statusActive.handleGetRequest(), true)
+        assert.equal(createSocket.mock.callCount(), 0)
+        assert.deepEqual(moves, [])
 
         const switchedOff = crypto.randomUUID()
 
         map[GLOBAL_KEY]!.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.OFF)
 
-        expect(await prepare(service, connection, from, switchedOff)).toEqual({ status: SetupEndpointsStatus.ERROR, sessionIdentifier: switchedOff })
+        assert.deepEqual(await prepare(service, connection, from, switchedOff), { status: SetupEndpointsStatus.ERROR, sessionIdentifier: switchedOff })
 
         back(camera)
         map[GLOBAL_KEY]!.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.ON)
 
-        expect(await prepare(service, connection, from, crypto.randomUUID())).toMatchObject({ status: SetupEndpointsStatus.SUCCESS })
+        assert.partialDeepStrictEqual(await prepare(service, connection, from, crypto.randomUUID()), { status: SetupEndpointsStatus.SUCCESS })
       })
     }
 
@@ -6912,13 +6946,13 @@ describe('multiTierStreamManagement', () => {
       const localAddress = connection.getLocalAddress.bind(connection)
 
       // The camera leaves service after the write's first check, as its sockets are about to bind.
-      vi.spyOn(connection, 'getLocalAddress').mockImplementation((addressVersion) => {
+      mock.method(connection, 'getLocalAddress').mock.mockImplementation((addressVersion) => {
         camera.updateSourceState('away')
 
         return localAddress(addressVersion)
       })
 
-      await expect(writeSetup(service, connection, from)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      await assert.rejects(writeSetup(service, connection, from), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       await until(() => udpSockets() === base)
     })
 
@@ -6932,21 +6966,21 @@ describe('multiTierStreamManagement', () => {
       const events = captureDebugEvents('HAP-NodeJS:Camera:MultiTier')
 
       camera.updateSourceState('away')
-      await expect(writeSetup(service, connection, from)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      await assert.rejects(writeSetup(service, connection, from), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
 
       const failed = events.splice(0)
 
       map[GLOBAL_KEY]!.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.OFF)
       await prepare(service, connection, from, crypto.randomUUID())
 
-      expect(failed).toEqual([
+      assert.deepEqual(failed, [
         {
           accessoryUUID: NUMBERED_ACCESSORY_UUID,
           kind: 'setup-out-of-service',
           sentence: 'Setup Endpoints fails with the communication failure while the camera is out of service.',
         },
       ])
-      expect(events.map(({ kind }) => kind)).toEqual(['setup-refused', 'write-answered'])
+      assert.deepEqual(events.map(({ kind }) => kind), ['setup-refused', 'write-answered'])
     })
 
     it('ends every session and withdraws nothing at a user\'s switch-off of a published camera, the pending start of its kept tier left pending with its '
@@ -6966,27 +7000,27 @@ describe('multiTierStreamManagement', () => {
       const base = udpSockets()
       const answer = await streaming(service, connection, from)
       const kept = streamOf(delegate, 3)
-      const withdraw = vi.spyOn(TierTable.prototype, 'withdraw')
+      const withdraw = mock.method(TierTable.prototype, 'withdraw')
 
       map[GLOBAL_KEY]!.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.OFF)
       await settle()
       await until(() => udpSockets() === base)
 
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-      expect([
-        withdraw.mock.calls.length,
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.deepEqual([
+        withdraw.mock.callCount(),
         signalOf(delegate, kept).aborted,
         disposedOf(delegate, kept),
-      ]).toEqual([0, false, 0])
+      ], [0, false, 0])
 
       // The kept tier's keeper released it, and its start's settling ends its demand, releasing what the start registered.
       pending.resolve()
       await settle()
 
-      expect([
+      assert.deepEqual([
         signalOf(delegate, kept).aborted,
         disposedOf(delegate, kept),
-      ]).toEqual([false, 1])
+      ], [false, 1])
     })
 
     it('emits a streaming enabled change naming its sensor and views at home for a write, a restore and a reset, beside each webrtc service\'s change '
@@ -7005,7 +7039,7 @@ describe('multiTierStreamManagement', () => {
       })
       camera.handleFactoryReset()
 
-      expect(changes).toEqual([
+      assert.deepEqual(changes, [
         {
           reason: 'write',
           sensorUUID: SECOND_SENSOR.uuid.toLowerCase(),
@@ -7053,16 +7087,16 @@ describe('multiTierStreamManagement', () => {
       const base = udpSockets()
       const answer = await streaming(service, connection, from)
 
-      expect(() => camera.forceStopStreamingSession(UNKNOWN_SESSION)).not.toThrow()
+      assert.doesNotThrow(() => camera.forceStopStreamingSession(UNKNOWN_SESSION))
       await settle()
 
-      expect(udpSockets()).toBe(base + 2)
+      assert.equal(udpSockets(), base + 2)
 
       camera.forceStopStreamingSession(answer.sessionIdentifier)
       await settle()
       await until(() => udpSockets() === base)
 
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
     })
 
     it('ends every session and leaves no camera listener on a removed service at a reset and a removal, the second run throwing nothing', async () => {
@@ -7077,27 +7111,27 @@ describe('multiTierStreamManagement', () => {
       camera.handleFactoryReset()
       camera.handleControllerRemoved()
 
-      expect(() => {
+      assert.doesNotThrow(() => {
         camera.handleFactoryReset()
         camera.handleControllerRemoved()
-      }).not.toThrow()
+      })
       await settle()
       await until(() => udpSockets() === base)
 
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
 
       // Each characteristic keeps only its service's own change listener, and no service keeps a configuration listener.
       for (const removed of Object.values(map).filter(candidate => candidate !== undefined)) {
-        expect(removed.listenerCount(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)).toBe(0)
+        assert.equal(removed.listenerCount(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE), 0)
 
         for (const characteristic of removed.characteristics) {
-          expect(characteristic.listenerCount(CharacteristicEventTypes.CHANGE)).toBe(1)
+          assert.equal(characteristic.listenerCount(CharacteristicEventTypes.CHANGE), 1)
         }
       }
     })
 
     it('sends each demand of a removed camera its end, naming its own stream, before the next camera\'s first start of that tier', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       const delegate = scriptedTierDelegate()
       const streamingOptions = { delegate }
       const removed = wiredCamera([SENSOR], streamingOptions)
@@ -7109,14 +7143,16 @@ describe('multiTierStreamManagement', () => {
       await streaming(removedService, connection, from)
       const waiting = crypto.randomUUID()
       await prepare(removedService, connection, from, waiting)
-      delegate.tierDemandStarted.mockImplementationOnce(async () => new Promise<void>(() => undefined))
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async () => new Promise<void>(() => undefined))
 
-      expect(await start(removedService, connection, waiting, 2)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await start(removedService, connection, waiting, 2), RTPStreamingStatus.SUCCESS)
       await settle()
-      const removedStarts = delegate.tierDemandStarted.mock.calls.length
-      const aborted = vi.fn<() => void>()
+      const unsettled = streamOf(delegate, 2)
+      const aborted = mock.fn<() => void>(() => {
+        delegate.calls.push({ name: 'abort', stream: unsettled })
+      })
 
-      signalOf(delegate, streamOf(delegate, 2)).addEventListener('abort', aborted)
+      signalOf(delegate, unsettled).addEventListener('abort', aborted)
 
       // The next camera's sessions are prepared and started at once, with no wait for the removed camera's sessions to end.
       removed.handleControllerRemoved()
@@ -7127,45 +7163,48 @@ describe('multiTierStreamManagement', () => {
       const streams = streamsOf(delegate)
       const [settledStream, pendingStream] = streams
 
-      expect(streams.map(({ tier }) => tier.id)).toEqual([1, 2, 1, 2])
-      expect(streams.map(({ tier }) => tier.sensorUUID)).toEqual(Array.from({ length: 4 }).fill(SENSOR_UUID.toLowerCase()))
+      assert.deepEqual(streams.map(({ tier }) => tier.id), [1, 2, 1, 2])
+      assert.deepEqual(streams.map(({ tier }) => tier.sensorUUID), Array.from({ length: 4 }).fill(SENSOR_UUID.toLowerCase()))
 
       // The settled start's end is the release of what it registered, bound to its own stream, and the pending start's, which registered nothing, is the
       // abort of its signal, each before the next camera's first start of that tier.
-      expect([
+      assert.deepEqual([
         disposedOf(delegate, settledStream),
         signalOf(delegate, settledStream).aborted,
-      ]).toEqual([1, false])
-      expect([
+      ], [1, false])
+      assert.deepEqual([
         disposedOf(delegate, pendingStream),
-        aborted.mock.calls.length,
-      ]).toEqual([0, 1])
+        aborted.mock.callCount(),
+      ], [0, 1])
 
-      for (const [stream, end] of [
-        [settledStream, delegate.disposals.get(settledStream)!.mock.invocationCallOrder[0]],
-        [pendingStream, aborted.mock.invocationCallOrder[0]],
-      ] as const) {
-        const nextStart = streams.findIndex((candidate, index) => (index >= removedStarts) && (candidate.tier.id === stream.tier.id))
-
-        expect(end).toBeLessThan(delegate.tierDemandStarted.mock.invocationCallOrder[nextStart])
-      }
+      // Each call with its stream's place among the starts. The pending start's own call, which the row scripts, is not in the list.
+      assert.deepEqual(delegate.calls.map(({ name, stream }) => [
+        name,
+        streams.indexOf(stream),
+      ]), [
+        ['start', 0],
+        ['abort', 1],
+        ['end', 0],
+        ['start', 2],
+        ['start', 3],
+      ])
     })
 
     it('hands the state-change delegate to every multi-tier management, which is how each one\'s streaming enabled saves the camera', async () => {
       const camera = wiredCamera()
       const map = configured(camera)
-      const saves = vi.fn()
+      const saves = mock.fn()
       camera.setupStateChangeDelegate(saves)
 
       await map[SERVICE_KEY]!.getCharacteristic(Characteristic.StreamingEnabled).handleSetRequest(false, buildEmitterConnection())
       await map[SECOND_KEY]!.getCharacteristic(Characteristic.StreamingEnabled).handleSetRequest(false, buildEmitterConnection())
 
-      expect(saves).toHaveBeenCalledTimes(2)
+      assert.equal(saves.mock.callCount(), 2)
 
       camera.setupStateChangeDelegate(undefined)
       map[SECOND_KEY]!.updateCharacteristic(Characteristic.StreamingEnabled, true)
 
-      expect(saves).toHaveBeenCalledTimes(2)
+      assert.equal(saves.mock.callCount(), 2)
     })
 
     it('tells of a view at home once as its Start is answered and once as its session ends, naming the sensor, the session and the tier', async () => {
@@ -7182,8 +7221,8 @@ describe('multiTierStreamManagement', () => {
       const prepared = crypto.randomUUID()
       await prepare(service, connection, from, prepared)
 
-      expect(await end(service, connection, prepared)).toBe(RTPStreamingStatus.NO_SUCH_STREAM)
-      expect(events).toEqual([])
+      assert.equal(await end(service, connection, prepared), RTPStreamingStatus.NO_SUCH_STREAM)
+      assert.deepEqual(events, [])
 
       const answer = await streaming(service, connection, from, 2)
       const view: CameraLiveView = {
@@ -7193,14 +7232,14 @@ describe('multiTierStreamManagement', () => {
         where: 'home',
       }
 
-      expect(events).toStrictEqual([
+      assert.deepEqual(events, [
         ['started', view],
       ])
 
       // A second Start of the streaming session is refused and tells of nothing.
-      expect(await start(service, connection, answer.sessionIdentifier, 2)).toBe(RTPStreamingStatus.ERROR)
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
-      expect(events).toStrictEqual([
+      assert.equal(await start(service, connection, answer.sessionIdentifier, 2), RTPStreamingStatus.ERROR)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
+      assert.deepEqual(events, [
         ['started', view],
         ['ended', view],
       ])
@@ -7208,7 +7247,7 @@ describe('multiTierStreamManagement', () => {
       await settle()
       await until(() => udpSockets() === base)
 
-      expect(events).toHaveLength(2)
+      assert.equal(events.length, 2)
     })
 
     it('tells a removed camera\'s listeners of the end of each view at home in the removal\'s own turn, before the controller drops them', async () => {
@@ -7218,12 +7257,12 @@ describe('multiTierStreamManagement', () => {
       const connection = buildEmitterConnection()
       const base = udpSockets()
       const answer = await streaming(service, connection, from)
-      const ended = vi.fn<(view: CameraLiveView) => void>()
+      const ended = mock.fn<(view: CameraLiveView) => void>()
       camera.on(CameraControllerEvents.LIVE_VIEW_ENDED, ended)
 
       camera.handleControllerRemoved()
 
-      expect(ended.mock.calls).toStrictEqual([
+      assert.deepEqual(callArguments(ended), [
         [
           {
             sensorUUID: SENSOR_UUID.toLowerCase(),
@@ -7233,16 +7272,16 @@ describe('multiTierStreamManagement', () => {
           },
         ],
       ])
-      expect(camera.listenerCount(CameraControllerEvents.LIVE_VIEW_ENDED)).toBe(0)
+      assert.equal(camera.listenerCount(CameraControllerEvents.LIVE_VIEW_ENDED), 0)
 
       await settle()
       await until(() => udpSockets() === base)
 
-      expect(ended).toHaveBeenCalledOnce()
+      assert.equal(ended.mock.callCount(), 1)
     })
 
     it('logs each live-view listener that throws, calls the next listener, answers the Start and ends the session all the same', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = wiredCamera()
       const service = multiTierServiceOf(configured(camera), SERVICE_KEY)
       const from = await endpoint()
@@ -7259,13 +7298,13 @@ describe('multiTierStreamManagement', () => {
 
       const answer = await streaming(service, connection, from)
 
-      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+      assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
 
       await settle()
       await until(() => udpSockets() === base)
 
-      expect(heard).toEqual(['started', 'ended'])
-      expect(error.mock.calls.map(([line]) => String(line).split(': ')[0])).toEqual([
+      assert.deepEqual(heard, ['started', 'ended'])
+      assert.deepEqual(callArguments(error).map(([line]) => String(line).split(': ')[0]), [
         '[Camera] A listener of the camera controller\'s live-view-started event failed',
         '[Camera] A listener of the camera controller\'s live-view-ended event failed',
       ])
@@ -7305,10 +7344,7 @@ describe('multiTierStreamManagement', () => {
       ]
       const LAST_FRAGMENT = [
         ['cancelled'],
-        expect.objectContaining({
-          data: expect.toSatisfy((data: Buffer) => data.length > 1),
-          isLast: true,
-        }),
+        { isLast: true, media: true },
       ]
 
       // The accessories a row publishes or bridges, destroyed after it. No server, record or context outlives its row.
@@ -7345,7 +7381,7 @@ describe('multiTierStreamManagement', () => {
         readonly pending: Deferred
         readonly recorded: TierStream
         readonly services: CameraMultiTierRTPStreamManagement[]
-        readonly warn: Mock
+        readonly warn: Mock<typeof console.warn>
       }
 
       // Publishes an accessory through the advertiser the suite mocks, and nothing is announced.
@@ -7435,7 +7471,7 @@ describe('multiTierStreamManagement', () => {
       // at home started on it, the problems heard on its accessory's channel and its recording ends kept, the tiers' debug log captured and every warning
       // held.
       async function serving(enter: (accessory: Accessory, camera: CameraController) => Promise<ServicePath>): Promise<Serving> {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const lines = captureDebug('HAP-NodeJS:Camera:Tier')
         const { accessory, camera, delegate, pending } = keptCamera()
         const recordingManagement = camera.recordingManagement!
@@ -7505,17 +7541,19 @@ describe('multiTierStreamManagement', () => {
         await until(() => udpSockets() === served.base)
         await settle()
 
+        const last = served.packets.at(-1)
+
         return {
           alerts: served.alerts,
           recording: [
             served.ends.map(({ outcome }) => outcome),
-            served.closed() ?? served.packets.at(-1),
+            served.closed() ?? (last && { isLast: last.isLast, media: last.data.length > 1 }),
           ],
           registrations: [served.kept, served.recorded].map(stream => disposedOf(served.delegate, stream)),
           session: await end(served.services[0], served.connection, served.answer.sessionIdentifier),
           signal: signalOf(served.delegate, served.kept).aborted,
           statusActive: statusActiveOf(served.services),
-          warnings: served.warn.mock.calls,
+          warnings: callArguments(served.warn),
           withdrawn: served.lines.filter(line => line.startsWith('HAP-NodeJS withdrew')),
         }
       }
@@ -7531,18 +7569,18 @@ describe('multiTierStreamManagement', () => {
 
           await served.path.leave()
 
-          expect(await endedBy(served)).toEqual({ ...ENDED, recording })
+          assert.deepEqual(await endedBy(served), { ...ENDED, recording })
 
           const before = streamsOf(served.delegate).length
 
           await served.path.back()
           await settle()
 
-          expect([
+          assert.deepEqual([
             streamsOf(served.delegate).slice(before).map(({ tier }) => tier.id),
             served.alerts,
             statusActiveOf(served.services),
-          ]).toEqual([
+          ], [
             [KEPT_TIER, RECORDED_TIER],
             [],
             [true, true],
@@ -7562,7 +7600,7 @@ describe('multiTierStreamManagement', () => {
 
           await served.accessory.destroy()
 
-          expect(await endedBy(served)).toEqual({ ...ENDED, recording: CLOSED })
+          assert.deepEqual(await endedBy(served), { ...ENDED, recording: CLOSED })
 
           served.pending.resolve()
         })
@@ -7570,22 +7608,22 @@ describe('multiTierStreamManagement', () => {
 
       it('calls tierDemandStarted no more at its removal from its published accessory than it did as the accessory was published, its kept tier\'s '
         + 'start still pending, and writes no warning', async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const { accessory, camera, delegate, pending } = keptCamera()
 
         await alone(accessory)
         await settle()
 
-        const published = delegate.tierDemandStarted.mock.calls.length
+        const published = delegate.tierDemandStarted.mock.callCount()
 
         accessory.removeController(camera)
         await settle()
 
-        expect([
+        assert.deepEqual([
           published,
-          delegate.tierDemandStarted.mock.calls.length,
-          warn.mock.calls,
-        ]).toEqual([1, 1, []])
+          delegate.tierDemandStarted.mock.callCount(),
+          callArguments(warn),
+        ], [1, 1, []])
 
         pending.resolve()
       })
@@ -7616,15 +7654,15 @@ describe('multiTierStreamManagement', () => {
 
         const held = running()
 
-        expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+        assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
 
         camera.updateSourceState('away')
         await settle()
 
-        expect([
+        assert.deepEqual([
           held,
           running(),
-        ]).toEqual([1, 0])
+        ], [1, 0])
       })
     })
   })
@@ -7644,7 +7682,7 @@ describe('a camera replaced or removed with a view at home open on its published
   function camera(label: string, keepRunning = false, started: () => void = () => undefined): CameraController {
     const delegate = scriptedTierDelegate()
 
-    delegate.tierDemandStarted.mockImplementation(async (stream) => {
+    delegate.tierDemandStarted.mock.mockImplementation(async (stream) => {
       log.push(`${label} start ${stream.tier.id}`)
       stream.defer(() => void log.push(`${label} cleanup ${stream.tier.id}`))
       started()
@@ -7696,13 +7734,13 @@ describe('a camera replaced or removed with a view at home open on its published
     const first = camera('first')
     const accessory = new Accessory('Camera', uuid.generate(crypto.randomUUID()))
 
-    expect(await viewed(first, accessory)).toBe(RTPStreamingStatus.SUCCESS)
+    assert.equal(await viewed(first, accessory), RTPStreamingStatus.SUCCESS)
 
     log.push('call')
     accessory.replaceController(first, camera('second', true))
     log.push('returned')
 
-    expect(log.slice(log.indexOf('call'))).toEqual([
+    assert.deepEqual(log.slice(log.indexOf('call')), [
       'call',
       'first live-view-ended',
       'first cleanup 1',
@@ -7715,13 +7753,13 @@ describe('a camera replaced or removed with a view at home open on its published
     const first = camera('first')
     const accessory = new Accessory('Camera', uuid.generate(crypto.randomUUID()))
 
-    expect(await viewed(first, accessory)).toBe(RTPStreamingStatus.SUCCESS)
+    assert.equal(await viewed(first, accessory), RTPStreamingStatus.SUCCESS)
 
     log.push('call')
     accessory.removeController(first)
     log.push('returned')
 
-    expect(log.slice(log.indexOf('call'))).toEqual([
+    assert.deepEqual(log.slice(log.indexOf('call')), [
       'call',
       'first live-view-ended',
       'first cleanup 1',
@@ -7734,7 +7772,7 @@ describe('a camera replaced or removed with a view at home open on its published
     const second = camera('second')
     const accessory = new Accessory('Camera', uuid.generate(crypto.randomUUID()))
 
-    expect(await viewed(first, accessory)).toBe(RTPStreamingStatus.SUCCESS)
+    assert.equal(await viewed(first, accessory), RTPStreamingStatus.SUCCESS)
     const refusals: string[] = []
     const attempt = (call: () => void): void => {
       try {
@@ -7751,15 +7789,15 @@ describe('a camera replaced or removed with a view at home open on its published
     })
     accessory.replaceController(first, second)
 
-    expect(refusals).toEqual(['replaceController', 'configureController', 'removeController'].map(method => `${method} was called while HAP-NodeJS was calling `
+    assert.deepEqual(refusals, ['replaceController', 'configureController', 'removeController'].map(method => `${method} was called while HAP-NodeJS was calling `
       + 'a controller of the accessory. Call it on a later turn.'))
     // @ts-expect-error: private access
-    expect(accessory.activeCameraController).toBe(second)
+    assert.equal(accessory.activeCameraController, second)
   })
 
   it('allows a replacement inside the tier\'s start a view\'s Start raised, which prints nothing a turn later', async () => {
-    const warn = vi.spyOn(console, 'warn')
-    const error = vi.spyOn(console, 'error')
+    const warn = mock.method(console, 'warn')
+    const error = mock.method(console, 'error')
     const second = camera('second')
     const thrown: unknown[] = []
     const accessory = new Accessory('Camera', uuid.generate(crypto.randomUUID()))
@@ -7773,13 +7811,16 @@ describe('a camera replaced or removed with a view at home open on its published
     })
 
     // The hub's Start reads its session unknown, since the session left with the camera within the start.
-    expect(await viewed(first, accessory)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+    assert.equal(await viewed(first, accessory), RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
     await new Promise(resolve => setImmediate(resolve))
     await settle()
 
-    expect(thrown).toEqual([])
+    assert.deepEqual(thrown, [])
     // @ts-expect-error: private access
-    expect(accessory.activeCameraController).toBe(second)
-    expect([warn.mock.calls, error.mock.calls]).toEqual([[], []])
+    assert.equal(accessory.activeCameraController, second)
+    assert.deepEqual([
+      callArguments(warn),
+      callArguments(error),
+    ], [[], []])
   })
 })

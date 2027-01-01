@@ -1,6 +1,6 @@
+import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
+import { isDeepStrictEqual } from 'node:util'
 
 import { SRTPCryptoSuites } from './setupEndpoints.js'
 import { decodeSupportedRTPConfiguration, encodeSupportedRTPConfiguration } from './supportedRtpConfiguration.js'
@@ -12,29 +12,31 @@ const NONE_ONLY = 'AgEC'
 
 describe('supportedRtpConfiguration', () => {
   it('encodes AES_CM_128_HMAC_SHA1_80 alone', () => {
-    expect(encodeSupportedRTPConfiguration([SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80])).toBe(AES_ONLY)
+    assert.equal(encodeSupportedRTPConfiguration([SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80]), AES_ONLY)
   })
 
   it('encodes AES_CM_128_HMAC_SHA1_80 then NONE as two delimited items', () => {
-    expect(encodeSupportedRTPConfiguration([SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80, SRTPCryptoSuites.NONE])).toBe(AES_THEN_NONE)
+    assert.equal(encodeSupportedRTPConfiguration([SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80, SRTPCryptoSuites.NONE]), AES_THEN_NONE)
   })
 
   it('encodes NONE alone', () => {
-    expect(encodeSupportedRTPConfiguration([SRTPCryptoSuites.NONE])).toBe(NONE_ONLY)
+    assert.equal(encodeSupportedRTPConfiguration([SRTPCryptoSuites.NONE]), NONE_ONLY)
   })
 
   it('decodes each vector back to its suites', () => {
-    expect(decodeSupportedRTPConfiguration(AES_ONLY)).toEqual([SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80])
-    expect(decodeSupportedRTPConfiguration(AES_THEN_NONE)).toEqual([SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80, SRTPCryptoSuites.NONE])
-    expect(decodeSupportedRTPConfiguration(NONE_ONLY)).toEqual([SRTPCryptoSuites.NONE])
+    assert.deepEqual(decodeSupportedRTPConfiguration(AES_ONLY), [SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80])
+    assert.deepEqual(decodeSupportedRTPConfiguration(AES_THEN_NONE), [SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80, SRTPCryptoSuites.NONE])
+    assert.deepEqual(decodeSupportedRTPConfiguration(NONE_ONLY), [SRTPCryptoSuites.NONE])
   })
 
   it('refuses to encode an empty suite list', () => {
-    expect(() => encodeSupportedRTPConfiguration([])).toThrow(new RangeError('The Supported RTP Configuration needs at least one SRTP Crypto Suite.'))
+    assert.throws(() => encodeSupportedRTPConfiguration([]), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(
+      'The Supported RTP Configuration needs at least one SRTP Crypto Suite.',
+    )))
   })
 
   it('refuses a suite outside its values and an empty value, naming the field', () => {
-    expect(() => decodeSupportedRTPConfiguration('AgED')).toThrow('The SRTP Crypto Suite field holds 3, which is not one of its values.')
-    expect(() => decodeSupportedRTPConfiguration('')).toThrow('The SRTP Crypto Suite field is missing.')
+    assert.throws(() => decodeSupportedRTPConfiguration('AgED'), { message: 'The SRTP Crypto Suite field holds 3, which is not one of its values.' })
+    assert.throws(() => decodeSupportedRTPConfiguration(''), (error: Error) => error.message.includes('The SRTP Crypto Suite field is missing.'))
   })
 })

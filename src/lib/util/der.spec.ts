@@ -1,39 +1,38 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import * as der from './der.js'
 
 // Each vector is the DER encoding X.690 gives its value, the header's tag and length octets included.
 describe('der', () => {
   it('writes an INTEGER in the fewest octets, a leading zero octet keeping a set high bit positive', () => {
-    expect(der.integer(0n).toString('hex')).toBe('020100')
-    expect(der.integer(127n).toString('hex')).toBe('02017f')
-    expect(der.integer(128n).toString('hex')).toBe('02020080')
-    expect(der.integer(256n).toString('hex')).toBe('02020100')
-    expect(der.integer(2n ** 64n - 1n).toString('hex')).toBe('020900ffffffffffffffff')
+    assert.equal(der.integer(0n).toString('hex'), '020100')
+    assert.equal(der.integer(127n).toString('hex'), '02017f')
+    assert.equal(der.integer(128n).toString('hex'), '02020080')
+    assert.equal(der.integer(256n).toString('hex'), '02020100')
+    assert.equal(der.integer(2n ** 64n - 1n).toString('hex'), '020900ffffffffffffffff')
   })
 
   it('writes an OBJECT IDENTIFIER, the first two arcs combined and every arc in base 128', () => {
-    expect(der.objectIdentifier('2.5.4.3').toString('hex')).toBe('0603550403')
-    expect(der.objectIdentifier('2.999.3').toString('hex')).toBe('0603883703')
-    expect(der.objectIdentifier('1.2.840.10045.4.3.2').toString('hex')).toBe('06082a8648ce3d040302')
+    assert.equal(der.objectIdentifier('2.5.4.3').toString('hex'), '0603550403')
+    assert.equal(der.objectIdentifier('2.999.3').toString('hex'), '0603883703')
+    assert.equal(der.objectIdentifier('1.2.840.10045.4.3.2').toString('hex'), '06082a8648ce3d040302')
   })
 
   it('writes a UTF8String and a BIT STRING of whole octets', () => {
-    expect(der.utf8String('é').toString('hex')).toBe('0c02c3a9')
-    expect(der.bitString(Buffer.from([1, 2])).toString('hex')).toBe('0303000102')
+    assert.equal(der.utf8String('é').toString('hex'), '0c02c3a9')
+    assert.equal(der.bitString(Buffer.from([1, 2])).toString('hex'), '0303000102')
   })
 
   it('writes a context-specific element and a SEQUENCE, empty or holding elements', () => {
-    expect(der.context(0).toString('hex')).toBe('a000')
-    expect(der.context(1, der.sequence()).toString('hex')).toBe('a1023000')
-    expect(der.sequence().toString('hex')).toBe('3000')
+    assert.equal(der.context(0).toString('hex'), 'a000')
+    assert.equal(der.context(1, der.sequence()).toString('hex'), 'a1023000')
+    assert.equal(der.sequence().toString('hex'), '3000')
   })
 
   it('writes a SET OF its elements sorted by their encodings', () => {
-    expect(der.set(der.integer(5n), der.utf8String('a'), der.integer(1n)).toString('hex')).toBe('31090201010201050c0161')
+    assert.equal(der.set(der.integer(5n), der.utf8String('a'), der.integer(1n)).toString('hex'), '31090201010201050c0161')
   })
 
   for (const [length, header] of [
@@ -47,22 +46,22 @@ describe('der', () => {
     it(`writes the header of a UTF8String of ${length} octets in the shortest length form`, () => {
       const written = der.utf8String('a'.repeat(length))
 
-      expect(written.subarray(0, header.length / 2).toString('hex')).toBe(header)
-      expect(written.length).toBe(header.length / 2 + length)
+      assert.equal(written.subarray(0, header.length / 2).toString('hex'), header)
+      assert.equal(written.length, header.length / 2 + length)
     })
   }
 
   it('refuses a negative integer', () => {
-    expect(() => der.integer(-1n)).toThrow(RangeError)
+    assert.throws(() => der.integer(-1n), RangeError)
   })
 
   for (const dotted of ['1', '1..2', '1.0x10', '3.1', '1.40']) {
     it(`refuses the object identifier '${dotted}'`, () => {
-      expect(() => der.objectIdentifier(dotted)).toThrow(RangeError)
+      assert.throws(() => der.objectIdentifier(dotted), RangeError)
     })
   }
 
   it('refuses a context tag number past the single-octet form', () => {
-    expect(() => der.context(31)).toThrow(RangeError)
+    assert.throws(() => der.context(31), RangeError)
   })
 })

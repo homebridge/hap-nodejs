@@ -1,7 +1,6 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { describe, it } from 'node:test'
-
-import { expect, vi } from 'vitest'
+import { describe, it, mock } from 'node:test'
 
 import { SRTP_MASTER_KEY, SRTP_MASTER_SALT } from '../../../test-utils/cameraFixtures.js'
 import { ReferenceSRTP } from '../../../test-utils/ReferenceSRTP.js'
@@ -169,7 +168,7 @@ function expectReplayWalk(read: (index: number) => string | undefined, expected:
 
     const answer = read(index)
 
-    expect({ index, answer }).toEqual({
+    assert.deepEqual({ index, answer }, {
       index,
       answer: admitted
         ? expected(index)
@@ -193,10 +192,10 @@ describe('sRTPContext', () => {
     const reference = new ReferenceSRTP({ masterKey: SRTP_MASTER_KEY, masterSalt: SRTP_MASTER_SALT })
 
     // The reference reproduces the vectors first: every later comparison against it rests on a reference the muxer agrees with.
-    expect(RTP_VECTORS.map(({ rtp }) => reference.protect(Buffer.from(rtp, 'hex')).toString('hex'))).toEqual(RTP_VECTORS.map(({ srtp }) => srtp))
+    assert.deepEqual(RTP_VECTORS.map(({ rtp }) => reference.protect(Buffer.from(rtp, 'hex')).toString('hex')), RTP_VECTORS.map(({ srtp }) => srtp))
 
     for (const { rtp, srtp } of RTP_VECTORS) {
-      expect(protect(context, Buffer.from(rtp, 'hex')).toString('hex')).toBe(srtp)
+      assert.equal(protect(context, Buffer.from(rtp, 'hex')).toString('hex'), srtp)
     }
   })
 
@@ -205,13 +204,13 @@ describe('sRTPContext', () => {
     const reference = new ReferenceSRTP({ masterKey: SRTP_MASTER_KEY, masterSalt: SRTP_MASTER_SALT })
     const report = Buffer.from(RTCP_VECTOR.rtcp, 'hex')
 
-    expect(reference.protectRTCP(report).toString('hex')).toBe(RTCP_VECTOR.srtcp)
-    expect(protectRTCP(context, report).toString('hex')).toBe(RTCP_VECTOR.srtcp)
+    assert.equal(reference.protectRTCP(report).toString('hex'), RTCP_VECTOR.srtcp)
+    assert.equal(protectRTCP(context, report).toString('hex'), RTCP_VECTOR.srtcp)
 
     const second = protectRTCP(context, report)
 
-    expect(second.readUInt32BE(report.length)).toBe(0x80000001)
-    expect(second.toString('hex')).toBe(reference.protectRTCP(report).toString('hex'))
+    assert.equal(second.readUInt32BE(report.length), 0x80000001)
+    assert.equal(second.toString('hex'), reference.protectRTCP(report).toString('hex'))
   })
 
   it('matches the reference across two sequence wraps for CSRCs, a header extension, padding and payloads of every length class', () => {
@@ -220,11 +219,11 @@ describe('sRTPContext', () => {
     const packets = shapedPackets()
 
     for (const packet of packets) {
-      expect(protect(context, packet).toString('hex')).toBe(reference.protect(packet).toString('hex'))
+      assert.equal(protect(context, packet).toString('hex'), reference.protect(packet).toString('hex'))
     }
 
     // The packets step 0x2000 from 0xF000, and the walk crosses the sequence wrap at least twice.
-    expect(packets.length * 0x2000 + 0xF000).toBeGreaterThan(3 * 0x10000)
+    assert.ok((packets.length * 0x2000 + 0xF000) > (3 * 0x10000))
   })
 
   it('matches the reference at ROC 0 for a packet more than 32768 ahead of the highest, the ROC before 0 wrapping to its top, and the reference unprotects both', () => {
@@ -237,8 +236,8 @@ describe('sRTPContext', () => {
       const packet = rtpPacket({ payload: 16, sequence })
       const protectedPacket = protect(context, packet)
 
-      expect(protectedPacket.toString('hex')).toBe(reference.protect(packet).toString('hex'))
-      expect(receiver.unprotect(protectedPacket)?.toString('hex')).toBe(packet.toString('hex'))
+      assert.equal(protectedPacket.toString('hex'), reference.protect(packet).toString('hex'))
+      assert.equal(receiver.unprotect(protectedPacket)?.toString('hex'), packet.toString('hex'))
     }
   })
 
@@ -253,14 +252,14 @@ describe('sRTPContext', () => {
 
       const protectedPacket = protectRTCP(context, packet)
 
-      expect(protectedPacket.readUInt32BE(length)).toBe((0x80000000 | index) >>> 0)
-      expect(protectedPacket.toString('hex')).toBe(reference.protectRTCP(packet).toString('hex'))
+      assert.equal(protectedPacket.readUInt32BE(length), (0x80000000 | index) >>> 0)
+      assert.equal(protectedPacket.toString('hex'), reference.protectRTCP(packet).toString('hex'))
     }
   })
 
   it('refuses a master key that is not 16 octets and a master salt that is not 14 with a type error', () => {
-    expect(() => new SRTPContext(Buffer.alloc(15), SRTP_MASTER_SALT)).toThrow(TypeError)
-    expect(() => new SRTPContext(SRTP_MASTER_KEY, Buffer.alloc(13))).toThrow(TypeError)
+    assert.throws(() => new SRTPContext(Buffer.alloc(15), SRTP_MASTER_SALT), TypeError)
+    assert.throws(() => new SRTPContext(SRTP_MASTER_KEY, Buffer.alloc(13)), TypeError)
   })
 
   it('refuses a short output and a header longer than its packet with a range error', () => {
@@ -269,10 +268,10 @@ describe('sRTPContext', () => {
     const longHeader = rtpPacket({ csrcs: 15, payload: 0, sequence: 2 }).subarray(0, 40)
     const report = Buffer.from(RTCP_VECTOR.rtcp, 'hex')
 
-    expect(() => context.protect(packet, Buffer.alloc(packet.length + 9))).toThrow(RangeError)
-    expect(() => context.protect(longHeader, Buffer.alloc(longHeader.length + 10))).toThrow(RangeError)
-    expect(() => context.protectRTCP(report, Buffer.alloc(report.length + 13))).toThrow(RangeError)
-    expect(() => context.protectRTCP(report.subarray(0, 7), Buffer.alloc(32))).toThrow(RangeError)
+    assert.throws(() => context.protect(packet, Buffer.alloc(packet.length + 9)), RangeError)
+    assert.throws(() => context.protect(longHeader, Buffer.alloc(longHeader.length + 10)), RangeError)
+    assert.throws(() => context.protectRTCP(report, Buffer.alloc(report.length + 13)), RangeError)
+    assert.throws(() => context.protectRTCP(report.subarray(0, 7), Buffer.alloc(32)), RangeError)
   })
 
   it('refuses a packet longer than 1500 octets, protects one of 1500 as the reference does, and a feed packet after them', () => {
@@ -295,22 +294,22 @@ describe('sRTPContext', () => {
       return packet
     }
 
-    expect(() => protect(context, rtpPacket({ payload: 1505 - 12, sequence: 1 }))).toThrow(RangeError)
-    expect(() => protectRTCP(context, rtcpPacket(1505))).toThrow(RangeError)
-    expect(unprotectRTCP(receiver, new ReferenceSRTP({ masterKey: SRTP_MASTER_KEY, masterSalt: SRTP_MASTER_SALT }).protectRTCP(rtcpPacket(1505)))).toBeUndefined()
+    assert.throws(() => protect(context, rtpPacket({ payload: 1505 - 12, sequence: 1 })), RangeError)
+    assert.throws(() => protectRTCP(context, rtcpPacket(1505)), RangeError)
+    assert.equal(unprotectRTCP(receiver, new ReferenceSRTP({ masterKey: SRTP_MASTER_KEY, masterSalt: SRTP_MASTER_SALT }).protectRTCP(rtcpPacket(1505))), undefined)
 
     // At the bound each message, the packet and its ROC or SRTCP index after it, fills the 1504 octets the tag work buffer holds.
     const rtp = rtpPacket({ payload: 1500 - 12, sequence: 2 })
     const rtcp = rtcpPacket(1500)
     const srtcp = protectRTCP(context, rtcp)
 
-    expect(protect(context, rtp)).toEqual(reference.protect(rtp))
-    expect(srtcp).toEqual(reference.protectRTCP(rtcp))
-    expect(unprotectRTCP(receiver, srtcp)).toBe(rtcp.toString('hex'))
+    assert.deepEqual(protect(context, rtp), reference.protect(rtp))
+    assert.deepEqual(srtcp, reference.protectRTCP(rtcp))
+    assert.equal(unprotectRTCP(receiver, srtcp), rtcp.toString('hex'))
 
     const feed = rtpPacket({ payload: 1378 - 12, sequence: 3 })
 
-    expect(protect(context, feed)).toEqual(reference.protect(feed))
+    assert.deepEqual(protect(context, feed), reference.protect(feed))
   })
 
   it('zeroes its keys, salts and work buffers at disposal, after which protect and protectRTCP throw', () => {
@@ -333,14 +332,14 @@ describe('sRTPContext', () => {
       held.roc,
     ]
 
-    expect(buffers.every(buffer => buffer.some(octet => octet !== 0))).toBe(true)
+    assert.equal(buffers.every(buffer => buffer.some(octet => octet !== 0)), true)
 
     context[Symbol.dispose]()
     context[Symbol.dispose]()
 
-    expect(buffers.every(buffer => buffer.every(octet => octet === 0))).toBe(true)
-    expect(() => protect(context, rtpPacket({ payload: 1, sequence: 2 }))).toThrow(ReferenceError)
-    expect(() => protectRTCP(context, Buffer.from(RTCP_VECTOR.rtcp, 'hex'))).toThrow(ReferenceError)
+    assert.equal(buffers.every(buffer => buffer.every(octet => octet === 0)), true)
+    assert.throws(() => protect(context, rtpPacket({ payload: 1, sequence: 2 })), ReferenceError)
+    assert.throws(() => protectRTCP(context, Buffer.from(RTCP_VECTOR.rtcp, 'hex')), ReferenceError)
   })
 
   it('unprotects the muxer\'s sender report, a compound and an unencrypted packet back to the packets protected', () => {
@@ -350,17 +349,17 @@ describe('sRTPContext', () => {
     const receiver = new SRTPContext(SRTP_MASTER_KEY, SRTP_MASTER_SALT)
     const compound = RECEIVER_REPORT + SOURCE_DESCRIPTION
 
-    expect(unprotectRTCP(muxerReceiver, Buffer.from(RTCP_VECTOR.srtcp, 'hex'))).toBe(RTCP_VECTOR.rtcp)
-    expect(unprotectRTCP(receiver, protectRTCP(sender, Buffer.from(compound, 'hex')))).toBe(compound)
+    assert.equal(unprotectRTCP(muxerReceiver, Buffer.from(RTCP_VECTOR.srtcp, 'hex')), RTCP_VECTOR.rtcp)
+    assert.equal(unprotectRTCP(receiver, protectRTCP(sender, Buffer.from(compound, 'hex'))), compound)
 
     // The reference's third packet carries its E flag clear, which means its payload travels unencrypted and the receiver copies it under the tag.
     reference.protectRTCP(Buffer.from(compound, 'hex'))
     reference.protectRTCP(Buffer.from(compound, 'hex'))
     const clear = reference.protectRTCP(Buffer.from(compound, 'hex'), false)
 
-    expect(clear.readUInt32BE(compound.length / 2)).toBe(2)
-    expect(clear.subarray(8, compound.length / 2).toString('hex')).toBe(compound.slice(16))
-    expect(unprotectRTCP(receiver, clear)).toBe(compound)
+    assert.equal(clear.readUInt32BE(compound.length / 2), 2)
+    assert.equal(clear.subarray(8, compound.length / 2).toString('hex'), compound.slice(16))
+    assert.equal(unprotectRTCP(receiver, clear), compound)
   })
 
   it('refuses an SRTCP packet whose tag or payload was altered, or one too short for its trailer, and advances nothing', () => {
@@ -372,11 +371,11 @@ describe('sRTPContext', () => {
       const altered = Buffer.from(packet)
       altered[octet] ^= 0x01
 
-      expect(unprotectRTCP(receiver, altered)).toBeUndefined()
+      assert.equal(unprotectRTCP(receiver, altered), undefined)
     }
 
-    expect(unprotectRTCP(receiver, packet.subarray(0, 21))).toBeUndefined()
-    expect(unprotectRTCP(receiver, packet)).toBe(RECEIVER_REPORT + SOURCE_DESCRIPTION)
+    assert.equal(unprotectRTCP(receiver, packet.subarray(0, 21)), undefined)
+    assert.equal(unprotectRTCP(receiver, packet), RECEIVER_REPORT + SOURCE_DESCRIPTION)
   })
 
   it('refuses a replayed index and one 64 behind the highest accepted, and admits every other index as a set of the indexes seen would', () => {
@@ -384,12 +383,12 @@ describe('sRTPContext', () => {
     const receiver = new SRTPContext(SRTP_MASTER_KEY, SRTP_MASTER_SALT)
     const packets = Array.from({ length: 200 }, () => protectRTCP(sender, Buffer.from(RECEIVER_REPORT, 'hex')))
 
-    expect(unprotectRTCP(receiver, packets[0])).toBe(RECEIVER_REPORT)
-    expect(unprotectRTCP(receiver, packets[0])).toBeUndefined()
-    expect(unprotectRTCP(receiver, packets[64])).toBe(RECEIVER_REPORT)
-    expect(unprotectRTCP(receiver, packets[0])).toBeUndefined()
-    expect(unprotectRTCP(receiver, packets[1])).toBe(RECEIVER_REPORT)
-    expect(unprotectRTCP(receiver, packets[1])).toBeUndefined()
+    assert.equal(unprotectRTCP(receiver, packets[0]), RECEIVER_REPORT)
+    assert.equal(unprotectRTCP(receiver, packets[0]), undefined)
+    assert.equal(unprotectRTCP(receiver, packets[64]), RECEIVER_REPORT)
+    assert.equal(unprotectRTCP(receiver, packets[0]), undefined)
+    assert.equal(unprotectRTCP(receiver, packets[1]), RECEIVER_REPORT)
+    assert.equal(unprotectRTCP(receiver, packets[1]), undefined)
 
     expectReplayWalk(index => unprotectRTCP(receiver, packets[index]), () => RECEIVER_REPORT)
   })
@@ -407,24 +406,24 @@ describe('sRTPContext', () => {
       'concat',
       'copyBytesFrom',
       'of',
-    ] as const).map(name => vi.spyOn(Buffer, name))
+    ] as const).map(name => mock.method(Buffer, name))
 
     try {
-      expect(receiver.unprotectRTCP(packet, output)).toBe(packet.length - 14)
-      expect(receiver.unprotectRTCP(packet, output)).toBeUndefined()
+      assert.equal(receiver.unprotectRTCP(packet, output), packet.length - 14)
+      assert.equal(receiver.unprotectRTCP(packet, output), undefined)
 
       for (const factory of factories) {
-        expect(factory).not.toHaveBeenCalled()
+        assert.equal(factory.mock.callCount(), 0)
       }
     } finally {
       for (const factory of factories) {
-        factory.mockRestore()
+        factory.mock.restore()
       }
     }
 
     receiver[Symbol.dispose]()
 
-    expect(() => receiver.unprotectRTCP(packet, output)).toThrow(ReferenceError)
+    assert.throws(() => receiver.unprotectRTCP(packet, output), ReferenceError)
   })
 
   it('calls no Buffer factory to protect a packet once constructed', () => {
@@ -440,7 +439,7 @@ describe('sRTPContext', () => {
       'concat',
       'copyBytesFrom',
       'of',
-    ] as const).map(name => vi.spyOn(Buffer, name))
+    ] as const).map(name => mock.method(Buffer, name))
 
     try {
       context.protect(packet, output)
@@ -448,11 +447,11 @@ describe('sRTPContext', () => {
       context.protectRTCP(report, output)
 
       for (const factory of factories) {
-        expect(factory).not.toHaveBeenCalled()
+        assert.equal(factory.mock.callCount(), 0)
       }
     } finally {
       for (const factory of factories) {
-        factory.mockRestore()
+        factory.mock.restore()
       }
     }
   })
@@ -460,8 +459,8 @@ describe('sRTPContext', () => {
   it('unprotects the muxer\'s packets in order through one context back to the packets protected, the fourth at ROC 1', () => {
     const context = new SRTPContext(SRTP_MASTER_KEY, SRTP_MASTER_SALT)
 
-    expect(RTP_VECTORS.map(({ srtp }) => unprotect(context, Buffer.from(srtp, 'hex')))).toEqual(RTP_VECTORS.map(({ rtp }) => rtp))
-    expect(receiveState(context)).toMatchObject({ highestSequence: 0, rolloverCounter: 1 })
+    assert.deepEqual(RTP_VECTORS.map(({ srtp }) => unprotect(context, Buffer.from(srtp, 'hex'))), RTP_VECTORS.map(({ rtp }) => rtp))
+    assert.partialDeepStrictEqual(receiveState(context), { highestSequence: 0, rolloverCounter: 1 })
   })
 
   it('unprotects the reference\'s packets across two sequence wraps for CSRCs, a header extension, padding and payloads of every length class', () => {
@@ -469,10 +468,10 @@ describe('sRTPContext', () => {
     const reference = new ReferenceSRTP({ masterKey: SRTP_MASTER_KEY, masterSalt: SRTP_MASTER_SALT })
 
     for (const packet of shapedPackets()) {
-      expect(unprotect(context, reference.protect(packet))).toBe(packet.toString('hex'))
+      assert.equal(unprotect(context, reference.protect(packet)), packet.toString('hex'))
     }
 
-    expect(receiveState(context).rolloverCounter).toBeGreaterThanOrEqual(2)
+    assert.ok(receiveState(context).rolloverCounter >= 2)
   })
 
   it('refuses a replayed RTP index and one 64 behind the highest accepted, moving nothing, and admits every other index as a set of the indexes seen would', () => {
@@ -482,20 +481,20 @@ describe('sRTPContext', () => {
     const packets = plain.map(packet => protect(sender, packet))
     const expected = (index: number): string => plain[index].toString('hex')
 
-    expect(unprotect(receiver, packets[0])).toBe(expected(0))
+    assert.equal(unprotect(receiver, packets[0]), expected(0))
 
     const first = receiveState(receiver)
 
-    expect(unprotect(receiver, packets[0])).toBeUndefined()
-    expect(receiveState(receiver)).toEqual(first)
-    expect(unprotect(receiver, packets[64])).toBe(expected(64))
+    assert.equal(unprotect(receiver, packets[0]), undefined)
+    assert.deepEqual(receiveState(receiver), first)
+    assert.equal(unprotect(receiver, packets[64]), expected(64))
 
     const ahead = receiveState(receiver)
 
-    expect(unprotect(receiver, packets[0])).toBeUndefined()
-    expect(receiveState(receiver)).toEqual(ahead)
-    expect(unprotect(receiver, packets[1])).toBe(expected(1))
-    expect(unprotect(receiver, packets[1])).toBeUndefined()
+    assert.equal(unprotect(receiver, packets[0]), undefined)
+    assert.deepEqual(receiveState(receiver), ahead)
+    assert.equal(unprotect(receiver, packets[1]), expected(1))
+    assert.equal(unprotect(receiver, packets[1]), undefined)
 
     expectReplayWalk(index => unprotect(receiver, packets[index]), expected)
   })
@@ -508,7 +507,7 @@ describe('sRTPContext', () => {
     const lastPacket = protect(sender, last)
     const wrappedPacket = protect(sender, wrapped)
 
-    expect(unprotect(receiver, lastPacket)).toBe(last.toString('hex'))
+    assert.equal(unprotect(receiver, lastPacket), last.toString('hex'))
 
     const state = receiveState(receiver)
     const refused = [
@@ -527,12 +526,12 @@ describe('sRTPContext', () => {
     ]
 
     for (const packet of refused) {
-      expect(unprotect(receiver, packet)).toBeUndefined()
-      expect(receiveState(receiver)).toEqual(state)
+      assert.equal(unprotect(receiver, packet), undefined)
+      assert.deepEqual(receiveState(receiver), state)
     }
 
-    expect(unprotect(receiver, wrappedPacket)).toBe(wrapped.toString('hex'))
-    expect(receiveState(receiver)).toMatchObject({ highestSequence: 0, rolloverCounter: 1 })
+    assert.equal(unprotect(receiver, wrappedPacket), wrapped.toString('hex'))
+    assert.partialDeepStrictEqual(receiveState(receiver), { highestSequence: 0, rolloverCounter: 1 })
   })
 
   it('refuses an RTP packet longer than 1500 octets whatever its output, unprotects one of 1500, and refuses a short output with a range error', () => {
@@ -544,10 +543,10 @@ describe('sRTPContext', () => {
     const next = reference.protect(rtpPacket({ payload: 16, sequence: 2 }))
     const output = Buffer.alloc(1500)
 
-    expect(receiver.unprotect(long, output)).toBeUndefined()
-    expect(receiver.unprotect(boundPacket, output)).toBe(1500)
-    expect(output).toEqual(bound)
-    expect(() => receiver.unprotect(next, Buffer.alloc(next.length - 11))).toThrow(RangeError)
+    assert.equal(receiver.unprotect(long, output), undefined)
+    assert.equal(receiver.unprotect(boundPacket, output), 1500)
+    assert.deepEqual(output, bound)
+    assert.throws(() => receiver.unprotect(next, Buffer.alloc(next.length - 11)), RangeError)
   })
 
   it('keeps the RTP and SRTCP replay windows apart, admitting index 0 of each once', () => {
@@ -557,11 +556,11 @@ describe('sRTPContext', () => {
     const srtp = protect(sender, rtp)
     const srtcp = protectRTCP(sender, Buffer.from(RECEIVER_REPORT, 'hex'))
 
-    expect(srtcp.readUInt32BE(RECEIVER_REPORT.length / 2)).toBe(0x80000000)
-    expect(unprotect(receiver, srtp)).toBe(rtp.toString('hex'))
-    expect(unprotectRTCP(receiver, srtcp)).toBe(RECEIVER_REPORT)
-    expect(unprotect(receiver, srtp)).toBeUndefined()
-    expect(unprotectRTCP(receiver, srtcp)).toBeUndefined()
+    assert.equal(srtcp.readUInt32BE(RECEIVER_REPORT.length / 2), 0x80000000)
+    assert.equal(unprotect(receiver, srtp), rtp.toString('hex'))
+    assert.equal(unprotectRTCP(receiver, srtcp), RECEIVER_REPORT)
+    assert.equal(unprotect(receiver, srtp), undefined)
+    assert.equal(unprotectRTCP(receiver, srtcp), undefined)
   })
 
   it('calls no Buffer factory to unprotect an RTP packet or to refuse one once constructed, zeroes both replay windows at disposal, and throws after it', () => {
@@ -578,26 +577,26 @@ describe('sRTPContext', () => {
       'concat',
       'copyBytesFrom',
       'of',
-    ] as const).map(name => vi.spyOn(Buffer, name))
+    ] as const).map(name => mock.method(Buffer, name))
 
     try {
-      expect(receiver.unprotect(packet, output)).toBe(packet.length - 10)
-      expect(receiver.unprotect(packet, output)).toBeUndefined()
+      assert.equal(receiver.unprotect(packet, output), packet.length - 10)
+      assert.equal(receiver.unprotect(packet, output), undefined)
 
       for (const factory of factories) {
-        expect(factory).not.toHaveBeenCalled()
+        assert.equal(factory.mock.callCount(), 0)
       }
     } finally {
       for (const factory of factories) {
-        factory.mockRestore()
+        factory.mock.restore()
       }
     }
 
-    expect(unprotectRTCP(receiver, report)).toBe(RECEIVER_REPORT)
+    assert.equal(unprotectRTCP(receiver, report), RECEIVER_REPORT)
 
     const { rtpWindow, rtcpWindow } = receiveState(receiver)
 
-    expect([rtpWindow, rtcpWindow].every(window => window.highest !== undefined && window.words.some(word => word !== 0))).toBe(true)
+    assert.equal([rtpWindow, rtcpWindow].every(window => window.highest !== undefined && window.words.some(word => word !== 0)), true)
 
     receiver[Symbol.dispose]()
 
@@ -607,11 +606,10 @@ describe('sRTPContext', () => {
       words: [0, 0],
     }
 
-    expect(receiveState(receiver)).toMatchObject({
-      rtpWindow: zeroed,
-      rtcpWindow: zeroed,
-    })
-    expect(() => receiver.unprotect(packet, output)).toThrow(ReferenceError)
+    const state = receiveState(receiver)
+
+    assert.deepEqual([state.rtpWindow, state.rtcpWindow], [zeroed, zeroed])
+    assert.throws(() => receiver.unprotect(packet, output), ReferenceError)
   })
 
   it('unprotects a packet in its own buffer to the reference\'s plain packet with its tag behind it, and refuses a tampered one with its octets as they arrived', () => {
@@ -624,10 +622,10 @@ describe('sRTPContext', () => {
     tampered[40] ^= 0x01
     const arrived = Buffer.from(tampered)
 
-    expect(receiver.unprotect(packet, packet)).toBe(plain.length)
-    expect(packet.subarray(0, plain.length)).toEqual(plain)
-    expect(packet.subarray(plain.length)).toEqual(tag)
-    expect(receiver.unprotect(tampered, tampered)).toBeUndefined()
-    expect(tampered).toEqual(arrived)
+    assert.equal(receiver.unprotect(packet, packet), plain.length)
+    assert.deepEqual(packet.subarray(0, plain.length), plain)
+    assert.deepEqual(packet.subarray(plain.length), tag)
+    assert.equal(receiver.unprotect(tampered, tampered), undefined)
+    assert.deepEqual(tampered, arrived)
   })
 })

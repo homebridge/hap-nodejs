@@ -1,6 +1,5 @@
+import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { hvc1SampleEntry, initializationSegment, mp4aSampleEntry } from '../../../test-utils/mp4Fixtures.js'
 import { CameraVideoQuality } from '../capabilities/streamTiers.js'
@@ -66,20 +65,20 @@ function sound(channels?: number): { average: number, channels?: number, codecs:
 
 describe('clipPackaging', () => {
   it('names the tracks a clip sends: each video track by its tier\'s quality, highest, high, mid and low, and its audio track audio1', () => {
-    expect(ClipTrack).toEqual({
+    assert.deepEqual(ClipTrack, {
       audio: 'audio1',
       high: 'high',
       highest: 'highest',
       low: 'low',
       mid: 'mid',
     })
-    expect(VIDEO_TRACK_OF_QUALITY).toEqual({
+    assert.deepEqual(VIDEO_TRACK_OF_QUALITY, {
       [CameraVideoQuality.HIGHEST]: 'highest',
       [CameraVideoQuality.HIGH]: 'high',
       [CameraVideoQuality.MEDIUM]: 'mid',
       [CameraVideoQuality.LOW]: 'low',
     })
-    expect(Object.isFrozen(VIDEO_TRACK_OF_QUALITY)).toBe(true)
+    assert.equal(Object.isFrozen(VIDEO_TRACK_OF_QUALITY), true)
   })
 
   it('writes the multivariant playlist of a clip with sound: the media line of its audio track in the audio group without the attribute Apple\'s line '
@@ -100,34 +99,32 @@ describe('clipPackaging', () => {
       '',
     ]
 
-    expect(multivariantPlaylist({
+    assert.equal(multivariantPlaylist({
       audio: sound(1),
       keyAttributes: KEY,
       sealedStart: SEALED_START,
       video,
-    })).toBe([
+    }), [
       ...MULTIVARIANT_HEADER,
       '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",URI="audio1/index.m3u8"',
       ...stream,
     ].join('\n'))
-    expect(multivariantPlaylist({
+    assert.equal(multivariantPlaylist({
       audio: sound(),
       keyAttributes: KEY,
       sealedStart: SEALED_START,
       video,
-    })).toBe([
+    }), [
       ...MULTIVARIANT_HEADER,
       '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,URI="audio1/index.m3u8"',
       ...stream,
     ].join('\n'))
-    expect(multivariantPlaylist({
+    assert.ok(multivariantPlaylist({
       audio: sound(2),
       keyAttributes: KEY,
       sealedStart: SEALED_START,
       video,
-    })).toContain(
-      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="2",URI="audio1/index.m3u8"\n',
-    )
+    }).includes('#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="2",URI="audio1/index.m3u8"\n'))
   })
 
   it('writes the multivariant playlist of a clip without sound with its session key line and its date line after it, naming its video track with its bit '
@@ -159,13 +156,13 @@ describe('clipPackaging', () => {
       }),
     ]
 
-    expect(named).toBe([
+    assert.equal(named, [
       ...MULTIVARIANT_HEADER,
       '#EXT-X-STREAM-INF:BANDWIDTH=450000,AVERAGE-BANDWIDTH=400000,RESOLUTION=1920x1080,CODECS="avc1.4d0028,mp4a.40.2"',
       'high/index.m3u8',
       '',
     ].join('\n'))
-    expect(partial).toBe([
+    assert.equal(partial, [
       ...MULTIVARIANT_HEADER,
       '#EXT-X-STREAM-INF:BANDWIDTH=2,AVERAGE-BANDWIDTH=1',
       'high/index.m3u8',
@@ -173,8 +170,8 @@ describe('clipPackaging', () => {
     ].join('\n'))
 
     for (const playlist of [named, partial]) {
-      expect(playlist).not.toContain('#EXT-X-MEDIA:')
-      expect(playlist).not.toContain('AUDIO=')
+      assert.ok(!playlist.includes('#EXT-X-MEDIA:'))
+      assert.ok(!playlist.includes('AUDIO='))
     }
   })
 
@@ -193,22 +190,22 @@ describe('clipPackaging', () => {
       '',
     ]
 
-    expect(multivariantPlaylist({
+    assert.equal(multivariantPlaylist({
       keyAttributes: KEY,
       sealedStart: SEALED_START,
       sensorUUID: 'd2000002-0000-4000-8000-00000000000a',
       video,
-    })).toBe([
+    }), [
       ...MULTIVARIANT_HEADER.slice(0, -1),
       '#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="D2000002-0000-4000-8000-00000000000A"',
       '',
       ...tracks,
     ].join('\n'))
-    expect(multivariantPlaylist({
+    assert.equal(multivariantPlaylist({
       keyAttributes: KEY,
       sealedStart: SEALED_START,
       video,
-    })).toBe([
+    }), [
       ...MULTIVARIANT_HEADER,
       ...tracks,
     ].join('\n'))
@@ -238,7 +235,7 @@ describe('clipPackaging', () => {
       ],
     })
 
-    expect(playlist.split('\n').slice(MULTIVARIANT_HEADER.length + 1)).toEqual([
+    assert.deepEqual(playlist.split('\n').slice(MULTIVARIANT_HEADER.length + 1), [
       '#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1640000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.90,Opus",AUDIO="aud"',
       'high/index.m3u8',
       '#EXT-X-STREAM-INF:BANDWIDTH=830000,AVERAGE-BANDWIDTH=740000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L93.90",AUDIO="aud"',
@@ -250,7 +247,7 @@ describe('clipPackaging', () => {
   it('writes each track\'s opening media playlist as an event from segment 1001 at version 11 with its key line, and its first map, the track\'s own, '
     + 'after the key line', () => {
     for (const track of Object.values(ClipTrack)) {
-      expect(openingMediaPlaylist({ keyAttributes: KEY, targetDuration: TARGET_DURATION, track })).toBe([
+      assert.equal(openingMediaPlaylist({ keyAttributes: KEY, targetDuration: TARGET_DURATION, track }), [
         ...mediaHeader(track),
         '',
       ].join('\n'))
@@ -260,7 +257,7 @@ describe('clipPackaging', () => {
   it('writes each track\'s closing media playlist listing every segment at six decimals, stating the target it is given whatever its segments last, and '
     + 'its end', () => {
     for (const track of Object.values(ClipTrack)) {
-      expect(closingMediaPlaylist({
+      assert.equal(closingMediaPlaylist({
         keyAttributes: KEY,
         segments: [
           { initialization: 1, seconds: 4 },
@@ -269,7 +266,7 @@ describe('clipPackaging', () => {
         ],
         targetDuration: TARGET_DURATION,
         track,
-      })).toBe([
+      }), [
         ...mediaHeader(track),
         '#EXTINF:4.000000,',
         'segment_1001.m4s',
@@ -285,7 +282,7 @@ describe('clipPackaging', () => {
 
   it('opens a discontinuity in a track\'s playlist with the key line, and after it the track\'s later initialization segment\'s map named by its order', () => {
     for (const track of Object.values(ClipTrack)) {
-      expect(closingMediaPlaylist({
+      assert.equal(closingMediaPlaylist({
         keyAttributes: KEY,
         segments: [
           { initialization: 1, seconds: 4 },
@@ -294,7 +291,7 @@ describe('clipPackaging', () => {
         ],
         targetDuration: TARGET_DURATION,
         track,
-      })).toBe([
+      }), [
         ...mediaHeader(track),
         '#EXTINF:4.000000,',
         'segment_1001.m4s',
@@ -314,7 +311,7 @@ describe('clipPackaging', () => {
   it('lists a gap in a track\'s closing playlist as its EXTINF line, EXT-X-GAP and its name, under its own number in place, first, between two segments, '
     + 'after a segment of the track\'s later initialization segment and first under a later order, a gap under a later order opening that order\'s '
     + 'discontinuity with its key line and map', () => {
-    expect(closingMediaPlaylist({
+    assert.equal(closingMediaPlaylist({
       keyAttributes: KEY,
       segments: [
         { gap: true, initialization: 1, seconds: 3 },
@@ -329,7 +326,7 @@ describe('clipPackaging', () => {
       ],
       targetDuration: TARGET_DURATION,
       track: ClipTrack.mid,
-    })).toBe([
+    }), [
       ...mediaHeader(ClipTrack.mid),
       '#EXTINF:3.000000,',
       '#EXT-X-GAP',
@@ -365,8 +362,8 @@ describe('clipPackaging', () => {
   })
 
   it('names every path under its track\'s folder and every type, a segment\'s duration header at five decimals, and the codecs read from the media', () => {
-    expect(sessionFolder(17n)).toBe('session_17/')
-    expect([
+    assert.equal(sessionFolder(17n), 'session_17/')
+    assert.deepEqual([
       MULTIVARIANT_PLAYLIST,
       mediaPlaylistPath(ClipTrack.high),
       initializationPath(ClipTrack.high, 1),
@@ -379,7 +376,7 @@ describe('clipPackaging', () => {
       initializationPath(ClipTrack.audio, 1),
       initializationPath(ClipTrack.audio, 2),
       segmentPath(ClipTrack.audio, 1001),
-    ]).toEqual([
+    ], [
       'index.m3u8',
       'high/index.m3u8',
       'high/high.init',
@@ -393,19 +390,19 @@ describe('clipPackaging', () => {
       'audio1/audio1_2.init',
       'audio1/segment_1001.m4s',
     ])
-    expect(CONTENT_TYPES).toEqual({ initialization: 'video/mp4', playlist: 'application/vnd.apple.mpegurl', segment: 'video/iso.segment' })
-    expect([
+    assert.deepEqual(CONTENT_TYPES, { initialization: 'video/mp4', playlist: 'application/vnd.apple.mpegurl', segment: 'video/iso.segment' })
+    assert.deepEqual([
       extinfDuration(4),
       extinfDuration(3.9666666),
-    ]).toEqual(['4.00000', '3.96667'])
-    expect(codecsOf([
+    ], ['4.00000', '3.96667'])
+    assert.equal(codecsOf([
       { codec: 'avc1.4d0028', type: 'avc1' },
       { codec: 'mp4a.40.2', type: 'mp4a' },
-    ])).toBe('avc1.4d0028,mp4a.40.2')
-    expect(codecsOf([
+    ]), 'avc1.4d0028,mp4a.40.2')
+    assert.equal(codecsOf([
       { codec: 'avc1.4d0028', type: 'avc1' },
       { type: 'opus' },
-    ])).toBeUndefined()
+    ]), undefined)
   })
 
   it('names an HEVC track\'s codecs in the multivariant playlist as its initialization segment\'s sample entries read', () => {
@@ -424,7 +421,7 @@ describe('clipPackaging', () => {
       },
     ), Date.parse('2026-11-12T00:00:00.000Z'))
 
-    expect(multivariantPlaylist({
+    assert.ok(multivariantPlaylist({
       keyAttributes: KEY,
       sealedStart: SEALED_START,
       video: [
@@ -435,13 +432,13 @@ describe('clipPackaging', () => {
           track: ClipTrack.high,
         },
       ],
-    })).toContain('#EXT-X-STREAM-INF:BANDWIDTH=450000,AVERAGE-BANDWIDTH=400000,CODECS="hvc1.1.6.L120.90,mp4a.40.2"\n')
+    }).includes('#EXT-X-STREAM-INF:BANDWIDTH=450000,AVERAGE-BANDWIDTH=400000,CODECS="hvc1.1.6.L120.90,mp4a.40.2"\n'))
   })
 
   it('leaves the codecs out when a track holds no sample entry beside one with a codec', () => {
-    expect(codecsOf([
+    assert.equal(codecsOf([
       undefined,
       { codec: 'mp4a.40.2', type: 'mp4a' },
-    ])).toBeUndefined()
+    ]), undefined)
   })
 })

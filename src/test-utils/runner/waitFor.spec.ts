@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { performance } from 'node:perf_hooks'
 import { describe, it } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
 import { fakeTime } from '../clock/fakeTime.js'
 import { afterRow } from './afterRow.js'
@@ -44,7 +45,9 @@ describe('waitFor()', () => {
   })
 
   it('fails at the timeout where the check never settles', async () => {
-    await assert.rejects(waitFor(() => new Promise(() => undefined), { timeout: 20 }), new Error('The check had not settled after 20 milliseconds.'))
+    await assert.rejects(waitFor(() => new Promise(() => undefined), { timeout: 20 }), (reason: unknown) => isDeepStrictEqual(reason, new Error(
+      'The check had not settled after 20 milliseconds.',
+    )))
   })
 
   it('waits a second by default, with 50 milliseconds from one read to the next', async () => {
@@ -70,6 +73,6 @@ describe('waitFor()', () => {
     afterRow(() => fakeTime.uninstall())
 
     assert.equal(await waitFor(holdingFrom(3), { interval: 1 }), 3)
-    await assert.rejects(waitFor(holdingFrom(Infinity), { interval: 1, timeout: 20 }), /came too early/)
+    await assert.rejects(waitFor(holdingFrom(Infinity), { interval: 1, timeout: 20 }), { message: /came too early/ })
   })
 })

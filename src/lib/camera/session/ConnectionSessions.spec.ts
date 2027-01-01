@@ -3,10 +3,11 @@ import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { DebugWriter } from '../diagnostics/CameraReporter.js'
 import type { SessionBinding, TableSession } from './ConnectionSessions.js'
 
-import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { describe, it, mock } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../../test-utils/callArguments.js'
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { deferred, settle } from '../../../test-utils/settle.js'
 import { Characteristic, Formats, Perms } from '../../Characteristic.js'
@@ -88,14 +89,14 @@ describe('connectionSessions', () => {
     sessions.add(b)
     const identifiers = sessions.identifiers()
 
-    expect(sessions.size).toBe(2)
-    expect(sessions.get('a')).toBe(a)
-    expect(sessions.get('c')).toBeUndefined()
-    expect(sessions.remove('a')).toBe(a)
-    expect(sessions.remove('a')).toBeUndefined()
-    expect(sessions.size).toBe(1)
-    expect(sessions.identifiers()).toEqual(['b'])
-    expect(identifiers).toEqual(['a', 'b'])
+    assert.equal(sessions.size, 2)
+    assert.equal(sessions.get('a'), a)
+    assert.equal(sessions.get('c'), undefined)
+    assert.equal(sessions.remove('a'), a)
+    assert.equal(sessions.remove('a'), undefined)
+    assert.equal(sessions.size, 1)
+    assert.deepEqual(sessions.identifiers(), ['b'])
+    assert.deepEqual(identifiers, ['a', 'b'])
   })
 
   it('holds one close listener and one listener slot per connection until its last session leaves', () => {
@@ -106,29 +107,29 @@ describe('connectionSessions', () => {
     sessions.add(session('a', connection))
     sessions.add(session('b', connection))
 
-    expect(connection.listenerCount('closed')).toBe(1)
-    expect(connection.getMaxListeners()).toBe(limit + 1)
+    assert.equal(connection.listenerCount('closed'), 1)
+    assert.equal(connection.getMaxListeners(), limit + 1)
 
     sessions.remove('a')
 
-    expect(connection.listenerCount('closed')).toBe(1)
-    expect(connection.getMaxListeners()).toBe(limit + 1)
+    assert.equal(connection.listenerCount('closed'), 1)
+    assert.equal(connection.getMaxListeners(), limit + 1)
 
     sessions.remove('b')
 
-    expect(connection.listenerCount('closed')).toBe(0)
-    expect(connection.getMaxListeners()).toBe(limit)
+    assert.equal(connection.listenerCount('closed'), 0)
+    assert.equal(connection.getMaxListeners(), limit)
   })
 
   it('hands each session of a closing connection and none of another to a callback that removes it', () => {
-    const closed = vi.fn<(sessionIdentifier: string, session: TableSession) => void>()
+    const closed = mock.fn<(sessionIdentifier: string, session: TableSession) => void>()
     const { sessions } = table()
     const closing = buildEmitterConnection()
     const other = buildEmitterConnection()
     const a1 = session('a1', closing, closed)
     const a2 = session('a2', closing, closed)
 
-    closed.mockImplementation((sessionIdentifier) => {
+    closed.mock.mockImplementation((sessionIdentifier) => {
       sessions.remove(sessionIdentifier)
     })
     sessions.add(a1)
@@ -136,22 +137,26 @@ describe('connectionSessions', () => {
     sessions.add(session('b1', other, closed))
     closing.emit('closed')
 
-    expect(closed.mock.calls).toEqual([
-      ['a1', a1],
-      ['a2', a2],
+    assert.deepEqual(callArguments(closed).map(([sessionIdentifier, each, ...rest]) => [
+      sessionIdentifier,
+      [a1, a2].indexOf(each),
+      ...rest,
+    ]), [
+      ['a1', 0],
+      ['a2', 1],
     ])
-    expect(sessions.identifiers()).toEqual(['b1'])
-    expect(closing.listenerCount('closed')).toBe(0)
-    expect(other.listenerCount('closed')).toBe(1)
+    assert.deepEqual(sessions.identifiers(), ['b1'])
+    assert.equal(closing.listenerCount('closed'), 0)
+    assert.equal(other.listenerCount('closed'), 1)
   })
 
   it('skips a session of a closing connection that an earlier callback removed', () => {
-    const closed = vi.fn<(sessionIdentifier: string, session: TableSession) => void>()
+    const closed = mock.fn<(sessionIdentifier: string, session: TableSession) => void>()
     const { sessions } = table()
     const connection = buildEmitterConnection()
     const a1 = session('a1', connection, closed)
 
-    closed.mockImplementation(() => {
+    closed.mock.mockImplementation(() => {
       for (const sessionIdentifier of sessions.identifiers()) {
         sessions.remove(sessionIdentifier)
       }
@@ -160,8 +165,10 @@ describe('connectionSessions', () => {
     sessions.add(session('a2', connection, closed))
     connection.emit('closed')
 
-    expect(closed).toHaveBeenCalledExactlyOnceWith('a1', a1)
-    expect(sessions.size).toBe(0)
+    assert.deepEqual(callArguments(closed).map(([sessionIdentifier, each, ...rest]) => [sessionIdentifier, each === a1, ...rest]), [
+      ['a1', true],
+    ])
+    assert.equal(sessions.size, 0)
   })
 
   it('refuses a second session under a registered identifier and leaves the table as it was', () => {
@@ -173,11 +180,11 @@ describe('connectionSessions', () => {
     const refusal = new Error('The session identifier a is registered already, and the table refuses a second session under it.')
     sessions.add(a)
 
-    expect(() => sessions.add(session('a', second))).toThrow(refusal)
-    expect(sessions.get('a')).toBe(a)
-    expect(sessions.identifiers()).toEqual(['a'])
-    expect(first.listenerCount('closed')).toBe(1)
-    expect(second.listenerCount('closed')).toBe(0)
+    assert.throws(() => sessions.add(session('a', second)), (thrown: unknown) => isDeepStrictEqual(thrown, refusal))
+    assert.equal(sessions.get('a'), a)
+    assert.deepEqual(sessions.identifiers(), ['a'])
+    assert.equal(first.listenerCount('closed'), 1)
+    assert.equal(second.listenerCount('closed'), 0)
   })
 
   it('serves a connection that is alive until the table is marked destroyed, and never a connection that closed', () => {
@@ -187,12 +194,12 @@ describe('connectionSessions', () => {
 
     closed.emit('closed')
 
-    expect(sessions.serves(connection)).toBe(true)
-    expect(sessions.serves(closed)).toBe(false)
+    assert.equal(sessions.serves(connection), true)
+    assert.equal(sessions.serves(closed), false)
 
     sessions.markDestroyed()
 
-    expect(sessions.serves(connection)).toBe(false)
+    assert.equal(sessions.serves(connection), false)
   })
 
   // An unpaired opener is one a server in insecure mode lets through: alive, and never authenticated.
@@ -209,22 +216,22 @@ describe('connectionSessions', () => {
 
       sessions.add(a)
 
-      expect(sessions.serves(opener)).toBe(true)
-      expect(sessions.liveSession('a', opener)).toBe(a)
-      expect(sessions.liveSession('a', other)).toBeUndefined()
-      expect(sessions.liveSession('b', opener)).toBeUndefined()
+      assert.equal(sessions.serves(opener), true)
+      assert.equal(sessions.liveSession('a', opener), a)
+      assert.equal(sessions.liveSession('a', other), undefined)
+      assert.equal(sessions.liveSession('b', opener), undefined)
 
-      const alive = vi.spyOn(opener, 'isAlive').mockReturnValue(false)
+      const alive = mock.method(opener, 'isAlive', () => false)
 
-      expect(sessions.serves(opener)).toBe(false)
-      expect(sessions.liveSession('a', opener)).toBeUndefined()
+      assert.equal(sessions.serves(opener), false)
+      assert.equal(sessions.liveSession('a', opener), undefined)
 
-      alive.mockRestore()
+      alive.mock.restore()
       sessions.markDestroyed()
 
-      expect(sessions.serves(opener)).toBe(false)
-      expect(sessions.liveSession('a', opener)).toBeUndefined()
-      expect(sessions.get('a')).toBe(a)
+      assert.equal(sessions.serves(opener), false)
+      assert.equal(sessions.liveSession('a', opener), undefined)
+      assert.equal(sessions.get('a'), a)
     })
   }
 
@@ -238,17 +245,17 @@ describe('connectionSessions', () => {
     await controlPoint.handleSetRequest(ANSWER, opener)
     await controlPoint.handleSetRequest(OTHER_ANSWER, other)
 
-    expect(sessions.holds(a)).toBe(true)
-    expect(sessions.beginDisposal(a)).toBe(true)
-    expect(sessions.holds(a)).toBe(false)
-    await expect(controlPoint.handleGetRequest(opener)).resolves.toBe('')
-    await expect(controlPoint.handleGetRequest(other)).resolves.toBe(OTHER_ANSWER)
+    assert.equal(sessions.holds(a), true)
+    assert.equal(sessions.beginDisposal(a), true)
+    assert.equal(sessions.holds(a), false)
+    assert.equal(await controlPoint.handleGetRequest(opener), '')
+    assert.equal(await controlPoint.handleGetRequest(other), OTHER_ANSWER)
 
     await controlPoint.handleSetRequest(ANSWER, opener)
 
-    expect(sessions.beginDisposal(a)).toBe(false)
-    await expect(controlPoint.handleGetRequest(opener)).resolves.toBe(ANSWER)
-    await expect(controlPoint.handleGetRequest(other)).resolves.toBe(OTHER_ANSWER)
+    assert.equal(sessions.beginDisposal(a), false)
+    assert.equal(await controlPoint.handleGetRequest(opener), ANSWER)
+    assert.equal(await controlPoint.handleGetRequest(other), OTHER_ANSWER)
   })
 
   it('leaves a later session under the same identifier registered when a replaced session\'s disposal opens again', async () => {
@@ -259,20 +266,20 @@ describe('connectionSessions', () => {
 
     sessions.add(replaced)
 
-    expect(sessions.beginDisposal(replaced)).toBe(true)
+    assert.equal(sessions.beginDisposal(replaced), true)
 
     sessions.add(successor)
     await controlPoint.handleSetRequest(ANSWER, connection)
 
-    expect(sessions.beginDisposal(replaced)).toBe(false)
-    expect(sessions.get('a')).toBe(successor)
-    expect(sessions.holds(successor)).toBe(true)
-    await expect(controlPoint.handleGetRequest(connection)).resolves.toBe(ANSWER)
+    assert.equal(sessions.beginDisposal(replaced), false)
+    assert.equal(sessions.get('a'), successor)
+    assert.equal(sessions.holds(successor), true)
+    assert.equal(await controlPoint.handleGetRequest(connection), ANSWER)
   })
 
   it('exits each session of a closing connection through the exit, its reason in the line, and none of another connection\'s', () => {
     const { exits, sessions } = table()
-    const disposed = vi.fn<(sessionIdentifier: string) => void>()
+    const disposed = mock.fn<(sessionIdentifier: string) => void>()
     const close = (sessionIdentifier: string, fixture: TableSession): void => {
       if (sessions.beginDisposal(fixture)) {
         disposed(sessionIdentifier)
@@ -286,17 +293,17 @@ describe('connectionSessions', () => {
     sessions.add(session('b1', other, close))
     closing.emit('closed')
 
-    expect(exits).toEqual([
+    assert.deepEqual(exits, [
       exitEvent('a1', closing.remoteAddress, 'its connection closed'),
       exitEvent('a2', closing.remoteAddress, 'its connection closed'),
     ])
-    expect(disposed.mock.calls).toEqual([
+    assert.deepEqual(callArguments(disposed), [
       ['a1'],
       ['a2'],
     ])
-    expect(sessions.identifiers()).toEqual(['b1'])
-    expect(closing.listenerCount('closed')).toBe(0)
-    expect(other.listenerCount('closed')).toBe(1)
+    assert.deepEqual(sessions.identifiers(), ['b1'])
+    assert.equal(closing.listenerCount('closed'), 0)
+    assert.equal(other.listenerCount('closed'), 1)
   })
 
   it('resolves an end only once the session\'s whole disposal has, its promise pending after a settle while the disposal is held', async () => {
@@ -315,13 +322,13 @@ describe('connectionSessions', () => {
     })
     await settle()
 
-    expect(sessions.size).toBe(0)
-    expect(resolved).toEqual([])
+    assert.equal(sessions.size, 0)
+    assert.deepEqual(resolved, [])
 
     held.resolve()
     await ending
 
-    expect(resolved).toEqual(['end'])
+    assert.deepEqual(resolved, ['end'])
   })
 
   it('prints the exit\'s debug line on a second exit of a session the table has already removed', async () => {
@@ -333,8 +340,8 @@ describe('connectionSessions', () => {
     await sessions.exit(a, 'its controller ended it')
     await sessions.exit(a, 'its connection closed')
 
-    expect(sessions.holds(a)).toBe(false)
-    expect(exits).toEqual([
+    assert.equal(sessions.holds(a), false)
+    assert.deepEqual(exits, [
       exitEvent('a', connection.remoteAddress, 'its controller ended it'),
       exitEvent('a', connection.remoteAddress, 'its connection closed'),
     ])
@@ -348,20 +355,31 @@ describe('connectionSessions', () => {
     connection.on('closed', () => void sessions.exit(a, 'its owner ended it'))
     sessions.add(a)
 
-    expect(() => connection.emit('closed')).not.toThrow()
-    expect(exits).toEqual([
+    assert.doesNotThrow(() => connection.emit('closed'))
+    assert.deepEqual(exits, [
       exitEvent('a', connection.remoteAddress, 'its owner ended it'),
     ])
-    expect(sessions.size).toBe(0)
-    expect(connection.listenerCount('closed')).toBe(1)
+    assert.equal(sessions.size, 0)
+    assert.equal(connection.listenerCount('closed'), 1)
   })
 
   it('releases every answer, a connection\'s without a session among them, before any exit starts, and starts every exit before the first resolves', async () => {
     const { controlPoint, exits, sessions } = table()
-    const release = vi.spyOn(controlPoint, 'releaseTransientAnswers')
+    const order: string[] = []
+    const releaseAnswers = controlPoint.releaseTransientAnswers.bind(controlPoint)
+    // The order lists each release that names no connection and each start, as the call begins. A session's own release names its connection and is left out.
+    const release = mock.method(controlPoint, 'releaseTransientAnswers', (connection?: HAPConnection) => {
+      if (!connection) {
+        order.push('release')
+      }
+
+      releaseAnswers(connection)
+    })
     const held = deferred()
-    const started = vi.fn<(sessionIdentifier: string) => void>()
-    const finished = vi.fn<(sessionIdentifier: string) => void>()
+    const started = mock.fn<(sessionIdentifier: string) => void>((sessionIdentifier) => {
+      order.push(`start ${sessionIdentifier}`)
+    })
+    const finished = mock.fn<(sessionIdentifier: string) => void>()
     const dispose = async (sessionIdentifier: string, fixture: TableSession): Promise<void> => {
       started(sessionIdentifier)
 
@@ -380,32 +398,32 @@ describe('connectionSessions', () => {
 
     const ending = sessions.endAll('its owner ended it')
 
-    expect(release.mock.calls[0]).toEqual([undefined])
-    expect(release.mock.invocationCallOrder[0]).toBeLessThan(started.mock.invocationCallOrder[0])
-    expect(started.mock.calls).toEqual([
+    assert.deepEqual(release.mock.calls[0].arguments, [undefined])
+    assert.deepEqual(order, ['release', 'start a', 'start b'])
+    assert.deepEqual(callArguments(started), [
       ['a'],
       ['b'],
     ])
-    expect(finished).not.toHaveBeenCalled()
-    await expect(controlPoint.handleGetRequest(idle)).resolves.toBe('')
+    assert.equal(finished.mock.callCount(), 0)
+    assert.equal(await controlPoint.handleGetRequest(idle), '')
 
     held.resolve()
     await ending
 
-    expect(finished.mock.calls).toEqual([
+    assert.deepEqual(callArguments(finished), [
       ['a'],
       ['b'],
     ])
-    expect(exits).toEqual([
+    assert.deepEqual(exits, [
       exitEvent('a', first.remoteAddress, 'its owner ended it'),
       exitEvent('b', second.remoteAddress, 'its owner ended it'),
     ])
-    expect(sessions.size).toBe(0)
+    assert.equal(sessions.size, 0)
   })
 
   it('gives its opener no listener and no slot for a session bound to its identifier, and exits at that opener\'s close the session bound to it alone',
     () => {
-      const closed = vi.fn<(sessionIdentifier: string, session: TableSession) => void>()
+      const closed = mock.fn<(sessionIdentifier: string, session: TableSession) => void>()
       const { sessions } = table()
       const opener = buildEmitterConnection('IPv6', { paired: false })
       const other = buildEmitterConnection('IPv6', { paired: false })
@@ -418,33 +436,33 @@ describe('connectionSessions', () => {
         connection.getMaxListeners() - limit,
       ]
 
-      closed.mockImplementation((sessionIdentifier) => {
+      closed.mock.mockImplementation((sessionIdentifier) => {
         sessions.remove(sessionIdentifier)
       })
       sessions.add(viewed)
 
-      expect(hold(opener)).toEqual([0, 0])
+      assert.deepEqual(hold(opener), [0, 0])
 
       sessions.add(bound)
 
-      expect(hold(opener)).toEqual([1, 1])
+      assert.deepEqual(hold(opener), [1, 1])
 
       opener.emit('closed')
 
-      expect(closed.mock.calls).toEqual([
-        ['b', bound],
+      assert.deepEqual(callArguments(closed).map(([sessionIdentifier, each, ...rest]) => [sessionIdentifier, each === bound, ...rest]), [
+        ['b', true],
       ])
-      expect(sessions.holds(viewed)).toBe(true)
-      expect(hold(opener)).toEqual([0, 0])
-      expect(sessions.remove('a')).toBe(viewed)
-      expect(hold(opener)).toEqual([0, 0])
+      assert.equal(sessions.holds(viewed), true)
+      assert.deepEqual(hold(opener), [0, 0])
+      assert.equal(sessions.remove('a'), viewed)
+      assert.deepEqual(hold(opener), [0, 0])
 
       // Another opener's session bound to it stands while one bound to its identifier comes and goes, its listener and slot untouched.
       sessions.add(session('c', other))
       sessions.add(session('d', other, closed, 'identifier'))
       sessions.remove('d')
 
-      expect(hold(other)).toEqual([1, 1])
+      assert.deepEqual(hold(other), [1, 1])
     })
 
   it('answers a session bound to its identifier to every connection the table serves, its opener before and after it completes Pair Verify and another, '
@@ -456,31 +474,32 @@ describe('connectionSessions', () => {
     const boundOpener = buildEmitterConnection('IPv6', { paired: false })
     const viewed = session('a', opener, undefined, 'identifier')
     const bound = session('b', boundOpener)
-    const answers = (sessionIdentifier: string, connections: readonly HAPConnection[]): (TableSession | undefined)[] => connections.map(connection =>
-      sessions.liveSession(sessionIdentifier, connection))
+    // The session each connection is answered, by the word the row gives it. An object that is no session of the row's own has no word.
+    const answers = (sessionIdentifier: string, connections: readonly HAPConnection[]): string[] => connections.map(connection =>
+      ['none', 'viewed', 'bound'][[undefined, viewed, bound].indexOf(sessions.liveSession(sessionIdentifier, connection))])
 
     sessions.add(viewed)
     sessions.add(bound)
 
-    expect(answers('a', [opener, unpaired, paired])).toEqual([viewed, viewed, viewed])
-    expect(answers('b', [boundOpener, unpaired, paired, opener])).toEqual([bound, undefined, undefined, undefined])
+    assert.deepEqual(answers('a', [opener, unpaired, paired]), ['viewed', 'viewed', 'viewed'])
+    assert.deepEqual(answers('b', [boundOpener, unpaired, paired, opener]), ['bound', 'none', 'none', 'none'])
 
-    vi.spyOn(opener, 'isAuthenticated').mockReturnValue(true)
+    mock.method(opener, 'isAuthenticated', () => true)
 
-    expect(answers('a', [opener, unpaired, paired])).toEqual([viewed, viewed, viewed])
+    assert.deepEqual(answers('a', [opener, unpaired, paired]), ['viewed', 'viewed', 'viewed'])
 
     opener.emit('closed')
 
-    expect(answers('a', [opener, unpaired, paired])).toEqual([undefined, viewed, viewed])
+    assert.deepEqual(answers('a', [opener, unpaired, paired]), ['none', 'viewed', 'viewed'])
 
-    vi.spyOn(unpaired, 'isAlive').mockReturnValue(false)
+    mock.method(unpaired, 'isAlive', () => false)
 
-    expect(answers('a', [unpaired, paired])).toEqual([undefined, viewed])
+    assert.deepEqual(answers('a', [unpaired, paired]), ['none', 'viewed'])
 
     sessions.markDestroyed()
 
-    expect(answers('a', [paired])).toEqual([undefined])
-    expect(answers('b', [boundOpener])).toEqual([undefined])
+    assert.deepEqual(answers('a', [paired]), ['none'])
+    assert.deepEqual(answers('b', [boundOpener]), ['none'])
   })
 
   it('releases no answer at the disposal of a session bound to its identifier, its opener\'s and another connection\'s each held until that connection '
@@ -489,7 +508,7 @@ describe('connectionSessions', () => {
     const opener = buildEmitterConnection('IPv6', { paired: false })
     const other = buildEmitterConnection('IPv6', { paired: false })
     const last = buildEmitterConnection('IPv6', { paired: false })
-    const disposed = vi.fn<(sessionIdentifier: string) => void>()
+    const disposed = mock.fn<(sessionIdentifier: string) => void>()
     const viewed = session('a', opener, undefined, 'identifier')
     const ended = session('b', last, sessionIdentifier => disposed(sessionIdentifier), 'identifier')
 
@@ -497,27 +516,29 @@ describe('connectionSessions', () => {
     await controlPoint.handleSetRequest(ANSWER, opener)
     await controlPoint.handleSetRequest(OTHER_ANSWER, other)
 
-    expect(sessions.beginDisposal(viewed)).toBe(true)
-    expect(sessions.beginDisposal(viewed)).toBe(false)
-    await expect(controlPoint.handleGetRequest(opener)).resolves.toBe(ANSWER)
-    await expect(controlPoint.handleGetRequest(other)).resolves.toBe(OTHER_ANSWER)
+    assert.equal(sessions.beginDisposal(viewed), true)
+    assert.equal(sessions.beginDisposal(viewed), false)
+    assert.equal(await controlPoint.handleGetRequest(opener), ANSWER)
+    assert.equal(await controlPoint.handleGetRequest(other), OTHER_ANSWER)
 
     other.emit('closed')
 
-    await expect(controlPoint.handleGetRequest(other)).resolves.toBe('')
-    await expect(controlPoint.handleGetRequest(opener)).resolves.toBe(ANSWER)
+    assert.equal(await controlPoint.handleGetRequest(other), '')
+    assert.equal(await controlPoint.handleGetRequest(opener), ANSWER)
 
     opener.emit('closed')
 
-    await expect(controlPoint.handleGetRequest(opener)).resolves.toBe('')
+    assert.equal(await controlPoint.handleGetRequest(opener), '')
 
     sessions.add(ended)
     await controlPoint.handleSetRequest(ANSWER, last)
 
     const ending = sessions.endAll('its owner ended it')
 
-    await expect(controlPoint.handleGetRequest(last)).resolves.toBe('')
-    expect(disposed).toHaveBeenCalledExactlyOnceWith('b')
+    assert.equal(await controlPoint.handleGetRequest(last), '')
+    assert.deepEqual(callArguments(disposed), [
+      ['b'],
+    ])
 
     await ending
   })
@@ -532,7 +553,7 @@ describe('connectionSessions', () => {
     opener.emit('closed')
     await sessions.exit(a, 'its controller ended it')
 
-    expect(exits).toEqual([
+    assert.deepEqual(exits, [
       exitEvent('a', '192.0.2.41', 'its controller ended it'),
     ])
   })

@@ -1,7 +1,7 @@
 /* The fixtures the WebRTC engine's suites share: the synthetic sensor and its stream tiers, the loader the stand-in for the engine's werift loader answers, the
  * packet rules the stand-in for them answers, a video frame of one synthetic picture unit and the SSRC each section of an offer names.
  */
-import type { Mock } from 'vitest'
+import type { Mock } from 'node:test'
 import type { RTCPeerConnection, RTCPeerConnectionConfig } from 'werift'
 
 import type { SupportedVideoStreamTiersPayload } from '../lib/camera/capabilities/streamTiers.js'
@@ -10,8 +10,8 @@ import type { CameraVideoTierOptions, SensorStreamTiers } from '../lib/camera/St
 import type { Werift } from '../lib/camera/webrtc/werift.js'
 
 import { Buffer } from 'node:buffer'
+import { mock } from 'node:test'
 
-import { vi } from 'vitest'
 import * as werift from 'werift'
 
 import {
@@ -246,7 +246,7 @@ export function loopbackLoader(connections: LoopbackConnections): { loadWerift: 
   }
 
   return {
-    loadWerift: vi.fn(async () => exports),
+    loadWerift: mock.fn(async () => exports),
   }
 }
 
@@ -255,7 +255,7 @@ export function loopbackLoader(connections: LoopbackConnections): { loadWerift: 
 export function recordedDraw(actual: typeof packetRules): typeof packetRules {
   return {
     ...actual,
-    firstSequence: vi.fn(actual.firstSequence),
+    firstSequence: mock.fn(actual.firstSequence),
   }
 }
 

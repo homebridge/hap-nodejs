@@ -8,7 +8,7 @@ import { decodeWebRTCUpdateSessionRequest as decode } from '../../lib/camera/cap
 export * from '../../lib/camera/capabilities/webrtc.js'
 
 /**
- * What every importer's call of the decoder goes through. An object takes a spy, which a module's namespace does not, and `vi.restoreAllMocks` puts the module's own
+ * What every importer's call of the decoder goes through. An object takes a mock, which a module's namespace does not, and the mock's restore puts the module's own
  * decoder back.
  */
 export const decoder = { decodeWebRTCUpdateSessionRequest: decode }

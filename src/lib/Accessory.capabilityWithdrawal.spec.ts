@@ -2,12 +2,12 @@ import type { CharacteristicValue, Nullable } from '../types.js'
 import type { ControllerServiceMap } from './controller/index.js'
 import type { HAPConnection } from './util/eventedhttp.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../test-utils/callArguments.js'
 import {
   buildEmitterConnection,
   capabilitiesCameraOptions,
@@ -61,7 +61,7 @@ beforeEach(() => {
 
 afterEach(() => {
   fakeTime.uninstall()
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 // A camera of the row's, torn down as the row ends.
@@ -223,7 +223,7 @@ async function errorOf(host: Accessory, connection: HAPConnection = buildEmitter
 
 // Reads the host's accessory database as a controller does, on a paired connection unless the row hands another, and settles once the host has answered.
 async function read(host: Accessory, connection: HAPConnection = buildEmitterConnection()): Promise<void> {
-  expect(await errorOf(host, connection)).toBeUndefined()
+  assert.equal(await errorOf(host, connection), undefined)
 }
 
 // Whether the host's wait for a removal runs.
@@ -280,10 +280,10 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
         await fakeTime.advanceAsync(HOUR)
 
-        expect(keptOf(accessory)).toEqual([true, true])
-        expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
-        expect(accessory.getService(Service.CameraCapabilities)!.getCharacteristic(Characteristic.Version).value).toBe('17.99')
-        expect(waiting(host)).toBe(false)
+        assert.deepEqual(keptOf(accessory), [true, true])
+        assert.equal(capabilitiesOf(accessory), NO_SENSORS)
+        assert.equal(accessory.getService(Service.CameraCapabilities)!.getCharacteristic(Characteristic.Version).value, '17.99')
+        assert.equal(waiting(host), false)
       })
     }
 
@@ -302,18 +302,18 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         await read(host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1000)
 
-        expect(keptOf(accessory)).toEqual([true, true])
+        assert.deepEqual(keptOf(accessory), [true, true])
 
         await fakeTime.advanceAsync(1000)
 
-        expect(keptOf(accessory)).toEqual([false, false])
-        expect(numbersOf(accessory)).toEqual(others)
-        expect(waiting(host)).toBe(false)
-        expect(heldOf(host)).toBe(0)
+        assert.deepEqual(keptOf(accessory), [false, false])
+        assert.deepEqual(numbersOf(accessory), others)
+        assert.equal(waiting(host), false)
+        assert.equal(heldOf(host), 0)
 
         await fakeTime.advanceAsync(PASS_WAIT)
 
-        expect([number - before, host._accessoryInfo!.getConfigVersion() - number]).toEqual([1, 1])
+        assert.deepEqual([number - before, host._accessoryInfo!.getConfigVersion() - number], [1, 1])
       })
     }
 
@@ -324,17 +324,17 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
       const { accessories, host } = await run(legacy(), legacy())
       const number = host._accessoryInfo!.getConfigVersion()
-      const passes = vi.spyOn(host._accessoryInfo!, 'checkForCurrentConfigurationNumberIncrement')
+      const passes = mock.method(host._accessoryInfo!, 'checkForCurrentConfigurationNumberIncrement')
 
       await read(host)
       await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-      expect(accessories.map(accessory => keptOf(accessory))).toEqual([
+      assert.deepEqual(accessories.map(accessory => keptOf(accessory)), [
         [false, false],
         [false, false],
       ])
-      expect(passes).toHaveBeenCalledOnce()
-      expect(host._accessoryInfo!.getConfigVersion() - number).toBe(1)
+      assert.equal(passes.mock.callCount(), 1)
+      assert.equal(host._accessoryInfo!.getConfigVersion() - number, 1)
     })
 
     it('takes the key from the camera\'s map before the service leaves its accessory, which leaves a camera with the block that a listener of the removal '
@@ -350,14 +350,14 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       await read(host)
       await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-      expect(replacement).toBeDefined()
-      expect(keptOf(accessory)).toEqual([true, true])
-      expect(mapOf(accessory)[CAMERA_CAPABILITIES]).toBe(accessory.getService(Service.CameraCapabilities))
+      assert.notEqual(replacement, undefined)
+      assert.deepEqual(keptOf(accessory), [true, true])
+      assert.equal(mapOf(accessory)[CAMERA_CAPABILITIES], accessory.getService(Service.CameraCapabilities))
     })
 
     it('logs a throw from a listener the removal reaches, and its timer ends with no error', async () => {
       const { accessory, host } = await returned('bridged')
-      const failures = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const failures = mock.method(console, 'error', () => undefined)
 
       accessory.on(AccessoryEventTypes.SERVICE_CONFIGURATION_CHANGE, () => {
         throw new Error('A listener failed.')
@@ -366,8 +366,9 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       await read(host)
       await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-      expect(failures).toHaveBeenCalledWith(expect.stringContaining('The removal of the kept Camera Capabilities service failed: Error: A listener failed.'))
-      expect(keptOf(accessory)).toEqual([false, false])
+      assert.ok(callArguments(failures).some(([line, ...rest]) => (typeof line === 'string')
+        && line.includes('The removal of the kept Camera Capabilities service failed: Error: A listener failed.') && (rest.length === 0)))
+      assert.deepEqual(keptOf(accessory), [false, false])
     })
 
     it('counts the wait from the answer, which a slow read handler holds back', async () => {
@@ -381,11 +382,11 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       await answered
       await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1)
 
-      expect(keptOf(accessory)).toEqual([true, true])
+      assert.deepEqual(keptOf(accessory), [true, true])
 
       await fakeTime.advanceAsync(1)
 
-      expect(keptOf(accessory)).toEqual([false, false])
+      assert.deepEqual(keptOf(accessory), [false, false])
     })
 
     for (const topology of TOPOLOGIES) {
@@ -394,11 +395,11 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
         await read(host, buildEmitterConnection('IPv6', { paired: false }))
 
-        expect(waiting(host)).toBe(false)
+        assert.equal(waiting(host), false)
 
         await fakeTime.advanceAsync(HOUR)
 
-        expect(keptOf(accessory)).toEqual([true, true])
+        assert.deepEqual(keptOf(accessory), [true, true])
       })
     }
 
@@ -414,25 +415,27 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       await fakeTime.advanceAsync(SLOW_READ)
       await answered
 
-      expect(waiting(host)).toBe(false)
+      assert.equal(waiting(host), false)
 
       await fakeTime.advanceAsync(HOUR)
 
-      expect(keptOf(accessory)).toEqual([true, true])
+      assert.deepEqual(keptOf(accessory), [true, true])
     })
 
     it('starts no wait at a read whose answer fails to build', async () => {
       const { accessory, host } = await returned('alone')
 
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      vi.spyOn(Service.prototype, 'toHAP').mockRejectedValueOnce(new Error('The answer failed to build.'))
+      mock.method(console, 'error', () => undefined)
+      mock.method(Service.prototype, 'toHAP').mock.mockImplementationOnce(async () => {
+        throw new Error('The answer failed to build.')
+      })
 
-      expect(await errorOf(host)).toMatchObject({ httpCode: HAPHTTPCode.INTERNAL_SERVER_ERROR })
-      expect(waiting(host)).toBe(false)
+      assert.equal((await errorOf(host) as { httpCode?: HAPHTTPCode } | undefined)?.httpCode, HAPHTTPCode.INTERNAL_SERVER_ERROR)
+      assert.equal(waiting(host), false)
 
       await fakeTime.advanceAsync(HOUR)
 
-      expect(keptOf(accessory)).toEqual([true, true])
+      assert.deepEqual(keptOf(accessory), [true, true])
     })
   })
 
@@ -450,19 +453,19 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       second.replaceController(staying, legacy())
       await fakeTime.advanceAsync(WITHDRAWAL_WAIT / 2)
 
-      expect([
+      assert.deepEqual([
         keptOf(first),
         keptOf(second),
-      ]).toEqual([
+      ], [
         [false, false],
         [true, true],
       ])
-      expect(capabilitiesOf(second)).toBe(NO_SENSORS)
+      assert.equal(capabilitiesOf(second), NO_SENSORS)
 
       await read(host)
       await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-      expect(keptOf(second)).toEqual([false, false])
+      assert.deepEqual(keptOf(second), [false, false])
     })
 
     it('keeps the service of a quarantined bridged camera, which an answer leaves out, through the wait another camera\'s statement starts', async () => {
@@ -475,15 +478,15 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
       await fakeTime.advanceAsync(PASS_WAIT)
       ;(offending.props as { perms: unknown }).perms = [null, Perms.NOTIFY]
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'error', () => undefined)
 
       await read(host)
       await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-      expect([
+      assert.deepEqual([
         keptOf(first),
         keptOf(second),
-      ]).toEqual([
+      ], [
         [false, false],
         [true, true],
       ])
@@ -528,7 +531,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
     ] as const) {
       it(`throws nothing and removes nothing at ${what} during the wait, the camera ${topology}`, async () => {
         const { accessory, camera, host } = await returned(topology)
-        const failures = vi.spyOn(console, 'error')
+        const failures = mock.method(console, 'error')
 
         await read(host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT / 2)
@@ -541,8 +544,8 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-        expect(numbersOf(accessory)).toEqual(numbers)
-        expect(failures).not.toHaveBeenCalled()
+        assert.deepEqual(numbersOf(accessory), numbers)
+        assert.equal(failures.mock.callCount(), 0)
       })
     }
 
@@ -560,10 +563,10 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         accessory.replaceController(camera, modern())
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-        expect(accessory.getService(Service.CameraCapabilities)).toBe(kept)
-        expect(keptOf(accessory)).toEqual([true, true])
-        expect(capabilitiesOf(accessory)).toBe(advertised)
-        expect(advertised).not.toBe(NO_SENSORS)
+        assert.equal(accessory.getService(Service.CameraCapabilities), kept)
+        assert.deepEqual(keptOf(accessory), [true, true])
+        assert.equal(capabilitiesOf(accessory), advertised)
+        assert.notEqual(advertised, NO_SENSORS)
       })
     }
 
@@ -620,12 +623,12 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
         await read(host)
 
-        expect(waiting(host)).toBe(false)
+        assert.equal(waiting(host), false)
 
         await fakeTime.advanceAsync(HOUR)
 
-        expect(numbersOf(accessory)).toEqual(numbers)
-        expect(keptOf(accessory)).toEqual([holds, holds])
+        assert.deepEqual(numbersOf(accessory), numbers)
+        assert.deepEqual(keptOf(accessory), [holds, holds])
       })
     }
   })
@@ -645,8 +648,8 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         await read(host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-        expect(keptOf(accessory)).toEqual([false, false])
-        expect(Accessory.serialize(accessory).services.filter(service => service.primaryService).map(service => service.UUID)).toEqual([Service.Doorbell.UUID])
+        assert.deepEqual(keptOf(accessory), [false, false])
+        assert.deepEqual(Accessory.serialize(accessory).services.filter(service => service.primaryService).map(service => service.UUID), [Service.Doorbell.UUID])
       })
     }
 
@@ -663,13 +666,13 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         const number = host._accessoryInfo!.getConfigVersion()
         const again = await run(legacy())
 
-        expect(numbersOf(again.accessories[0])).toEqual(held)
-        expect(keptOf(again.accessories[0])).toEqual([false, false])
-        expect(again.host._accessoryInfo!.getConfigVersion()).toBe(number)
+        assert.deepEqual(numbersOf(again.accessories[0]), held)
+        assert.deepEqual(keptOf(again.accessories[0]), [false, false])
+        assert.equal(again.host._accessoryInfo!.getConfigVersion(), number)
 
         const back = await run(modern())
 
-        expect(back.accessories[0].getService(Service.CameraCapabilities)!.iid).toBeGreaterThan(Math.max(...Object.values(held), kept))
+        assert.ok(back.accessories[0].getService(Service.CameraCapabilities)!.iid! > Math.max(...Object.values(held), kept))
       })
     }
   })
@@ -684,24 +687,26 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         const { accessories: [accessory], host } = await run(legacy())
         const service = accessory.getService(Service.CameraCapabilities)
 
-        expect(service).toBeInstanceOf(Service.CameraCapabilities)
-        expect(keptOf(accessory)).toEqual([true, true])
-        expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
-        expect(service!.getCharacteristic(Characteristic.Version).value).toBe('17.99')
-        expect(service!.characteristics.map(characteristic => characteristic.UUID))
-          .toEqual(new Service.CameraCapabilities('', '').characteristics.map(characteristic => characteristic.UUID))
-        expect(capabilityNumbersOf(served)).toMatchObject(capabilityNumbersOf(accessory))
-        expect(Object.keys(mapOf(accessory))[0]).toBe(CAMERA_CAPABILITIES)
-        expect(mapOf(accessory)[CAMERA_CAPABILITIES]).toBe(service)
+        assert.ok(service instanceof Service.CameraCapabilities)
+        assert.deepEqual(keptOf(accessory), [true, true])
+        assert.equal(capabilitiesOf(accessory), NO_SENSORS)
+        assert.equal(service!.getCharacteristic(Characteristic.Version).value, '17.99')
+        assert.deepEqual(
+          service!.characteristics.map(characteristic => characteristic.UUID),
+          new Service.CameraCapabilities('', '').characteristics.map(characteristic => characteristic.UUID),
+        )
+        assert.partialDeepStrictEqual(capabilityNumbersOf(served), capabilityNumbersOf(accessory))
+        assert.equal(Object.keys(mapOf(accessory))[0], CAMERA_CAPABILITIES)
+        assert.equal(mapOf(accessory)[CAMERA_CAPABILITIES], service)
 
         await read(host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1)
 
-        expect(keptOf(accessory)).toEqual([true, true])
+        assert.deepEqual(keptOf(accessory), [true, true])
 
         await fakeTime.advanceAsync(1)
 
-        expect(keptOf(accessory)).toEqual([false, false])
+        assert.deepEqual(keptOf(accessory), [false, false])
       })
     }
 
@@ -716,15 +721,15 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         const numbers = capabilityNumbersOf(given)
         const again = await run(legacy())
 
-        expect(keptOf(again.accessories[0])).toEqual([true, true])
-        expect(capabilityNumbersOf(again.accessories[0])).toEqual(numbers)
+        assert.deepEqual(keptOf(again.accessories[0]), [true, true])
+        assert.deepEqual(capabilityNumbersOf(again.accessories[0]), numbers)
 
         await read(again.host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
         const after = await run(legacy())
 
-        expect(keptOf(after.accessories[0])).toEqual([false, false])
+        assert.deepEqual(keptOf(after.accessories[0]), [false, false])
       })
     }
 
@@ -739,7 +744,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         await read(host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-        expect([number - before, host._accessoryInfo!.getConfigVersion() - number]).toEqual([1, 1])
+        assert.deepEqual([number - before, host._accessoryInfo!.getConfigVersion() - number], [1, 1])
       })
     }
 
@@ -756,7 +761,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         await read(host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-        expect([number - before, restarted - number, host._accessoryInfo!.getConfigVersion() - restarted]).toEqual([1, 0, 1])
+        assert.deepEqual([number - before, restarted - number, host._accessoryInfo!.getConfigVersion() - restarted], [1, 0, 1])
       })
     }
 
@@ -768,9 +773,9 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         await host.unpublish()
         await run.publish(host)
 
-        expect(given).toBeInstanceOf(Service.CameraCapabilities)
-        expect(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID)).toEqual([given])
-        expect(keptOf(accessory)).toEqual([true, true])
+        assert.ok(given instanceof Service.CameraCapabilities)
+        assert.deepEqual(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID), [given])
+        assert.deepEqual(keptOf(accessory), [true, true])
       })
     }
 
@@ -783,7 +788,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         await host.unpublish()
         await run.publish(host)
 
-        expect(keptOf(accessory)).toEqual([false, false])
+        assert.deepEqual(keptOf(accessory), [false, false])
       })
     }
 
@@ -795,18 +800,18 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         await read(host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-        expect(keptOf(accessory)).toEqual([false, false])
+        assert.deepEqual(keptOf(accessory), [false, false])
 
         await host.unpublish()
         await run.publish(host)
 
-        expect(keptOf(accessory)).toEqual([true, true])
-        expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
+        assert.deepEqual(keptOf(accessory), [true, true])
+        assert.equal(capabilitiesOf(accessory), NO_SENSORS)
 
         await read(host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-        expect(keptOf(accessory)).toEqual([false, false])
+        assert.deepEqual(keptOf(accessory), [false, false])
       })
     }
 
@@ -826,14 +831,14 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
         await run.publish(host)
 
-        expect(given).toBeInstanceOf(Service.CameraCapabilities)
-        expect(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID)).toEqual([given])
-        expect(keptOf(accessory)).toEqual([true, true])
+        assert.ok(given instanceof Service.CameraCapabilities)
+        assert.deepEqual(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID), [given])
+        assert.deepEqual(keptOf(accessory), [true, true])
 
         await read(host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-        expect(keptOf(accessory)).toEqual([false, false])
+        assert.deepEqual(keptOf(accessory), [false, false])
       })
     }
 
@@ -926,9 +931,9 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       it(`gives nothing to ${what}, the camera ${topology}, and its publish throws nothing`, async () => {
         const { accessories: [accessory] } = await start(restarts(topology, 1, 'anew'))
 
-        expect(keptOf(accessory)).toEqual(kept)
-        expect(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID).length).toBeLessThanOrEqual(1)
-        expect(capabilitiesOf(accessory)).not.toBe(NO_SENSORS)
+        assert.deepEqual(keptOf(accessory), kept)
+        assert.ok(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID).length <= 1)
+        assert.notEqual(capabilitiesOf(accessory), NO_SENSORS)
       })
     }
 
@@ -942,8 +947,8 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
         const { accessories: [accessory] } = await run(legacy())
 
-        expect(keptOf(accessory)).toEqual([true, true])
-        expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
+        assert.deepEqual(keptOf(accessory), [true, true])
+        assert.equal(capabilitiesOf(accessory), NO_SENSORS)
       })
     }
 
@@ -958,7 +963,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         accessory.configureController(legacy())
         await fakeTime.advanceAsync(PASS_WAIT)
 
-        expect(keptOf(accessory)).toEqual([false, false])
+        assert.deepEqual(keptOf(accessory), [false, false])
       })
     }
 
@@ -975,7 +980,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       host.addBridgedAccessory(accessory)
       await fakeTime.advanceAsync(PASS_WAIT)
 
-      expect(keptOf(accessory)).toEqual([false, false])
+      assert.deepEqual(keptOf(accessory), [false, false])
     })
 
     for (const topology of TOPOLOGIES) {
@@ -985,8 +990,8 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         await read(host, buildEmitterConnection('IPv6', { paired: false }))
         await fakeTime.advanceAsync(HOUR)
 
-        expect(waiting(host)).toBe(false)
-        expect(keptOf(accessory)).toEqual([true, true])
+        assert.equal(waiting(host), false)
+        assert.deepEqual(keptOf(accessory), [true, true])
       })
     }
 
@@ -1000,18 +1005,18 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const offending = second.addService(Service.Switch, 'Offending', 'offending').getCharacteristic(Characteristic.On)
 
       ;(offending.props as { perms: unknown }).perms = [null, Perms.NOTIFY]
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'error', () => undefined)
       await run.publish(host)
 
-      expect(capabilitiesOf(second)).toBe(NO_SENSORS)
+      assert.equal(capabilitiesOf(second), NO_SENSORS)
 
       await read(host)
       await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-      expect([
+      assert.deepEqual([
         keptOf(first),
         keptOf(second),
-      ]).toEqual([
+      ], [
         [false, false],
         [true, true],
       ])
@@ -1024,21 +1029,22 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       await run(modern())
 
       const { accessories: [accessory], host } = await run.build(legacy())
-      const failures = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const failures = mock.method(console, 'error', () => undefined)
 
       accessory.on(AccessoryEventTypes.SERVICE_CONFIGURATION_CHANGE, () => {
         throw new Error('A listener failed.')
       })
       await run.publish(host)
 
-      expect(failures).toHaveBeenCalledWith(expect.stringContaining('The handover of the kept Camera Capabilities service failed: Error: A listener failed.'))
-      expect(keptOf(accessory)).toEqual([true, true])
-      expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
+      assert.ok(callArguments(failures).some(([line, ...rest]) => (typeof line === 'string')
+        && line.includes('The handover of the kept Camera Capabilities service failed: Error: A listener failed.') && (rest.length === 0)))
+      assert.deepEqual(keptOf(accessory), [true, true])
+      assert.equal(capabilitiesOf(accessory), NO_SENSORS)
 
       await read(host)
       await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-      expect(keptOf(accessory)).toEqual([false, false])
+      assert.deepEqual(keptOf(accessory), [false, false])
     })
 
     for (const topology of TOPOLOGIES) {
@@ -1048,15 +1054,15 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
         accessory.replaceController(camera, modern())
 
-        expect(given).toBeInstanceOf(Service.CameraCapabilities)
-        expect(accessory.getService(Service.CameraCapabilities)).toBe(given)
-        expect(mapOf(accessory)[CAMERA_CAPABILITIES]).toBe(given)
-        expect(capabilitiesOf(accessory)).not.toBe(NO_SENSORS)
+        assert.ok(given instanceof Service.CameraCapabilities)
+        assert.equal(accessory.getService(Service.CameraCapabilities), given)
+        assert.equal(mapOf(accessory)[CAMERA_CAPABILITIES], given)
+        assert.notEqual(capabilitiesOf(accessory), NO_SENSORS)
 
         await read(host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-        expect(accessory.getService(Service.CameraCapabilities)).toBe(given)
+        assert.equal(accessory.getService(Service.CameraCapabilities), given)
       })
     }
 
@@ -1072,14 +1078,14 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         const { accessories: [accessory], host } = await run(made(new DoorbellController(createCameraControllerOptions())))
         const primary = (): string[] => Accessory.serialize(accessory).services.filter(service => service.primaryService).map(service => service.UUID)
 
-        expect(keptOf(accessory)).toEqual([true, true])
-        expect(primary()).toEqual([Service.Doorbell.UUID])
+        assert.deepEqual(keptOf(accessory), [true, true])
+        assert.deepEqual(primary(), [Service.Doorbell.UUID])
 
         await read(host)
         await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-        expect(keptOf(accessory)).toEqual([false, false])
-        expect(primary()).toEqual([Service.Doorbell.UUID])
+        assert.deepEqual(keptOf(accessory), [false, false])
+        assert.deepEqual(primary(), [Service.Doorbell.UUID])
       })
     }
   })

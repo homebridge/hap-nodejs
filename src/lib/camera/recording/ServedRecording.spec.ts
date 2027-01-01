@@ -4,11 +4,10 @@ import type { Mp4TrackFragment } from '../mp4/mp4Boxes.js'
 import type { WrittenPacket } from './ProducerReferenceTimeWriter.js'
 import type { ServedFragment, ServedRecording } from './ServedRecording.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { getEventListeners } from 'node:events'
-import { afterEach, describe, it } from 'node:test'
-
-import { expect, vi } from 'vitest'
+import { afterEach, describe, it, mock } from 'node:test'
 
 import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { captureDebugEvents } from '../../../test-utils/engineDebug.js'
@@ -161,10 +160,10 @@ describe('servedRecording', () => {
       const packets = stream(3)
       const recording = recorded(packets)
 
-      expect(recording.length).toBe(3)
+      assert.equal(recording.length, 3)
 
       for (let index = 0; index < 3; index++) {
-        expect(recording.fragment(index)).toEqual({
+        assert.deepEqual(recording.fragment(index), {
           bytes: packets[index + 1].fragments[0].bytes,
           duration: D,
           index,
@@ -176,7 +175,7 @@ describe('servedRecording', () => {
         })
       }
 
-      expect(recording.run?.initialization).toEqual(packets[0].initialization?.bytes)
+      assert.deepEqual(recording.run?.initialization, packets[0].initialization?.bytes)
     })
 
     it('keeps each track\'s run of a fragment of picture and sound as the writer read it, its decode time and its duration, and places the fragment by its '
@@ -200,34 +199,34 @@ describe('servedRecording', () => {
         ), WALL_CLOCK)),
       ])
 
-      expect(recording.fragment(0)?.runs).toEqual([
+      assert.deepEqual(recording.fragment(0)?.runs, [
         { baseMediaDecodeTime: 0n, duration: FRAGMENT_TICKS, trackId: 1 },
         { baseMediaDecodeTime: 960n, duration: 192960n, trackId: 2 },
       ])
-      expect(recording.fragment(1)?.runs).toEqual([
+      assert.deepEqual(recording.fragment(1)?.runs, [
         { baseMediaDecodeTime: FRAGMENT_TICKS, duration: FRAGMENT_TICKS, trackId: 1 },
         { baseMediaDecodeTime: 960n + 192960n, duration: 192960n, trackId: 2 },
       ])
-      expect(recording.fragment(0)).toMatchObject({ duration: D, place: P0, timescaleDuration: FRAGMENT_TICKS })
-      expect(recording.fragment(1)?.place).toBe(P0 + D)
+      assert.partialDeepStrictEqual(recording.fragment(0), { duration: D, place: P0, timescaleDuration: FRAGMENT_TICKS })
+      assert.equal(recording.fragment(1)?.place, P0 + D)
     })
 
     it('finds a fragment start within half a fragment of a place, inclusive, the earlier when two are, and none outside', () => {
       const recording = recorded(stream(3))
 
-      expect(placeOf(recording.fragmentAt(P0 + D + D / 2n, 'start'))).toBe(P0 + D)
-      expect(placeOf(recording.fragmentAt(P0 + D + D / 2n + 1n, 'start'))).toBe(P0 + 2n * D)
-      expect(placeOf(recording.fragmentAt(P0 - D / 2n, 'start'))).toBe(P0)
-      expect(recording.fragmentAt(P0 - D / 2n - 1n, 'start')).toBeUndefined()
-      expect(recording.fragmentAt(P0 + 2n * D + D / 2n + 1n, 'start')).toBeUndefined()
+      assert.equal(placeOf(recording.fragmentAt(P0 + D + D / 2n, 'start')), P0 + D)
+      assert.equal(placeOf(recording.fragmentAt(P0 + D + D / 2n + 1n, 'start')), P0 + 2n * D)
+      assert.equal(placeOf(recording.fragmentAt(P0 - D / 2n, 'start')), P0)
+      assert.equal(recording.fragmentAt(P0 - D / 2n - 1n, 'start'), undefined)
+      assert.equal(recording.fragmentAt(P0 + 2n * D + D / 2n + 1n, 'start'), undefined)
     })
 
     it('finds a fragment end within half a fragment of a place, and none past the last end\'s reach', () => {
       const recording = recorded(stream(3))
 
-      expect(placeOf(recording.fragmentAt(P0 + D - 10n, 'end'))).toBe(P0)
-      expect(placeOf(recording.fragmentAt(P0 + 3n * D + D / 2n, 'end'))).toBe(P0 + 2n * D)
-      expect(recording.fragmentAt(P0 + 3n * D + D / 2n + 1n, 'end')).toBeUndefined()
+      assert.equal(placeOf(recording.fragmentAt(P0 + D - 10n, 'end')), P0)
+      assert.equal(placeOf(recording.fragmentAt(P0 + 3n * D + D / 2n, 'end')), P0 + 2n * D)
+      assert.equal(recording.fragmentAt(P0 + 3n * D + D / 2n + 1n, 'end'), undefined)
     })
 
     it('places fragments and finds them across the NTP era\'s wrap', () => {
@@ -236,11 +235,11 @@ describe('servedRecording', () => {
       }))
       const first = 0xFFFFFFFF00000000n
 
-      expect(recording.fragment(0)?.place).toBe(first)
-      expect(recording.fragment(1)?.place).toBe(0x300000000n)
-      expect(placeOf(recording.fragmentAt(0x300000000n - 1000n, 'start'))).toBe(0x300000000n)
-      expect(placeOf(recording.fragmentAt(2n ** 64n - 1n, 'start'))).toBe(first)
-      expect(placeOf(recording.fragmentAt(0x300000000n, 'end'))).toBe(first)
+      assert.equal(recording.fragment(0)?.place, first)
+      assert.equal(recording.fragment(1)?.place, 0x300000000n)
+      assert.equal(placeOf(recording.fragmentAt(0x300000000n - 1000n, 'start')), 0x300000000n)
+      assert.equal(placeOf(recording.fragmentAt(2n ** 64n - 1n, 'start')), first)
+      assert.equal(placeOf(recording.fragmentAt(0x300000000n, 'end')), first)
     })
 
     // Half a fragment past the first fragment's start lies past the wrap, where the place restarts from zero.
@@ -249,7 +248,7 @@ describe('servedRecording', () => {
         wallClock: Date.parse('2036-02-07T06:28:15.000Z'),
       }))
 
-      expect(placeOf(recording.fragmentAt(0x100000000n, 'start'))).toBe(0xFFFFFFFF00000000n)
+      assert.equal(placeOf(recording.fragmentAt(0x100000000n, 'start')), 0xFFFFFFFF00000000n)
     })
 
     it('follows a recording live from a fragment and ends at the recording\'s end', async () => {
@@ -264,8 +263,8 @@ describe('servedRecording', () => {
       recording.end()
       recording.add(stream(1)[1])
 
-      await expect(reading).resolves.toEqual([0, 1, 2])
-      expect(recording.length).toBe(3)
+      assert.deepEqual(await reading, [0, 1, 2])
+      assert.equal(recording.length, 3)
     })
   })
 
@@ -273,17 +272,18 @@ describe('servedRecording', () => {
     it('keeps every fragment until the first verdict, then from the one before the latest judged, never moving back', () => {
       const recording = recorded(stream(6))
 
-      expect(held(recording)).toEqual([true, true, true, true, true, true])
-      expect(recording.judged(P0 + 2n * D, true)).toBe(true)
-      expect(held(recording)).toEqual([false, true, true, true, true, true])
-      expect(recording.judged(P0 + 3n * D, false)).toBe(true)
-      expect(held(recording)).toEqual([false, false, true, true, true, true])
-      expect(recording.judged(P0 + D, true)).toBe(true)
-      expect(held(recording)).toEqual([false, false, true, true, true, true])
-      expect(recording.latestShouldRecord).toBe(2)
-      expect(recording.judged(P0 + 5n * D + D / 2n + 1n, true)).toBe(false)
-      expect(recording.latestShouldRecord).toBe(2)
-      expect(recording.fragmentAt(P0, 'start')).toEqual({
+      assert.deepEqual(held(recording), [true, true, true, true, true, true])
+      assert.equal(recording.judged(P0 + 2n * D, true), true)
+      assert.deepEqual(held(recording), [false, true, true, true, true, true])
+      assert.equal(recording.judged(P0 + 3n * D, false), true)
+      assert.deepEqual(held(recording), [false, false, true, true, true, true])
+      assert.equal(recording.judged(P0 + D, true), true)
+      assert.deepEqual(held(recording), [false, false, true, true, true, true])
+      assert.equal(recording.latestShouldRecord, 2)
+      assert.equal(recording.judged(P0 + 5n * D + D / 2n + 1n, true), false)
+      assert.equal(recording.latestShouldRecord, 2)
+      assert.deepEqual(recording.fragmentAt(P0, 'start'), {
+        bytes: undefined,
         duration: D,
         index: 0,
         place: P0,
@@ -303,17 +303,17 @@ describe('servedRecording', () => {
       recording.add(writer.writePacket(Buffer.alloc(1), WALL_CLOCK))
       recording.add(writer.writePacket(STYP, WALL_CLOCK))
 
-      expect(recording.closed).toBe(false)
+      assert.equal(recording.closed, false)
 
       // A fragment whose video run has no samples has no duration.
-      expect(() => recording.add(writer.writePacket(mediaFragment({ decodeTime: 2n * FRAGMENT_TICKS, trackId: 1 }), WALL_CLOCK))).not.toThrow()
-      expect(recording.closed).toBe(true)
-      await expect(reading).resolves.toEqual([0, 1])
+      assert.doesNotThrow(() => recording.add(writer.writePacket(mediaFragment({ decodeTime: 2n * FRAGMENT_TICKS, trackId: 1 }), WALL_CLOCK)))
+      assert.equal(recording.closed, true)
+      assert.deepEqual(await reading, [0, 1])
 
       const orphan = recorded([packets[1]])
 
-      expect(orphan.closed).toBe(true)
-      expect(orphan.length).toBe(0)
+      assert.equal(orphan.closed, true)
+      assert.equal(orphan.length, 0)
     })
 
     it('turns unusable at a fragment whose video run\'s samples sum to no time, reading it as closed, never throwing', async () => {
@@ -327,10 +327,10 @@ describe('servedRecording', () => {
         trackId: 1,
       })
 
-      expect(() => recording.add(writer.writePacket(zeroLength, WALL_CLOCK))).not.toThrow()
-      expect(recording.closed).toBe(true)
-      expect(recording.length).toBe(2)
-      await expect(reading).resolves.toEqual([0, 1])
+      assert.doesNotThrow(() => recording.add(writer.writePacket(zeroLength, WALL_CLOCK)))
+      assert.equal(recording.closed, true)
+      assert.equal(recording.length, 2)
+      assert.deepEqual(await reading, [0, 1])
     })
 
     it('keeps every fragment a reader has not reported sent, releasing a sent one once the verdicts pass it, and all it kept once it ends', async () => {
@@ -343,18 +343,18 @@ describe('servedRecording', () => {
         recording.judged(P0 + BigInt(index) * D, true)
       }
 
-      expect(held(recording)).toEqual([true, true, true, true, true, true])
+      assert.deepEqual(held(recording), [true, true, true, true, true, true])
 
       reader.sent(0)
       reader.sent(1)
       reader.sent(4)
 
-      expect(held(recording)).toEqual([false, false, true, true, true, true])
+      assert.deepEqual(held(recording), [false, false, true, true, true, true])
 
       reader.end()
 
-      expect(held(recording)).toEqual([false, false, false, false, true, true])
-      await expect(drain(reader)).resolves.toEqual([])
+      assert.deepEqual(held(recording), [false, false, false, false, true, true])
+      assert.deepEqual(await drain(reader), [])
     })
 
     it('yields a reader the recording\'s own record of a fragment another reader reported sent and released, with no bytes, and ends it at the '
@@ -369,7 +369,7 @@ describe('servedRecording', () => {
       recording.add(packets[3])
       first.sent(2)
 
-      expect(held(recording)).toEqual([false, true, false])
+      assert.deepEqual(held(recording), [false, true, false])
 
       const yielded: ServedFragment[] = []
       const second = recording.read(1)
@@ -380,9 +380,9 @@ describe('servedRecording', () => {
         yielded.push(fragment)
       }
 
-      expect(yielded.map(({ index }) => index)).toEqual([1, 2])
-      expect(yielded[1]).toBe(recording.fragment(2))
-      expect(yielded[1].bytes).toBeUndefined()
+      assert.deepEqual(yielded.map(({ index }) => index), [1, 2])
+      assert.equal(yielded[1], recording.fragment(2))
+      assert.equal(yielded[1].bytes, undefined)
       first.end()
     })
 
@@ -393,9 +393,9 @@ describe('servedRecording', () => {
       const made = new ServedReader(recording, 0, signal)
       const opened = recording.read(0, signal)
 
-      expect([made.done, opened.done, getEventListeners(signal, 'abort').length]).toEqual([true, true, 0])
-      await expect(drain(made)).resolves.toEqual([])
-      await expect(drain(opened)).resolves.toEqual([])
+      assert.deepEqual([made.done, opened.done, getEventListeners(signal, 'abort').length], [true, true, 0])
+      assert.deepEqual(await drain(made), [])
+      assert.deepEqual(await drain(opened), [])
     })
 
     it('keeps for a reader bounded at a fragment every one through it not reported sent and none past it, releasing those past it as the bound moves, '
@@ -411,18 +411,18 @@ describe('servedRecording', () => {
 
       reader.sent(0)
 
-      expect(held(recording)).toEqual([false, true, true, true])
+      assert.deepEqual(held(recording), [false, true, true, true])
 
       reader.needThrough(1)
 
-      expect([0, 1, 2, 3].map(index => reader.needs(index))).toEqual([false, true, false, false])
-      expect(held(recording)).toEqual([false, true, false, false])
+      assert.deepEqual([0, 1, 2, 3].map(index => reader.needs(index)), [false, true, false, false])
+      assert.deepEqual(held(recording), [false, true, false, false])
 
       reader.needThrough()
       recording.add(packets[5])
 
-      expect([0, 1, 2, 3, 4].map(index => reader.needs(index))).toEqual([false, true, true, true, true])
-      expect(held(recording)).toEqual([false, true, false, false, true])
+      assert.deepEqual([0, 1, 2, 3, 4].map(index => reader.needs(index)), [false, true, true, true, true])
+      assert.deepEqual(held(recording), [false, true, false, false, true])
       reader.end()
     })
 
@@ -431,28 +431,28 @@ describe('servedRecording', () => {
       const packets = stream(5)
       const recording = recorded(packets.slice(0, 2), feed)
 
-      expect(held(recording)).toEqual([false])
+      assert.deepEqual(held(recording), [false])
 
       const reader = recording.read(1)
 
       recording.add(packets[2])
       recording.add(packets[3])
 
-      expect(held(recording)).toEqual([false, true, true])
+      assert.deepEqual(held(recording), [false, true, true])
 
       reader.sent(1)
 
-      expect(held(recording)).toEqual([false, false, true])
+      assert.deepEqual(held(recording), [false, false, true])
 
       feed.holding = true
       recording.add(packets[4])
       reader.end()
 
-      expect(held(recording)).toEqual([false, false, true, true])
+      assert.deepEqual(held(recording), [false, false, true, true])
 
       feed.holding = false
 
-      expect(held(recording)).toEqual([false, false, false, false])
+      assert.deepEqual(held(recording), [false, false, false, false])
     })
   })
 
@@ -466,28 +466,28 @@ describe('servedRecording', () => {
 
       older.end()
 
-      expect(feed.fragmentAt(P0 + D, 'start')).toEqual({
+      assert.deepEqual(feed.fragmentAt(P0 + D, 'start'), {
         fragment: older.fragment(1),
         recording: older,
       })
-      expect(feed.judged(P0 + D, true)).toEqual({ index: 1, recording: older })
-      expect(older.latestShouldRecord).toBe(1)
-      expect(newer.latestShouldRecord).toBeUndefined()
-      expect(feed.judged(P0 - D, true)).toBeUndefined()
-      await expect(reading).resolves.toEqual([0, 1])
+      assert.deepEqual(feed.judged(P0 + D, true), { index: 1, recording: older })
+      assert.equal(older.latestShouldRecord, 1)
+      assert.equal(newer.latestShouldRecord, undefined)
+      assert.equal(feed.judged(P0 - D, true), undefined)
+      assert.deepEqual(await reading, [0, 1])
 
       // The iterator ended with its recording, and the reader keeps what it needs until the clear ends it.
-      expect(reader.done).toBe(false)
+      assert.equal(reader.done, false)
 
       feed.clear()
 
-      expect(reader.done).toBe(true)
-      expect(feed.fragmentAt(P0 + D, 'start')).toBeUndefined()
-      expect([older.closed, newer.closed]).toEqual([true, true])
+      assert.equal(reader.done, true)
+      assert.equal(feed.fragmentAt(P0 + D, 'start'), undefined)
+      assert.deepEqual([older.closed, newer.closed], [true, true])
 
       newer.add(stream(1)[1])
 
-      expect(newer.length).toBe(0)
+      assert.equal(newer.length, 0)
 
       {
         using disposed = Object.assign(quietFeed(), { holding: true })
@@ -501,9 +501,9 @@ describe('servedRecording', () => {
       const older = recorded(stream(2), feed)
       const newer = recorded(stream(2), feed)
 
-      expect(feed.fragmentAt(P0 + D, 'start')?.recording).toBe(newer)
-      expect(feed.judged(P0 + D, true)).toEqual({ index: 1, recording: newer })
-      expect([older.latestShouldRecord, newer.latestShouldRecord]).toEqual([undefined, 1])
+      assert.equal(feed.fragmentAt(P0 + D, 'start')?.recording, newer)
+      assert.deepEqual(feed.judged(P0 + D, true), { index: 1, recording: newer })
+      assert.deepEqual([older.latestShouldRecord, newer.latestShouldRecord], [undefined, 1])
     })
   })
 
@@ -516,51 +516,51 @@ describe('servedRecording', () => {
       const iterator = older.read(0)[Symbol.asyncIterator]()
       const newer = recorded(newerPackets.slice(0, 3), feed)
 
-      await expect(iterator.next()).resolves.toMatchObject({
+      assert.partialDeepStrictEqual(await iterator.next(), {
         done: false,
         value: { index: 0 },
       })
 
       // Four quarters stand at the ceiling, which the store may hold.
-      expect([
+      assert.deepEqual([
         held(older),
         held(newer),
-      ]).toEqual([
+      ], [
         [true, true],
         [true, true],
       ])
-      expect(alerts).toEqual([])
+      assert.deepEqual(alerts, [])
 
       newer.add(newerPackets[3])
 
-      expect([
+      assert.deepEqual([
         held(older),
         held(newer),
-      ]).toEqual([
+      ], [
         [false, true],
         [true, true, true],
       ])
 
       newer.add(newerPackets[4])
 
-      expect([
+      assert.deepEqual([
         held(older),
         held(newer),
-      ]).toEqual([
+      ], [
         [false, false],
         [true, true, true, true],
       ])
 
       newer.add(newerPackets[5])
 
-      expect([
+      assert.deepEqual([
         held(older),
         held(newer),
-      ]).toEqual([
+      ], [
         [false, false],
         [false, true, true, true, true],
       ])
-      expect(alerts).toEqual([
+      assert.deepEqual(alerts, [
         {
           accessoryUUID: CAMERA,
           kind: 'store-full',
@@ -573,9 +573,9 @@ describe('servedRecording', () => {
       // The reader had yielded the first fragment, and yields the recording's own record of the second, whose bytes the ceiling released, without ending.
       const { done, value } = await iterator.next()
 
-      expect(done).toBe(false)
-      expect(value).toBe(older.fragment(1))
-      expect(older.fragment(1)?.bytes).toBeUndefined()
+      assert.equal(done, false)
+      assert.equal(value, older.fragment(1))
+      assert.equal(older.fragment(1)?.bytes, undefined)
       await iterator.return(undefined)
     })
 
@@ -585,29 +585,29 @@ describe('servedRecording', () => {
       const recording = recorded(packets.slice(0, 6), feed)
       const reader = recording.read(0)
 
-      expect(held(recording)).toEqual([false, true, true, true, true])
-      expect(alerts).toHaveLength(1)
+      assert.deepEqual(held(recording), [false, true, true, true, true])
+      assert.equal(alerts.length, 1)
 
       // A reading that releases nothing leaves the episode open while the reader still needs the fragment the ceiling released.
-      expect(recording.judged(P0, true)).toBe(true)
+      assert.equal(recording.judged(P0, true), true)
       recording.add(packets[6])
 
-      expect(held(recording)).toEqual([false, false, true, true, true, true])
-      expect(alerts).toHaveLength(1)
+      assert.deepEqual(held(recording), [false, false, true, true, true, true])
+      assert.equal(alerts.length, 1)
 
       // With the reader gone and the verdicts past them, the rules keep none of what the ceiling released, and three quarters stand under it.
-      expect(recording.judged(P0 + 4n * D, true)).toBe(true)
+      assert.equal(recording.judged(P0 + 4n * D, true), true)
       reader.end()
 
-      expect(held(recording)).toEqual([false, false, false, true, true, true])
+      assert.deepEqual(held(recording), [false, false, false, true, true, true])
 
       recording.add(packets[7])
 
-      expect(alerts).toHaveLength(1)
+      assert.equal(alerts.length, 1)
 
       recording.add(packets[8])
 
-      expect(held(recording)).toEqual([
+      assert.deepEqual(held(recording), [
         false,
         false,
         false,
@@ -617,7 +617,7 @@ describe('servedRecording', () => {
         true,
         true,
       ])
-      expect(alerts).toHaveLength(2)
+      assert.equal(alerts.length, 2)
     })
 
     it('ends an episode at a clear, the next store past the ceiling raising its own problem', () => {
@@ -627,7 +627,7 @@ describe('servedRecording', () => {
       feed.clear()
       recorded(largeStream(5), feed)
 
-      expect(alerts).toHaveLength(2)
+      assert.equal(alerts.length, 2)
     })
   })
 
@@ -641,8 +641,8 @@ describe('servedRecording', () => {
       recording.end()
       fakeTime.advance(SERVED_RECORDING_GRACE - 1)
 
-      expect(feed.fragmentAt(P0 + D, 'start')?.recording).toBe(recording)
-      expect(feed.judged(P0 + D, true)).toEqual({ index: 1, recording })
+      assert.equal(feed.fragmentAt(P0 + D, 'start')?.recording, recording)
+      assert.deepEqual(feed.judged(P0 + D, true), { index: 1, recording })
 
       const first = recording.read(1)
       const second = recording.read(1)
@@ -650,17 +650,17 @@ describe('servedRecording', () => {
       fakeTime.advance(SERVED_RECORDING_GRACE)
       first.end()
 
-      expect(fakeTime.pending).toBe(0)
+      assert.equal(fakeTime.pending, 0)
 
       second.end()
       fakeTime.advance(SERVED_RECORDING_GRACE - 1)
 
-      expect(feed.fragmentAt(P0 + D, 'start')?.recording).toBe(recording)
+      assert.equal(feed.fragmentAt(P0 + D, 'start')?.recording, recording)
 
       fakeTime.advance(1)
 
-      expect(feed.fragmentAt(P0 + D, 'start')).toBeUndefined()
-      expect(recording.length).toBe(0)
+      assert.equal(feed.fragmentAt(P0 + D, 'start'), undefined)
+      assert.equal(recording.length, 0)
     })
 
     it('leaves no timer after a clear with a reader open on an ended recording, or after disposal', () => {
@@ -673,21 +673,21 @@ describe('servedRecording', () => {
       read.end()
       recorded(stream(1), feed).end()
 
-      expect(fakeTime.pending).toBe(1)
+      assert.equal(fakeTime.pending, 1)
 
       feed.clear()
 
-      expect(fakeTime.pending).toBe(0)
+      assert.equal(fakeTime.pending, 0)
 
       {
         using disposed = quietFeed()
 
         recorded(stream(1), disposed).end()
 
-        expect(fakeTime.pending).toBe(1)
+        assert.equal(fakeTime.pending, 1)
       }
 
-      expect(fakeTime.pending).toBe(0)
+      assert.equal(fakeTime.pending, 0)
     })
   })
 
@@ -696,10 +696,10 @@ describe('servedRecording', () => {
       const writer = new ProducerReferenceTimeWriter()
       const recording = recorded(skeletonPackets().map(packet => writer.writePacket(packet, WALL_CLOCK)))
 
-      expect(recording.length).toBe(2)
-      expect(recording.fragment(0)?.place).toBe(P0)
-      expect(recording.fragment(1)?.place).toBe(P0 + (62424n << 32n) / 15360n)
-      expect(recording.run?.sampleEntries.get(1)).toEqual({
+      assert.equal(recording.length, 2)
+      assert.equal(recording.fragment(0)?.place, P0)
+      assert.equal(recording.fragment(1)?.place, P0 + (62424n << 32n) / 15360n)
+      assert.deepEqual(recording.run?.sampleEntries.get(1), {
         codec: 'avc1.4d400a',
         height: 36,
         type: 'avc1',
@@ -765,23 +765,23 @@ describe('servedRecording', () => {
       const level = recording.levels.get(2)![0]
       const octets = level.fragments.map(({ bytes }) => bytes!.length)
 
-      expect(level.fragments.map(({ decodeTime, hangsFrom, timescaleDuration }) => [hangsFrom, decodeTime, timescaleDuration])).toEqual([
+      assert.deepEqual(level.fragments.map(({ decodeTime, hangsFrom, timescaleDuration }) => [hangsFrom, decodeTime, timescaleDuration]), [
         [0, 0n, FRAGMENT_TICKS],
         [1, FRAGMENT_TICKS, FRAGMENT_TICKS],
         [2, 2n * FRAGMENT_TICKS, FRAGMENT_TICKS],
       ])
-      expect(octetsOf(feed)).toBe(served + octets[0] + octets[1] + octets[2])
+      assert.equal(octetsOf(feed), served + octets[0] + octets[1] + octets[2])
 
       // A verdict on the third fragment keeps the one before it on, and the first goes with its level's fragment.
-      expect(recording.judged(P0 + 2n * D, true)).toBe(true)
-      expect([
+      assert.equal(recording.judged(P0 + 2n * D, true), true)
+      assert.deepEqual([
         held(recording),
         levelHeld(recording),
-      ]).toEqual([
+      ], [
         [false, true, true],
         [false, true, true],
       ])
-      expect(octetsOf(feed)).toBe(served * 2 / 3 + octets[1] + octets[2])
+      assert.equal(octetsOf(feed), served * 2 / 3 + octets[1] + octets[2])
     })
 
     it('releases a level\'s bytes with its served fragment past the ceiling, oldest first, a level\'s add past it releasing at once, with one alert', () => {
@@ -792,11 +792,11 @@ describe('servedRecording', () => {
       // Three quarters served and two eighths of levels stand at the ceiling, and a third eighth passes it.
       addLevel(recording, writer, [0, 1], EIGHTH)
 
-      expect([
+      assert.deepEqual([
         held(recording),
         levelHeld(recording),
         alerts,
-      ]).toEqual([
+      ], [
         [true, true, true],
         [true, true],
         [],
@@ -804,12 +804,12 @@ describe('servedRecording', () => {
 
       recording.add(levelFragment(writer, 2n * FRAGMENT_TICKS, EIGHTH), { tierId: 2 })
 
-      expect([
+      assert.deepEqual([
         held(recording),
         levelHeld(recording),
         octetsOf(feed),
         alerts.map(({ kind }) => kind),
-      ]).toEqual([
+      ], [
         [false, true, true],
         [false, true, true],
         SERVED_RECORDINGS_CEILING * 3 / 4,
@@ -831,11 +831,11 @@ describe('servedRecording', () => {
       recording.add(packets[4])
       recording.add(levelFragment(writer, 3n * FRAGMENT_TICKS, EIGHTH), { tierId: 2 })
 
-      expect([
+      assert.deepEqual([
         held(recording),
         levelHeld(recording),
         alerts.map(({ kind }) => kind),
-      ]).toEqual([
+      ], [
         [false, false, true, true],
         [false, false, true, true],
         ['store-full'],
@@ -849,11 +849,11 @@ describe('servedRecording', () => {
 
       addLevel(recording, writer, [0, 1])
 
-      expect([
+      assert.deepEqual([
         held(recording),
         recording.levels.get(2)![0].fragments,
         octetsOf(feed),
-      ]).toEqual([
+      ], [
         [false, false],
         [],
         0,
@@ -885,7 +885,7 @@ describe('servedRecording', () => {
 
       addLevel(released, ruleWriter, [0])
 
-      expect([
+      assert.deepEqual([
         held(recording),
         recording.levels.get(2)![0].fragments.map(({ bytes, decodeTime, hangsFrom, timescaleDuration }) => [
           hangsFrom,
@@ -896,7 +896,7 @@ describe('servedRecording', () => {
         octetsOf(feed) - octets,
         held(released),
         released.levels.get(2)![0].fragments,
-      ]).toEqual([
+      ], [
         [false, true],
         [
           [0, 0n, FRAGMENT_TICKS, undefined],
@@ -924,12 +924,12 @@ describe('servedRecording', () => {
       read.read(0)
       addLevel(read, readWriter, [0, 1])
 
-      expect([
+      assert.deepEqual([
         held(recording),
         recording.levels.get(2)![0].fragments,
         held(read),
         read.levels.get(2)![0].fragments,
-      ]).toEqual([
+      ], [
         [false],
         [],
         [false, false],
@@ -954,7 +954,7 @@ describe('servedRecording', () => {
         })), { tierId: 2 })
       }
 
-      expect(placedOf(recording)).toEqual([
+      assert.deepEqual(placedOf(recording), [
         [0, 142n],
         [0, 51341n],
         [1, 51342n],
@@ -972,7 +972,7 @@ describe('servedRecording', () => {
       // What the recording had placed each time it woke its waiters.
       const woken: [number, bigint][][] = []
 
-      vi.spyOn(recording, 'reconcile').mockImplementation(() => {
+      mock.method(recording, 'reconcile', () => {
         woken.push(placedOf(recording))
         reconcile()
       })
@@ -995,11 +995,11 @@ describe('servedRecording', () => {
       recording.add(packets[2])
       recording.add(packets[3])
 
-      expect([
+      assert.deepEqual([
         waiting,
         woken,
         octetsOf(feed) - served - packets[2].fragments[0].bytes.length - packets[3].fragments[0].bytes.length,
-      ]).toEqual([
+      ], [
         [[], octets],
         [
           [
@@ -1047,12 +1047,12 @@ describe('servedRecording', () => {
 
       recording.add(packets[2])
 
-      expect([
+      assert.deepEqual([
         waiting,
         cut(),
         recording.owed(),
         recording.levels.get(2)![0].fragments.map(({ bytes, hangsFrom }) => [hangsFrom, bytes]),
-      ]).toEqual([
+      ], [
         [
           [
             [0, served],
@@ -1096,7 +1096,7 @@ describe('servedRecording', () => {
       endLevel(recording, writer, 3n * FRAGMENT_TICKS)
       marks.push(settledOf(recording))
 
-      expect(marks).toEqual([0, 0, 1, 2, 3, Infinity])
+      assert.deepEqual(marks, [0, 0, 1, 2, 3, Infinity])
     })
 
     it('drops at a level run\'s end packet its waiting fragments that start at or after the end it names, no longer counted, keeps those before it waiting '
@@ -1132,7 +1132,7 @@ describe('servedRecording', () => {
 
       recording.add(packets[2])
 
-      expect([
+      assert.deepEqual([
         ended,
         unreached,
         [
@@ -1140,7 +1140,7 @@ describe('servedRecording', () => {
         ],
         placedOf(recording),
         settledOf(recording),
-      ]).toEqual([
+      ], [
         [-levels[1].fragments[0].bytes.length, 1],
         0,
         [2],
@@ -1162,7 +1162,7 @@ describe('servedRecording', () => {
       unusable.recording.add(unusable.writer.writePacket(mediaFragment({ decodeTime: FRAGMENT_TICKS, trackId: 1 }), WALL_CLOCK))
       dropped.recording.drop()
 
-      expect([
+      assert.deepEqual([
         octetsOf(feed),
         [ended, unusable].map(({ recording }) => [
           recording.closed,
@@ -1173,7 +1173,7 @@ describe('servedRecording', () => {
           runs.map(({ settled }) => settled),
           dropped.recording.levels.size,
         ],
-      ]).toEqual([
+      ], [
         [ended, unusable].reduce((total, { recording }) => total + recording.fragment(0)!.bytes!.length, 0),
         [
           [true, Infinity, []],
@@ -1210,10 +1210,10 @@ describe('servedRecording', () => {
       feed.holding = false
       recording.add(levelFragment(writer, 6n * FRAGMENT_TICKS, QUARTER), { tierId: 2 })
 
-      expect([
+      assert.deepEqual([
         kept,
         alerts.map(({ kind }) => kind),
-      ]).toEqual([
+      ], [
         [1, SERVED_RECORDINGS_CEILING / 2],
         ['store-full', 'store-full'],
       ])
@@ -1238,13 +1238,13 @@ describe('servedRecording', () => {
       ]
 
       // A verdict on the fourth fragment keeps the one before it on, and the second goes with the level's fragment placed on it.
-      expect(recording.judged(P0 + 3n * D, true)).toBe(true)
-      expect([
+      assert.equal(recording.judged(P0 + 3n * D, true), true)
+      assert.deepEqual([
         placed,
         held(recording),
         levelHeld(recording),
         octetsOf(feed),
-      ]).toEqual([
+      ], [
         [
           [
             [1, FRAGMENT_TICKS],
@@ -1266,11 +1266,11 @@ describe('servedRecording', () => {
 
       addLevel(recording, writer, [0])
 
-      expect([
+      assert.deepEqual([
         placedOf(recording),
         octetsOf(feed) - octets,
         settledOf(recording),
-      ]).toEqual([
+      ], [
         [],
         0,
         0,
@@ -1298,12 +1298,12 @@ describe('servedRecording', () => {
 
       recording.add(packets[2])
 
-      expect([
+      assert.deepEqual([
         ended,
         open(),
         placedOf(recording),
         settledOf(recording),
-      ]).toEqual([
+      ], [
         [
           [2],
           1,
@@ -1325,10 +1325,10 @@ describe('servedRecording', () => {
 
       addLevel(recording, writer, [0, 1])
 
-      expect([
+      assert.deepEqual([
         droppedOf(events),
         events.at(-1)?.sentence,
-      ]).toEqual([
+      ], [
         [
           ['released', 2, 4],
           ['released', 2, 4],
@@ -1351,7 +1351,7 @@ describe('servedRecording', () => {
 
       endLevel(recording, writer, 2n * FRAGMENT_TICKS)
 
-      expect(droppedOf(events)).toEqual([
+      assert.deepEqual(droppedOf(events), [
         ['past-run-end', 2, 4],
       ])
     })
@@ -1363,7 +1363,7 @@ describe('servedRecording', () => {
       recording.end()
       recording.end()
 
-      expect(droppedOf(events)).toEqual([
+      assert.deepEqual(droppedOf(events), [
         ['recording-ended', 2, 4],
       ])
     })
@@ -1374,7 +1374,7 @@ describe('servedRecording', () => {
 
       recording.add(writer.writePacket(mediaFragment({ decodeTime: FRAGMENT_TICKS, trackId: 1 }), WALL_CLOCK))
 
-      expect(droppedOf(events)).toEqual([
+      assert.deepEqual(droppedOf(events), [
         ['recording-unusable', 2, 4],
       ])
     })
@@ -1387,7 +1387,7 @@ describe('servedRecording', () => {
       recording.drop()
       recording.end()
 
-      expect(droppedOf(events)).toEqual([
+      assert.deepEqual(droppedOf(events), [
         ['recording-dropped', 2, 4],
       ])
     })
@@ -1403,10 +1403,10 @@ describe('servedRecording', () => {
       endLevel(recording, writer, 0n)
       recording.add(levelFragment(writer, 0n), { tierId: 2 })
 
-      expect([
+      assert.deepEqual([
         droppedOf(events),
         events[0]?.sentence,
-      ]).toEqual([
+      ], [
         [
           ['no-run', 3, 'none'],
           ['no-run', 2, 'none'],
@@ -1439,7 +1439,7 @@ describe('servedRecording', () => {
       recording.add(untimed({ baseMediaDecodeTime: undefined }), { tierId: 2 })
       recording.add(untimed({ baseMediaDecodeTime: undefined, duration: undefined }), { tierId: 2 })
 
-      expect(droppedOf(events)).toEqual([
+      assert.deepEqual(droppedOf(events), [
         ['untimed', 2, 4],
         ['untimed', 2, 'none'],
       ])
@@ -1466,10 +1466,10 @@ describe('servedRecording', () => {
         trackId: 1,
       }), WALL_CLOCK))
 
-      expect([
+      assert.deepEqual([
         waiting,
         droppedOf(events),
-      ]).toEqual([
+      ], [
         [
           ['outside', 2, 4],
         ],
@@ -1523,8 +1523,8 @@ describe('servedRecording', () => {
         const recordings = recordingsOf(feed, sensors, 1)
         const offsets = sensors.map((_, index) => (BigInt(index) << 32n) / (1000n * BigInt(count)))
 
-        expect(recordings.map(({ offset }) => offset)).toEqual(offsets)
-        expect(recordings.map(recording => recording.fragment(0)!.place)).toEqual(offsets.map(offset => ntpTime(WALL_CLOCK) + offset))
+        assert.deepEqual(recordings.map(({ offset }) => offset), offsets)
+        assert.deepEqual(recordings.map(recording => recording.fragment(0)!.place), offsets.map(offset => ntpTime(WALL_CLOCK) + offset))
 
         for (const [index, recording] of recordings.entries()) {
           const stamp = recording.fragment(0)!.place
@@ -1534,7 +1534,7 @@ describe('servedRecording', () => {
               -nanoseconds(64),
               nanoseconds(700),
             ]) {
-              expect(feed.sensorAt(BigInt.asUintN(64, stamp + milliseconds(step) + stray))).toBe(sensors[index])
+              assert.equal(feed.sensorAt(BigInt.asUintN(64, stamp + milliseconds(step) + stray)), sensors[index])
             }
           }
         }
@@ -1572,12 +1572,17 @@ describe('servedRecording', () => {
       }
 
       // The second sensor's recording is the newest, which a lookup across every recording would find first for either sensor's time.
-      expect(recordings.map(recording => hubTimes(recording).map(time => feed.fragmentAt(time, 'start')))).toEqual(recordings.map(recording => steps.map((_, index) => ({
-        fragment: recording.fragment(index),
-        recording,
-      }))))
-      expect(recordings.map(recording => hubTimes(recording).map(time => feed.judged(time, true)?.recording)))
-        .toEqual(recordings.map(recording => steps.map(() => recording)))
+      assert.deepEqual(
+        recordings.map(recording => hubTimes(recording).map(time => feed.fragmentAt(time, 'start'))),
+        recordings.map(recording => steps.map((_, index) => ({
+          fragment: recording.fragment(index),
+          recording,
+        }))),
+      )
+      assert.deepEqual(
+        recordings.map(recording => hubTimes(recording).map(time => feed.judged(time, true)?.recording)),
+        recordings.map(recording => steps.map(() => recording)),
+      )
     })
 
     it('names the sensor of the recording that gave up its bytes first in the store-full problem, the oldest recording\'s', () => {
@@ -1595,9 +1600,8 @@ describe('servedRecording', () => {
         newer.add(packet)
       }
 
-      expect(alerts).toEqual([
-        expect.objectContaining({ kind: 'store-full', sensorUUID: sensors[1] }),
-      ])
+      assert.equal(alerts.length, 1)
+      assert.partialDeepStrictEqual(alerts[0], { kind: 'store-full', sensorUUID: sensors[1] })
     })
   })
 })

@@ -1,9 +1,8 @@
 import type { CameraCapabilitiesPayload, ContributingSensorsPayload, SensorConfiguration } from './cameraSensors.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import {
   CameraSensorIntent,
@@ -146,54 +145,54 @@ describe('camera sensors', () => {
   it('encodes and decodes camera capabilities with one sensor', () => {
     const value = Buffer.from(CAMERA_CAPABILITIES_ONE_SENSOR_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeCameraCapabilities(CAMERA_CAPABILITIES_ONE_SENSOR), 'base64').toString('hex')).toBe(CAMERA_CAPABILITIES_ONE_SENSOR_HEX)
-    expect(decodeCameraCapabilities(value)).toEqual(CAMERA_CAPABILITIES_ONE_SENSOR)
+    assert.equal(Buffer.from(encodeCameraCapabilities(CAMERA_CAPABILITIES_ONE_SENSOR), 'base64').toString('hex'), CAMERA_CAPABILITIES_ONE_SENSOR_HEX)
+    assert.deepEqual(decodeCameraCapabilities(value), CAMERA_CAPABILITIES_ONE_SENSOR)
   })
 
   it('encodes and decodes camera capabilities with two sensors, their camera sensors item fragmenting', () => {
     const value = Buffer.from(CAMERA_CAPABILITIES_TWO_SENSORS_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeCameraCapabilities(CAMERA_CAPABILITIES_TWO_SENSORS), 'base64').toString('hex')).toBe(CAMERA_CAPABILITIES_TWO_SENSORS_HEX)
-    expect(decodeCameraCapabilities(value)).toEqual(CAMERA_CAPABILITIES_TWO_SENSORS)
+    assert.equal(Buffer.from(encodeCameraCapabilities(CAMERA_CAPABILITIES_TWO_SENSORS), 'base64').toString('hex'), CAMERA_CAPABILITIES_TWO_SENSORS_HEX)
+    assert.deepEqual(decodeCameraCapabilities(value), CAMERA_CAPABILITIES_TWO_SENSORS)
   })
 
   it('encodes and decodes camera capabilities listing no sensors, their camera sensors item of zero length', () => {
     const value = Buffer.from(CAMERA_CAPABILITIES_NO_SENSORS_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeCameraCapabilities(CAMERA_CAPABILITIES_NO_SENSORS), 'base64').toString('hex')).toBe(CAMERA_CAPABILITIES_NO_SENSORS_HEX)
-    expect(decodeCameraCapabilities(value)).toEqual(CAMERA_CAPABILITIES_NO_SENSORS)
+    assert.equal(Buffer.from(encodeCameraCapabilities(CAMERA_CAPABILITIES_NO_SENSORS), 'base64').toString('hex'), CAMERA_CAPABILITIES_NO_SENSORS_HEX)
+    assert.deepEqual(decodeCameraCapabilities(value), CAMERA_CAPABILITIES_NO_SENSORS)
   })
 
   it('encodes and decodes contributing sensors', () => {
     const value = Buffer.from(CONTRIBUTING_SENSORS_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeContributingSensors(CONTRIBUTING_SENSORS), 'base64').toString('hex')).toBe(CONTRIBUTING_SENSORS_HEX)
-    expect(decodeContributingSensors(value)).toEqual(CONTRIBUTING_SENSORS)
+    assert.equal(Buffer.from(encodeContributingSensors(CONTRIBUTING_SENSORS), 'base64').toString('hex'), CONTRIBUTING_SENSORS_HEX)
+    assert.deepEqual(decodeContributingSensors(value), CONTRIBUTING_SENSORS)
   })
 
   it('encodes and decodes an empty contributing sensors list', () => {
     const value = Buffer.from(CONTRIBUTING_SENSORS_EMPTY_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeContributingSensors(CONTRIBUTING_SENSORS_EMPTY), 'base64').toString('hex')).toBe(CONTRIBUTING_SENSORS_EMPTY_HEX)
-    expect(decodeContributingSensors(value)).toEqual(CONTRIBUTING_SENSORS_EMPTY)
+    assert.equal(Buffer.from(encodeContributingSensors(CONTRIBUTING_SENSORS_EMPTY), 'base64').toString('hex'), CONTRIBUTING_SENSORS_EMPTY_HEX)
+    assert.deepEqual(decodeContributingSensors(value), CONTRIBUTING_SENSORS_EMPTY)
   })
 
   it('ignores an unknown tag', () => {
     const value = Buffer.from(`${CAMERA_CAPABILITIES_ONE_SENSOR_HEX}ff0100`, 'hex').toString('base64')
 
-    expect(decodeCameraCapabilities(value)).toEqual(CAMERA_CAPABILITIES_ONE_SENSOR)
+    assert.deepEqual(decodeCameraCapabilities(value), CAMERA_CAPABILITIES_ONE_SENSOR)
   })
 
   it('refuses a value without its version, naming the field', () => {
     const value = Buffer.from(CAMERA_CAPABILITIES_ONE_SENSOR_HEX.replace(/^010101/, ''), 'hex').toString('base64')
 
-    expect(() => decodeCameraCapabilities(value)).toThrow('The Version field is missing.')
+    assert.throws(() => decodeCameraCapabilities(value), (error: Error) => error.message.includes('The Version field is missing.'))
   })
 
   it('decodes a sensor whose width is one byte long', () => {
     const value = Buffer.from(ONE_BYTE_SENSOR_WIDTH_CAPABILITIES_HEX, 'hex').toString('base64')
 
-    expect(decodeCameraCapabilities(value)).toEqual({
+    assert.deepEqual(decodeCameraCapabilities(value), {
       version: 1,
       cameraSensors: [
         {
@@ -207,12 +206,12 @@ describe('camera sensors', () => {
   it('refuses a sensor width three bytes long, naming the field', () => {
     const value = Buffer.from(CAMERA_CAPABILITIES_ONE_SENSOR_HEX.replace('02b201b001080102000f', '02b301b101090103000f00'), 'hex').toString('base64')
 
-    expect(() => decodeCameraCapabilities(value)).toThrow(RangeError)
-    expect(() => decodeCameraCapabilities(value)).toThrow('The Width field is 3 bytes long, but its format takes at most 2 bytes.')
+    assert.throws(() => decodeCameraCapabilities(value), RangeError)
+    assert.throws(() => decodeCameraCapabilities(value), { message: 'The Width field is 3 bytes long, but its format takes at most 2 bytes.' })
   })
 
   it('encodes a sensor uuid value from the uuid in either case', () => {
-    expect(sensorUUIDValue('a1b2c3d4-0000-4000-8000-000000000001')).toBe('obLD1AAAQACAAAAAAAAAAQ==')
-    expect(sensorUUIDValue('A1B2C3D4-0000-4000-8000-000000000001')).toBe('obLD1AAAQACAAAAAAAAAAQ==')
+    assert.equal(sensorUUIDValue('a1b2c3d4-0000-4000-8000-000000000001'), 'obLD1AAAQACAAAAAAAAAAQ==')
+    assert.equal(sensorUUIDValue('A1B2C3D4-0000-4000-8000-000000000001'), 'obLD1AAAQACAAAAAAAAAAQ==')
   })
 })

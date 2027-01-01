@@ -1,7 +1,6 @@
+import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
-import { afterEach, describe, it } from 'node:test'
-
-import { expect, vi } from 'vitest'
+import { afterEach, describe, it, mock } from 'node:test'
 
 import { failWrites, storedText } from '../../test-utils/storeFixtures.js'
 import { HAPStorage } from './HAPStorage.js'
@@ -16,9 +15,9 @@ describe('IdentifierCache', () => {
     it ('creates a cache to track usage and expiring keys', () => {
       const identifierCache = createIdentifierCache()
 
-      expect(identifierCache._usedCache).toBeNull()
+      assert.equal(identifierCache._usedCache, null)
       identifierCache.startTrackingUsage()
-      expect(identifierCache._usedCache).toEqual({})
+      assert.deepEqual(identifierCache._usedCache, {})
     })
   })
 
@@ -26,11 +25,11 @@ describe('IdentifierCache', () => {
     it ('creates a cache to track usage and expiring keys', () => {
       const identifierCache = createIdentifierCache()
 
-      expect(identifierCache._usedCache).toBeNull()
+      assert.equal(identifierCache._usedCache, null)
       identifierCache.startTrackingUsage()
-      expect(identifierCache._usedCache).toEqual({})
+      assert.deepEqual(identifierCache._usedCache, {})
       identifierCache.stopTrackingUsageAndExpireUnused()
-      expect(identifierCache._usedCache).toBeNull()
+      assert.equal(identifierCache._usedCache, null)
     })
   })
 
@@ -39,8 +38,8 @@ describe('IdentifierCache', () => {
       const identifierCache = createIdentifierCache()
 
       identifierCache.startTrackingUsage()
-      expect(identifierCache.getAID('first')).toBe(2)
-      expect(identifierCache.getAID('second')).toBe(3)
+      assert.equal(identifierCache.getAID('first'), 2)
+      assert.equal(identifierCache.getAID('second'), 3)
       identifierCache.stopTrackingUsageAndExpireUnused()
 
       // both accessories were removed from the bridge
@@ -48,7 +47,7 @@ describe('IdentifierCache', () => {
       identifierCache.stopTrackingUsageAndExpireUnused()
 
       identifierCache.startTrackingUsage()
-      expect(identifierCache.getAID('third')).toBe(4)
+      assert.equal(identifierCache.getAID('third'), 4)
       identifierCache.stopTrackingUsageAndExpireUnused()
     })
   })
@@ -60,13 +59,13 @@ describe('IdentifierCache', () => {
       const VALUE = 1
       identifierCache.setCache('foo', VALUE)
 
-      expect(identifierCache.getCache('foo')).toEqual(VALUE)
+      assert.deepEqual(identifierCache.getCache('foo'), VALUE)
     })
 
     it ('returns undefined if an item is not found in the cache', () => {
       const identifierCache = createIdentifierCache()
 
-      expect(identifierCache.getCache('foo')).toBeUndefined()
+      assert.equal(identifierCache.getCache('foo'), undefined)
     })
   })
 
@@ -78,7 +77,7 @@ describe('IdentifierCache', () => {
       identifierCache.setCache('foo', 1)
       identifierCache.setCache('foo', VALUE)
 
-      expect(identifierCache.getCache('foo')).toEqual(VALUE)
+      assert.deepEqual(identifierCache.getCache('foo'), VALUE)
     })
   })
 
@@ -87,7 +86,7 @@ describe('IdentifierCache', () => {
       const identifierCache = createIdentifierCache()
 
       const result = identifierCache.getAID('00')
-      expect(result).toEqual(2)
+      assert.deepEqual(result, 2)
     })
   })
 
@@ -96,21 +95,21 @@ describe('IdentifierCache', () => {
       const identifierCache = createIdentifierCache()
 
       const result = identifierCache.getIID('00', '11', 'subtype', '99')
-      expect(result).toEqual(2)
+      assert.deepEqual(result, 2)
     })
 
     it('creates an entry in the cache if the key is not found, without a characteristic UUID', () => {
       const identifierCache = createIdentifierCache()
 
       const result = identifierCache.getIID('00', '11', 'subtype')
-      expect(result).toEqual(2)
+      assert.deepEqual(result, 2)
     })
 
     it('creates an entry in the cache if the key is not found, without a service subtype or characteristic UUID', () => {
       const identifierCache = createIdentifierCache()
 
       const result = identifierCache.getIID('00', '11')
-      expect(result).toEqual(2)
+      assert.deepEqual(result, 2)
     })
 
     it('writes each ID under the key existing installs hold: the accessory and the service, then the subtype and the characteristic where given', () => {
@@ -121,7 +120,7 @@ describe('IdentifierCache', () => {
       identifierCache.getIID('00', '11', 'subtype', '99')
       identifierCache.getIID('00', '11', undefined, '99')
 
-      expect(Object.keys(identifierCache._cache).filter(key => !key.endsWith('nextIID'))).toEqual([
+      assert.deepEqual(Object.keys(identifierCache._cache).filter(key => !key.endsWith('nextIID')), [
         '00|11',
         '00|11|subtype',
         '00|11|subtype|99',
@@ -134,12 +133,12 @@ describe('IdentifierCache', () => {
     it('answers the key getIID writes for an accessory\'s service with no subtype, and that accessory\'s alone', () => {
       const identifierCache = createIdentifierCache()
 
-      expect(identifierCache.holdsService('00', '11')).toBe(false)
+      assert.equal(identifierCache.holdsService('00', '11'), false)
 
       identifierCache.getIID('00', '11')
 
-      expect(identifierCache.holdsService('00', '11')).toBe(true)
-      expect(identifierCache.holdsService('01', '11')).toBe(false)
+      assert.equal(identifierCache.holdsService('00', '11'), true)
+      assert.equal(identifierCache.holdsService('01', '11'), false)
     })
 
     it('answers nothing for the keys of a service with a subtype and of its characteristic', () => {
@@ -148,7 +147,7 @@ describe('IdentifierCache', () => {
       identifierCache.getIID('00', '11', 'subtype')
       identifierCache.getIID('00', '11', 'subtype', '99')
 
-      expect(identifierCache.holdsService('00', '11')).toBe(false)
+      assert.equal(identifierCache.holdsService('00', '11'), false)
     })
 
     it('marks nothing used inside a pass, which expires the key it read', () => {
@@ -157,11 +156,11 @@ describe('IdentifierCache', () => {
       identifierCache.getIID('00', '11')
       identifierCache.startTrackingUsage()
 
-      expect(identifierCache.holdsService('00', '11')).toBe(true)
+      assert.equal(identifierCache.holdsService('00', '11'), true)
 
       identifierCache.stopTrackingUsageAndExpireUnused()
 
-      expect(identifierCache.holdsService('00', '11')).toBe(false)
+      assert.equal(identifierCache.holdsService('00', '11'), false)
     })
   })
 
@@ -172,7 +171,7 @@ describe('IdentifierCache', () => {
       identifierCache.save()
 
       const saved = HAPStorage.storage().getItem(IdentifierCache.persistKey(identifierCache.username))
-      expect(saved).toEqual({
+      assert.deepEqual(saved, {
         cache: { foo: 1 },
       })
     })
@@ -180,14 +179,14 @@ describe('IdentifierCache', () => {
 
   describe('#save() without a change', () => {
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
     })
 
     function spyOnSaveWork() {
       return {
-        setItem: vi.spyOn(HAPStorage.storage(), 'setItem'),
-        stringify: vi.spyOn(JSON, 'stringify'),
-        createHash: vi.spyOn(crypto, 'createHash'),
+        setItem: mock.method(HAPStorage.storage(), 'setItem'),
+        stringify: mock.method(JSON, 'stringify'),
+        createHash: mock.method(crypto, 'createHash'),
       }
     }
 
@@ -204,9 +203,9 @@ describe('IdentifierCache', () => {
       identifierCache.stopTrackingUsageAndExpireUnused()
       identifierCache.save()
 
-      expect(spies.setItem).not.toHaveBeenCalled()
-      expect(spies.stringify).not.toHaveBeenCalled()
-      expect(spies.createHash).not.toHaveBeenCalled()
+      assert.equal(spies.setItem.mock.callCount(), 0)
+      assert.equal(spies.stringify.mock.callCount(), 0)
+      assert.equal(spies.createHash.mock.callCount(), 0)
     })
 
     it('does not write a cache again which was just loaded', () => {
@@ -218,8 +217,8 @@ describe('IdentifierCache', () => {
       const spies = spyOnSaveWork()
       loaded.save()
 
-      expect(spies.setItem).not.toHaveBeenCalled()
-      expect(spies.stringify).not.toHaveBeenCalled()
+      assert.equal(spies.setItem.mock.callCount(), 0)
+      assert.equal(spies.stringify.mock.callCount(), 0)
     })
 
     it('still saves after a new id was handed out', async () => {
@@ -231,9 +230,9 @@ describe('IdentifierCache', () => {
       identifierCache.getAID('other accessory')
       await identifierCache.save()
 
-      expect(spies.setItem).toHaveBeenCalledTimes(1)
+      assert.equal(spies.setItem.mock.callCount(), 1)
       // the file holds the new id, which the store's memory alone would not prove
-      expect(JSON.parse(storedText(IdentifierCache.persistKey('changed'))!)).toEqual({
+      assert.deepEqual(JSON.parse(storedText(IdentifierCache.persistKey('changed'))!), {
         cache: { 'accessory': 2, 'other accessory': 3, '|nextAID': 4 },
       })
     })
@@ -249,7 +248,7 @@ describe('IdentifierCache', () => {
           identifierCache.getAID('accessory')
           void identifierCache.save()
           await HAPStorage.storage().idle()
-          expect(storedText(key)).toBeUndefined()
+          assert.equal(storedText(key), undefined)
         } finally {
           failing?.restore()
         }
@@ -257,8 +256,8 @@ describe('IdentifierCache', () => {
         // The cache holds no change since its last save, which leaves the same save made again unchanged: it answers the record's retried write.
         await identifierCache.save()
 
-        expect(failing!.attempts()).toBe(1)
-        expect(JSON.parse(storedText(key)!)).toEqual({
+        assert.equal(failing!.attempts(), 1)
+        assert.deepEqual(JSON.parse(storedText(key)!), {
           cache: { 'accessory': 2, '|nextAID': 3 },
         })
       } finally {
@@ -278,8 +277,8 @@ describe('IdentifierCache', () => {
       identifierCache.stopTrackingUsageAndExpireUnused()
       identifierCache.save()
 
-      expect(spies.setItem).toHaveBeenCalledTimes(1)
-      expect(IdentifierCache.load('expired')!._cache).toEqual({ 'accessory': 2, '|nextAID': 4 })
+      assert.equal(spies.setItem.mock.callCount(), 1)
+      assert.deepEqual(IdentifierCache.load('expired')!._cache, { 'accessory': 2, '|nextAID': 4 })
     })
   })
 
@@ -287,18 +286,18 @@ describe('IdentifierCache', () => {
     it('removes the cache from file storage', () => {
       const identifierCache = createIdentifierCache()
       identifierCache.save()
-      expect(HAPStorage.storage().getItem(IdentifierCache.persistKey(identifierCache.username))).toBeDefined()
+      assert.notEqual(HAPStorage.storage().getItem(IdentifierCache.persistKey(identifierCache.username)), undefined)
 
       IdentifierCache.remove(identifierCache.username)
 
-      expect(HAPStorage.storage().getItem(IdentifierCache.persistKey(identifierCache.username))).toBeUndefined()
+      assert.equal(HAPStorage.storage().getItem(IdentifierCache.persistKey(identifierCache.username)), undefined)
     })
   })
 
   describe('persistKey()', () => {
     it('returns a correctly formatted key for persistence', () => {
       const key = IdentifierCache.persistKey('username')
-      expect(key).toEqual('IdentifierCache.USERNAME.json')
+      assert.deepEqual(key, 'IdentifierCache.USERNAME.json')
     })
   })
 })

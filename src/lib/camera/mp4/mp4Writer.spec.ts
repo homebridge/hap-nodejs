@@ -2,10 +2,10 @@ import type { Mp4Box, Mp4Sample } from './mp4Boxes.js'
 import type { Mp4StreamSample, Mp4StreamTracks } from './Mp4StreamReader.js'
 import type { SegmentRun } from './mp4Writer.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
+import { isDeepStrictEqual } from 'node:util'
 
 import { box, hvcC, initializationSegment, opusSampleEntry, streamTracksOf, uint32, visualSampleEntry } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
@@ -236,8 +236,8 @@ describe('mp4Writer', () => {
     const [video, audio] = trackBoxes
     const written = readTrackBoxEntryBytes(segment, video)!
 
-    expect(walkBoxes(segment).complete).toBe(true)
-    expect(treeOf(segment)).toEqual([
+    assert.equal(walkBoxes(segment).complete, true)
+    assert.deepEqual(treeOf(segment), [
       { type: 'ftyp' },
       {
         children: [
@@ -258,41 +258,41 @@ describe('mp4Writer', () => {
 
     const ftyp = only(segment, 'ftyp')
 
-    expect(segment.subarray(ftyp.payload, ftyp.end)).toEqual(Buffer.concat([
+    assert.deepEqual(segment.subarray(ftyp.payload, ftyp.end), Buffer.concat([
       Buffer.from('iso5', 'latin1'),
       uint32(512),
       Buffer.from('iso5iso6mp41', 'latin1'),
     ]))
-    expect(trackBoxes.map(({ track }) => track)).toEqual([
+    assert.deepEqual(trackBoxes.map(({ track }) => track), [
       { handler: 'vide', id: 1, timescale: 90000 },
       { handler: 'soun', id: 2, timescale: 48000 },
     ])
-    expect(readVideoTrackBox(trackBoxes)).toBe(video)
-    expect(readTrackBoxEntry(segment, video)).toStrictEqual({
+    assert.equal(readVideoTrackBox(trackBoxes), video)
+    assert.deepEqual(readTrackBoxEntry(segment, video), {
       codec: 'hvc1.1.6.L120.90',
       height: 36,
       type: 'hvc1',
       width: 64,
     })
-    expect(readTrackBoxEntry(segment, audio)).toStrictEqual({ channels: 1, codec: 'Opus', type: 'Opus' })
-    expect(readTrackBoxEntryBytes(segment, audio)).toEqual(OPUS_ENTRY)
+    assert.deepEqual(readTrackBoxEntry(segment, audio), { channels: 1, codec: 'Opus', type: 'Opus' })
+    assert.deepEqual(readTrackBoxEntryBytes(segment, audio), OPUS_ENTRY)
     // The written entry holds the stream's fields and boxes, its hvcC's parameter set arrays marked complete where the stream's are not, and every other
     // octet as the stream wrote it.
-    expect(written.subarray(8, 8 + 78)).toEqual(STREAM_VIDEO_ENTRY.subarray(8, 8 + 78))
-    expect(arraysOf(STREAM_VIDEO_ENTRY)).toEqual([
+    assert.deepEqual(written.subarray(8, 8 + 78), STREAM_VIDEO_ENTRY.subarray(8, 8 + 78))
+    assert.deepEqual(arraysOf(STREAM_VIDEO_ENTRY), [
       [32, 1],
       [33, 1],
       [34, 1],
     ])
-    expect(arraysOf(written)).toEqual([
+    assert.deepEqual(arraysOf(written), [
       [0x80 | 32, 1],
       [0x80 | 33, 1],
       [0x80 | 34, 1],
     ])
-    expect(Array.from(written.subarray(8 + 78)).filter((octet, at) => octet !== STREAM_VIDEO_ENTRY[8 + 78 + at])).toEqual([0x80 | 32, 0x80 | 33, 0x80 | 34])
-    expect(written).toHaveLength(STREAM_VIDEO_ENTRY.length)
-    expect(readTrackBoxParameterSets(segment, video, { lengthSize: 4, limit: 16384 })?.units).toEqual(HEVC_SETS)
-    expect(readSampleDefaults(segment, moov)).toEqual(new Map([
+    assert.deepEqual(Array.from(written.subarray(8 + 78)).filter((octet, at) => octet !== STREAM_VIDEO_ENTRY[8 + 78 + at]), [0x80 | 32, 0x80 | 33, 0x80 | 34])
+    assert.equal(written.length, STREAM_VIDEO_ENTRY.length)
+    assert.deepEqual(readTrackBoxParameterSets(segment, video, { lengthSize: 4, limit: 16384 })?.units, HEVC_SETS)
+    assert.deepEqual(readSampleDefaults(segment, moov), new Map([
       [
         1,
         { duration: 0, flags: 0, size: 0 },
@@ -306,11 +306,11 @@ describe('mp4Writer', () => {
     const pictureAlone = writeInitializationSegment({ video: STREAM.video! })
     const aloneMoov = only(pictureAlone, 'moov')
 
-    expect(readTrackBoxes(pictureAlone, aloneMoov).map(({ track }) => track)).toEqual([
+    assert.deepEqual(readTrackBoxes(pictureAlone, aloneMoov).map(({ track }) => track), [
       { handler: 'vide', id: 1, timescale: 90000 },
     ])
-    expect(treeOf(pictureAlone)[1].children!.map(({ type }) => type)).toEqual(['mvhd', 'trak', 'mvex'])
-    expect(readSampleDefaults(pictureAlone, aloneMoov).size).toBe(1)
+    assert.deepEqual(treeOf(pictureAlone)[1].children!.map(({ type }) => type), ['mvhd', 'trak', 'mvex'])
+    assert.equal(readSampleDefaults(pictureAlone, aloneMoov).size, 1)
 
     // The parameter sets handed in out of their types' order, an SEI among them.
     const handed = writeInitializationSegment({
@@ -324,16 +324,17 @@ describe('mp4Writer', () => {
     })
     const [handedVideo] = readTrackBoxes(handed, only(handed, 'moov'))
 
-    expect(BARE.video?.parameterSets).toHaveLength(0)
-    expect(readTrackBoxParameterSets(handed, handedVideo, { lengthSize: 4, limit: 16384 })?.units).toEqual([...HEVC_SETS, SEI])
-    expect(arraysOf(readTrackBoxEntryBytes(handed, handedVideo)!)).toEqual([
+    assert.equal(BARE.video?.parameterSets.length, 0)
+    assert.deepEqual(readTrackBoxParameterSets(handed, handedVideo, { lengthSize: 4, limit: 16384 })?.units, [...HEVC_SETS, SEI])
+    assert.deepEqual(arraysOf(readTrackBoxEntryBytes(handed, handedVideo)!), [
       [0x80 | 32, 1],
       [0x80 | 33, 1],
       [0x80 | 34, 1],
       [39, 1],
     ])
-    expect(() => writeInitializationSegment({ video: BARE.video! })).toThrow(new RangeError('The stream\'s video track carries no parameter sets in its '
-      + 'sample entry and none were given, and an hvc1 sample entry cannot be decoded without them.'))
+    assert.throws(() => writeInitializationSegment({ video: BARE.video! }), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(
+      'The stream\'s video track carries no parameter sets in its sample entry and none were given, and an hvc1 sample entry cannot be decoded without them.',
+    )))
   })
 
   it('writes a movie of one keyframe that reads back as one picture track holding that keyframe alone, sync, at decode time 0 with the duration given, '
@@ -342,10 +343,10 @@ describe('mp4Writer', () => {
     const movie = writeKeyframeMovie({ duration: 3000, keyframe, video: STREAM.video! })
     const { samples, tracks } = readMovie(movie)
 
-    expect(tracks.audio).toBeUndefined()
-    expect(tracks.video).toMatchObject({ height: 36, timescale: 90000, width: 64 })
-    expect(tracks.video!.parameterSets).toEqual(STREAM.video!.parameterSets)
-    expect(samples).toEqual([
+    assert.equal(tracks.audio, undefined)
+    assert.partialDeepStrictEqual(tracks.video, { height: 36, timescale: 90000, width: 64 })
+    assert.deepEqual(tracks.video!.parameterSets, STREAM.video!.parameterSets)
+    assert.deepEqual(samples, [
       {
         compositionOffset: 0,
         data: keyframe,
@@ -355,8 +356,10 @@ describe('mp4Writer', () => {
         track: tracks.video,
       },
     ])
-    expect(movie.subarray(0, writeKeyframeInitializationSegment({ keyframe, video: STREAM.video! }).length))
-      .toEqual(writeInitializationSegment({ video: STREAM.video! }))
+    assert.deepEqual(
+      movie.subarray(0, writeKeyframeInitializationSegment({ keyframe, video: STREAM.video! }).length),
+      writeInitializationSegment({ video: STREAM.video! }),
+    )
   })
 
   it('writes a keyframe\'s initialization segment and movie under the keyframe\'s own parameter sets for a picture whose description holds none, and '
@@ -364,25 +367,24 @@ describe('mp4Writer', () => {
     const keyframe = tierFrameData(HEVC[0])
     const { samples, tracks } = readMovie(writeKeyframeMovie({ duration: 1500, keyframe, video: BARE.video! }))
 
-    expect(BARE.video!.parameterSets).toHaveLength(0)
-    expect(tracks.video!.parameterSets).toEqual(tierFrameData(HEVC_SETS))
-    expect(samples.map(({ data, duration }) => [data, duration])).toEqual([
+    assert.equal(BARE.video!.parameterSets.length, 0)
+    assert.deepEqual(tracks.video!.parameterSets, tierFrameData(HEVC_SETS))
+    assert.deepEqual(samples.map(({ data, duration }) => [data, duration]), [
       [keyframe, 1500],
     ])
-    expect(writeKeyframeInitializationSegment({ audio: STREAM.audio, keyframe, video: BARE.video! }))
-      .toEqual(writeInitializationSegment({
-        audio: STREAM.audio,
-        parameterSets: tierFrameData(HEVC_SETS),
-        video: BARE.video!,
-      }))
+    assert.deepEqual(writeKeyframeInitializationSegment({ audio: STREAM.audio, keyframe, video: BARE.video! }), writeInitializationSegment({
+      audio: STREAM.audio,
+      parameterSets: tierFrameData(HEVC_SETS),
+      video: BARE.video!,
+    }))
 
     // A frame after the keyframe carries no parameter set, which means a picture whose description holds none has none at all.
     const bare = tierFrameData(HEVC[1])
     const refusal = new RangeError('The stream\'s video track carries no parameter sets in its sample entry and none were given, and an hvc1 sample entry '
       + 'cannot be decoded without them.')
 
-    expect(() => writeKeyframeInitializationSegment({ keyframe: bare, video: BARE.video! })).toThrow(refusal)
-    expect(() => writeKeyframeMovie({ duration: 1500, keyframe: bare, video: BARE.video! })).toThrow(refusal)
+    assert.throws(() => writeKeyframeInitializationSegment({ keyframe: bare, video: BARE.video! }), (thrown: unknown) => isDeepStrictEqual(thrown, refusal))
+    assert.throws(() => writeKeyframeMovie({ duration: 1500, keyframe: bare, video: BARE.video! }), (thrown: unknown) => isDeepStrictEqual(thrown, refusal))
   })
 
   it('writes the header fields ffmpeg writes: the sound track header\'s alternate group 1 and full volume, the picture\'s width and height in 16.16 fixed '
@@ -405,13 +407,13 @@ describe('mp4Writer', () => {
     const pictureAlone = writeInitializationSegment({ video: STREAM.video! })
     const traks = walkBoxes(segment, only(segment, 'moov').payload, only(segment, 'moov').end).boxes.filter(({ type }) => type === 'trak')
 
-    expect(traks.map(trak => headerOf(segment, trak))).toEqual([
+    assert.deepEqual(traks.map(trak => headerOf(segment, trak)), [
       [0, 0, 64 * 0x10000, 36 * 0x10000],
       [1, 0x0100, 0, 0],
     ])
-    expect(headerOf(pictureAlone, childOf(pictureAlone, only(pictureAlone, 'moov'), 'trak'))).toEqual([0, 0, 64 * 0x10000, 36 * 0x10000])
-    expect(movieTimescaleOf(segment)).toBe(48000)
-    expect(movieTimescaleOf(pictureAlone)).toBe(1000)
+    assert.deepEqual(headerOf(pictureAlone, childOf(pictureAlone, only(pictureAlone, 'moov'), 'trak')), [0, 0, 64 * 0x10000, 36 * 0x10000])
+    assert.equal(movieTimescaleOf(segment), 48000)
+    assert.equal(movieTimescaleOf(pictureAlone), 1000)
   })
 
   it('writes a segment whose every sample reads back through the box readers with its octets, decode time past 2^32, duration, size, sync flag and signed '
@@ -461,19 +463,19 @@ describe('mp4Writer', () => {
     const moof = only(segment, 'moof')
     const mdat = only(segment, 'mdat')
 
-    expect(walkBoxes(segment)).toMatchObject({ complete: true })
-    expect(walkBoxes(segment).boxes.map(({ type }) => type)).toEqual(['moof', 'mdat'])
-    expect(walkBoxes(segment, moof.payload, moof.end).boxes.map(({ type }) => type)).toEqual(['mfhd', 'traf', 'traf'])
-    expect(segment.readUInt32BE(moof.payload + 12)).toBe(7)
-    expect(mdat.end - mdat.payload).toBe([
+    assert.partialDeepStrictEqual(walkBoxes(segment), { complete: true })
+    assert.deepEqual(walkBoxes(segment).boxes.map(({ type }) => type), ['moof', 'mdat'])
+    assert.deepEqual(walkBoxes(segment, moof.payload, moof.end).boxes.map(({ type }) => type), ['mfhd', 'traf', 'traf'])
+    assert.equal(segment.readUInt32BE(moof.payload + 12), 7)
+    assert.equal(mdat.end - mdat.payload, [
       ...video.samples,
       ...audio.samples,
     ].reduce((total, { data }) => total + data.length, 0))
-    expect(readTrackFragments(segment, moof)).toEqual([
+    assert.deepEqual(readTrackFragments(segment, moof), [
       { baseMediaDecodeTime: 2n ** 32n + 3000n, duration: 9003n, trackId: 1 },
       { baseMediaDecodeTime: 96000n, duration: 1920n, trackId: 2 },
     ])
-    expect(samplesOf(segment, 1)).toEqual([
+    assert.deepEqual(samplesOf(segment, 1), [
       {
         compositionOffset: 6000,
         data: video.samples[0].data,
@@ -499,7 +501,7 @@ describe('mp4Writer', () => {
         sync: false,
       },
     ])
-    expect(samplesOf(segment, 2)).toEqual([
+    assert.deepEqual(samplesOf(segment, 2), [
       {
         compositionOffset: 0,
         data: audio.samples[0].data,
@@ -526,8 +528,8 @@ describe('mp4Writer', () => {
       }),
       writeSegment({ sequenceNumber: 9, video }),
     ]) {
-      expect(readTrackFragments(silent, only(silent, 'moof')).map(({ trackId }) => trackId)).toEqual([1])
-      expect(samplesOf(silent, 1).map(({ data }) => data)).toEqual(video.samples.map(({ data }) => data))
+      assert.deepEqual(readTrackFragments(silent, only(silent, 'moof')).map(({ trackId }) => trackId), [1])
+      assert.deepEqual(samplesOf(silent, 1).map(({ data }) => data), video.samples.map(({ data }) => data))
     }
 
     const writer = new ProducerReferenceTimeWriter()
@@ -542,12 +544,12 @@ describe('mp4Writer', () => {
     recording.add(initialization)
     recording.add(fragment)
 
-    expect(initialization.initialization?.video).toEqual({ handler: 'vide', id: 1, timescale: 90000 })
-    expect(fragment.fragments).toHaveLength(1)
-    expect(fragment.fragments[0].runs.map(({ duration }) => duration)).toEqual([9003n, 1920n])
-    expect(recording.closed).toBe(false)
-    expect(recording.length).toBe(1)
-    expect(recording.fragment(0)?.timescaleDuration).toBe(9003n)
+    assert.deepEqual(initialization.initialization?.video, { handler: 'vide', id: 1, timescale: 90000 })
+    assert.equal(fragment.fragments.length, 1)
+    assert.deepEqual(fragment.fragments[0].runs.map(({ duration }) => duration), [9003n, 1920n])
+    assert.equal(recording.closed, false)
+    assert.equal(recording.length, 1)
+    assert.equal(recording.fragment(0)?.timescaleDuration, 9003n)
     recordings[Symbol.dispose]()
   })
 
@@ -556,11 +558,11 @@ describe('mp4Writer', () => {
     const bytes = writeProducerReferenceTime(2, 2n ** 64n + 2n ** 63n + 5n, 2n ** 64n + 2n ** 63n + 960n)
     const walk = walkBoxes(bytes)
 
-    expect(bytes).toHaveLength(32)
-    expect(walk).toMatchObject({ complete: true })
-    expect(walk.boxes.map(({ type }) => type)).toEqual(['prft'])
-    expect(bytes.readUInt32BE(8)).toBe(0x01000018)
-    expect(readProducerReferenceTime(bytes, walk.boxes[0])).toEqual({
+    assert.equal(bytes.length, 32)
+    assert.partialDeepStrictEqual(walk, { complete: true })
+    assert.deepEqual(walk.boxes.map(({ type }) => type), ['prft'])
+    assert.equal(bytes.readUInt32BE(8), 0x01000018)
+    assert.deepEqual(readProducerReferenceTime(bytes, walk.boxes[0]), {
       mediaTime: 2n ** 63n + 960n,
       ntpTime: 2n ** 63n + 5n,
       trackId: 2,

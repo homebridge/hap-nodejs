@@ -1,8 +1,7 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import { beforeEach, describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { HAPEncryption } from './eventedhttp.js'
 import * as hapCrypto from './hapCrypto.js'
@@ -39,13 +38,13 @@ describe('hapCrypto', () => {
 
     it('should encrypt chacha20-poly1305 correctly', () => {
       const encrypted = hapCrypto.chacha20_poly1305_encryptAndSeal(key, nonce, aad, input)
-      expect(encrypted.ciphertext.toString('hex')).toBe(output.toString('hex'))
-      expect(encrypted.authTag.toString('hex')).toBe(tag.toString('hex'))
+      assert.equal(encrypted.ciphertext.toString('hex'), output.toString('hex'))
+      assert.equal(encrypted.authTag.toString('hex'), tag.toString('hex'))
     })
 
     it('should decrypt chacha20-poly1305 correctly', () => {
       const plaintext = hapCrypto.chacha20_poly1305_decryptAndVerify(key, nonce, aad, output, tag)
-      expect(plaintext.toString('hex')).toBe(input.toString('hex'))
+      assert.equal(plaintext.toString('hex'), input.toString('hex'))
     })
 
     it('should fail verification on manipulated data', () => {
@@ -53,7 +52,7 @@ describe('hapCrypto', () => {
       output.copy(manipulated)
       manipulated[3] = 5
 
-      expect(() => hapCrypto.chacha20_poly1305_decryptAndVerify(key, nonce, aad, manipulated, tag)).toThrow()
+      assert.throws(() => hapCrypto.chacha20_poly1305_decryptAndVerify(key, nonce, aad, manipulated, tag))
     })
   })
 
@@ -66,7 +65,7 @@ describe('hapCrypto', () => {
       const result = fromHex('f81b8748 1a18b664 936daeb2 22f58cba 0ebc55f5 c85996b9 f1cb396c 327b70bb')
 
       const hkdf = hapCrypto.HKDF('sha512', salt, ikm, info, 32)
-      expect(hkdf.toString('hex')).toBe(result.toString('hex'))
+      assert.equal(hkdf.toString('hex'), result.toString('hex'))
     })
   })
 
@@ -98,16 +97,16 @@ describe('hapCrypto', () => {
       it(`should derive the same ${hash} key for the salt "${salt}"`, () => {
         const key = hapCrypto.HKDF(hash, Buffer.from(salt), Buffer.from(ikm), Buffer.from(info), expected.length / 2)
 
-        expect(key).toBeInstanceOf(Buffer)
-        expect(key.toString('hex')).toBe(expected)
+        assert.ok(key instanceof Buffer)
+        assert.equal(key.toString('hex'), expected)
       })
     }
 
     it('should accept an empty salt and a size of 64 bytes', () => {
       const key = hapCrypto.HKDF('sha512', Buffer.alloc(0), Buffer.from('ikm'), Buffer.from('info'), 64)
 
-      expect(key).toHaveLength(64)
-      expect(key.toString('hex').startsWith('3a602ee52593d4f927d57495b18ea66a5f4cf7dfdb1a7ddaf22459db5d3da294')).toBe(true)
+      assert.equal(key.length, 64)
+      assert.equal(key.toString('hex').startsWith('3a602ee52593d4f927d57495b18ea66a5f4cf7dfdb1a7ddaf22459db5d3da294'), true)
     })
   })
 
@@ -145,7 +144,7 @@ describe('hapCrypto', () => {
       const encrypted = hapCrypto.layerEncrypt(message0, serverEncryption)
 
       const decrypted = hapCrypto.layerDecrypt(encrypted, clientEncryption)
-      expect(decrypted).toEqual(message0)
+      assert.deepEqual(decrypted, message0)
     })
 
     it('multiple frames encryption and decryption', () => {
@@ -154,7 +153,7 @@ describe('hapCrypto', () => {
       const encrypted2 = hapCrypto.layerEncrypt(message2, serverEncryption)
 
       const decrypted = hapCrypto.layerDecrypt(Buffer.concat([encrypted0, encrypted1, encrypted2]), clientEncryption)
-      expect(decrypted).toEqual(Buffer.concat([message0, message1, message2]))
+      assert.deepEqual(decrypted, Buffer.concat([message0, message1, message2]))
     })
 
     it('multiple frames encryption and decryption intertwined', () => {
@@ -166,10 +165,10 @@ describe('hapCrypto', () => {
       const C_encrypted1 = hapCrypto.layerEncrypt(message3, clientEncryption)
 
       const S_decrypted = hapCrypto.layerDecrypt(Buffer.concat([S_encrypted0, S_encrypted1, S_encrypted2]), clientEncryption)
-      expect(S_decrypted).toEqual(Buffer.concat([message0, message1, message2]))
+      assert.deepEqual(S_decrypted, Buffer.concat([message0, message1, message2]))
 
       const C_decrypted = hapCrypto.layerDecrypt(Buffer.concat([C_encrypted0, C_encrypted1]), serverEncryption)
-      expect(C_decrypted).toEqual(Buffer.concat([message1, message3]))
+      assert.deepEqual(C_decrypted, Buffer.concat([message1, message3]))
     })
 
     it('large message encryption and decryption (multi-chunk)', () => {
@@ -177,7 +176,7 @@ describe('hapCrypto', () => {
       const largeMessage = crypto.randomBytes(3000)
       const encrypted = hapCrypto.layerEncrypt(largeMessage, serverEncryption)
       const decrypted = hapCrypto.layerDecrypt(encrypted, clientEncryption)
-      expect(decrypted).toEqual(largeMessage)
+      assert.deepEqual(decrypted, largeMessage)
     })
 
     it('incomplete frames decryption; first', () => {
@@ -188,7 +187,7 @@ describe('hapCrypto', () => {
       const C_encrypted0 = hapCrypto.layerEncrypt(message2, clientEncryption)
       const C_encrypted1 = hapCrypto.layerEncrypt(message3, clientEncryption)
 
-      expect(hapCrypto.layerDecrypt(C_encrypted0.subarray(0, 5), serverEncryption)).toEqual(Buffer.alloc(0))
+      assert.deepEqual(hapCrypto.layerDecrypt(C_encrypted0.subarray(0, 5), serverEncryption), Buffer.alloc(0))
 
       const S_decrypted0 = hapCrypto.layerDecrypt(
         Buffer.concat([
@@ -197,7 +196,7 @@ describe('hapCrypto', () => {
         ]),
         clientEncryption,
       )
-      expect(S_decrypted0).toEqual(message0)
+      assert.deepEqual(S_decrypted0, message0)
 
       const C_decrypted = hapCrypto.layerDecrypt(
         Buffer.concat([
@@ -206,7 +205,7 @@ describe('hapCrypto', () => {
         ]),
         serverEncryption,
       )
-      expect(C_decrypted).toEqual(Buffer.concat([message2, message3]))
+      assert.deepEqual(C_decrypted, Buffer.concat([message2, message3]))
 
       const S_decrypted1 = hapCrypto.layerDecrypt(
         Buffer.concat([
@@ -215,7 +214,7 @@ describe('hapCrypto', () => {
         ]),
         clientEncryption,
       )
-      expect(S_decrypted1).toEqual(Buffer.concat([message1, message2]))
+      assert.deepEqual(S_decrypted1, Buffer.concat([message1, message2]))
     })
 
     it('incomplete frames decryption; split within the length header', () => {
@@ -225,8 +224,8 @@ describe('hapCrypto', () => {
       ])
       const splitAt = 2 + message0.length + 16 + 1 // the first byte of the second frame's length header
 
-      expect(hapCrypto.layerDecrypt(encrypted.subarray(0, splitAt), clientEncryption)).toEqual(message0)
-      expect(hapCrypto.layerDecrypt(encrypted.subarray(splitAt), clientEncryption)).toEqual(message1)
+      assert.deepEqual(hapCrypto.layerDecrypt(encrypted.subarray(0, splitAt), clientEncryption), message0)
+      assert.deepEqual(hapCrypto.layerDecrypt(encrypted.subarray(splitAt), clientEncryption), message1)
     })
   })
 
@@ -239,8 +238,8 @@ describe('hapCrypto', () => {
     const shared = fromHex('4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742')
 
     it('should compute the shared secret of the RFC 7748 test vector', () => {
-      expect(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(alicePrivate, bobPublic))).toEqual(shared)
-      expect(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(bobPrivate, alicePublic))).toEqual(shared)
+      assert.deepEqual(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(alicePrivate, bobPublic)), shared)
+      assert.deepEqual(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(bobPrivate, alicePublic)), shared)
     })
 
     // RFC 7748, section 5.2: its X25519 vectors, and the value after one iteration of its iterated test, whose scalar and u-coordinate are each the base point.
@@ -265,7 +264,7 @@ describe('hapCrypto', () => {
       },
     ]) {
       it(`should compute the output u-coordinate of ${name} of RFC 7748, section 5.2`, () => {
-        expect(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(fromHex(scalar), fromHex(u)))).toEqual(fromHex(output))
+        assert.deepEqual(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(fromHex(scalar), fromHex(u))), fromHex(output))
       })
     }
 
@@ -278,8 +277,8 @@ describe('hapCrypto', () => {
 
       for (let i = 0; i < 10; i++) {
         const keyPair = hapCrypto.generateCurve25519KeyPair()
-        expect(keyPair.secretKey.length).toBe(32)
-        expect(Buffer.from(keyPair.publicKey)).toEqual(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(keyPair.secretKey, basePoint)))
+        assert.equal(keyPair.secretKey.length, 32)
+        assert.deepEqual(Buffer.from(keyPair.publicKey), Buffer.from(hapCrypto.generateCurve25519SharedSecKey(keyPair.secretKey, basePoint)))
       }
     })
 
@@ -287,8 +286,10 @@ describe('hapCrypto', () => {
       for (let i = 0; i < 10; i++) {
         const ours = hapCrypto.generateCurve25519KeyPair()
         const theirs = hapCrypto.generateCurve25519KeyPair()
-        expect(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(ours.secretKey, theirs.publicKey)))
-          .toEqual(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(theirs.secretKey, ours.publicKey)))
+        assert.deepEqual(
+          Buffer.from(hapCrypto.generateCurve25519SharedSecKey(ours.secretKey, theirs.publicKey)),
+          Buffer.from(hapCrypto.generateCurve25519SharedSecKey(theirs.secretKey, ours.publicKey)),
+        )
       }
     })
 
@@ -302,13 +303,13 @@ describe('hapCrypto', () => {
         'ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
       ].map(fromHex)
       for (const publicKey of smallOrder) {
-        expect(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(secretKey, publicKey))).toEqual(Buffer.alloc(32))
+        assert.deepEqual(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(secretKey, publicKey)), Buffer.alloc(32))
       }
     })
 
     it('should reject keys of the wrong size', () => {
-      expect(() => hapCrypto.generateCurve25519SharedSecKey(Buffer.alloc(31), alicePublic)).toThrow()
-      expect(() => hapCrypto.generateCurve25519SharedSecKey(alicePrivate, Buffer.alloc(33))).toThrow()
+      assert.throws(() => hapCrypto.generateCurve25519SharedSecKey(Buffer.alloc(31), alicePublic))
+      assert.throws(() => hapCrypto.generateCurve25519SharedSecKey(alicePrivate, Buffer.alloc(33)))
     })
   })
 
@@ -369,8 +370,8 @@ describe('hapCrypto', () => {
       },
     ]) {
       it(`should sign and verify ${name} of RFC 8032, section 7.1`, () => {
-        expect(hapCrypto.ed25519Sign(fromHex(message), fromHex(seed + publicKey))).toEqual(fromHex(signature))
-        expect(hapCrypto.ed25519Verify(fromHex(message), fromHex(signature), fromHex(publicKey))).toBe(true)
+        assert.deepEqual(hapCrypto.ed25519Sign(fromHex(message), fromHex(seed + publicKey)), fromHex(signature))
+        assert.equal(hapCrypto.ed25519Verify(fromHex(message), fromHex(signature), fromHex(publicKey)), true)
       })
     }
 
@@ -378,9 +379,9 @@ describe('hapCrypto', () => {
       for (let i = 0; i < 10; i++) {
         const keyPair = hapCrypto.generateEd25519KeyPair()
         const message = crypto.randomBytes(i * 17)
-        expect(keyPair.secretKey.length).toBe(64)
-        expect(Buffer.from(keyPair.secretKey.subarray(32))).toEqual(Buffer.from(keyPair.publicKey))
-        expect(hapCrypto.ed25519Verify(message, hapCrypto.ed25519Sign(message, keyPair.secretKey), keyPair.publicKey)).toBe(true)
+        assert.equal(keyPair.secretKey.length, 64)
+        assert.deepEqual(Buffer.from(keyPair.secretKey.subarray(32)), Buffer.from(keyPair.publicKey))
+        assert.equal(hapCrypto.ed25519Verify(message, hapCrypto.ed25519Sign(message, keyPair.secretKey), keyPair.publicKey), true)
       }
     })
 
@@ -390,22 +391,22 @@ describe('hapCrypto', () => {
       const signature = hapCrypto.ed25519Sign(message, keyPair.secretKey)
       const changed = Buffer.from(message)
       changed[0] ^= 1
-      expect(hapCrypto.ed25519Verify(changed, signature, keyPair.publicKey)).toBe(false)
-      expect(hapCrypto.ed25519Verify(message, signature, hapCrypto.generateEd25519KeyPair().publicKey)).toBe(false)
+      assert.equal(hapCrypto.ed25519Verify(changed, signature, keyPair.publicKey), false)
+      assert.equal(hapCrypto.ed25519Verify(message, signature, hapCrypto.generateEd25519KeyPair().publicKey), false)
       // The encoding of y = 2, for which the curve's equation gives no x: (y^2 - 1) / (d * y^2 + 1) has no square root modulo 2^255 - 19.
-      expect(hapCrypto.ed25519Verify(message, signature, Buffer.concat([
+      assert.equal(hapCrypto.ed25519Verify(message, signature, Buffer.concat([
         Buffer.of(2),
         Buffer.alloc(31),
-      ]))).toBe(false)
+      ])), false)
     })
 
     it('should not verify a signature or public key of the wrong size', () => {
       const keyPair = hapCrypto.generateEd25519KeyPair()
       const message = crypto.randomBytes(16)
       const signature = hapCrypto.ed25519Sign(message, keyPair.secretKey)
-      expect(hapCrypto.ed25519Verify(message, signature.subarray(0, 63), keyPair.publicKey)).toBe(false)
-      expect(hapCrypto.ed25519Verify(message, signature, keyPair.publicKey.subarray(0, 31))).toBe(false)
-      expect(() => hapCrypto.ed25519Sign(message, keyPair.secretKey.subarray(0, 32))).toThrow()
+      assert.equal(hapCrypto.ed25519Verify(message, signature.subarray(0, 63), keyPair.publicKey), false)
+      assert.equal(hapCrypto.ed25519Verify(message, signature, keyPair.publicKey.subarray(0, 31)), false)
+      assert.throws(() => hapCrypto.ed25519Sign(message, keyPair.secretKey.subarray(0, 32)))
     })
   })
 })

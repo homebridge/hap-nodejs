@@ -1,7 +1,6 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { SRTP_MASTER_KEY, SRTP_MASTER_SALT } from '../../../test-utils/cameraFixtures.js'
 import { applyKeystream, createKeystreamCipher, deriveSessionKey } from './keystream.js'
@@ -34,19 +33,19 @@ describe('srtp keystream', () => {
     applyKeystream(createKeystreamCipher(B2_SESSION_KEY), B2_OFFSET, segment, counters)
 
     for (const [block, keystream] of B2_BLOCKS) {
-      expect(segment.subarray(block * 16, block * 16 + 16).toString('hex')).toBe(keystream)
+      assert.equal(segment.subarray(block * 16, block * 16 + 16).toString('hex'), keystream)
     }
   })
 
   it('derives appendix B.3\'s cipher key under label 0', () => {
-    expect(deriveSessionKey(SRTP_MASTER_KEY, SRTP_MASTER_SALT, 0, 16).toString('hex')).toBe(B3_CIPHER_KEY)
+    assert.equal(deriveSessionKey(SRTP_MASTER_KEY, SRTP_MASTER_SALT, 0, 16).toString('hex'), B3_CIPHER_KEY)
   })
 
   it('derives appendix B.3\'s cipher salt under label 2', () => {
-    expect(deriveSessionKey(SRTP_MASTER_KEY, SRTP_MASTER_SALT, 2, 14).toString('hex')).toBe(B3_CIPHER_SALT)
+    assert.equal(deriveSessionKey(SRTP_MASTER_KEY, SRTP_MASTER_SALT, 2, 14).toString('hex'), B3_CIPHER_SALT)
   })
 
   it('derives appendix B.3\'s authentication octets under label 1', () => {
-    expect(deriveSessionKey(SRTP_MASTER_KEY, SRTP_MASTER_SALT, 1, B3_AUTH_KEY.length / 2).toString('hex')).toBe(B3_AUTH_KEY)
+    assert.equal(deriveSessionKey(SRTP_MASTER_KEY, SRTP_MASTER_SALT, 1, B3_AUTH_KEY.length / 2).toString('hex'), B3_AUTH_KEY)
   })
 })

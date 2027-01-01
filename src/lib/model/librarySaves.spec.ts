@@ -1,10 +1,9 @@
 import type { SerializableController } from '../controller/index.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { performance } from 'node:perf_hooks'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { slowDrive, storedText, watchFileCalls } from '../../test-utils/storeFixtures.js'
 import { Accessory } from '../Accessory.js'
@@ -151,8 +150,8 @@ describe('the library\'s saves', () => {
     }
 
     // Every call went to Node's file threads, and the watch reached the store's own calls.
-    expect(calls.filter(name => !name.startsWith('promises.'))).toEqual([])
-    expect(calls).toEqual(expect.arrayContaining(['promises.open', 'promises.rename']))
+    assert.deepEqual(calls.filter(name => !name.startsWith('promises.')), [])
+    assert.ok(['promises.open', 'promises.rename'].every(name => calls.includes(name)))
   })
 
   it('keep a 10 ms pacer within 50 ms of each tick through a burst of every library save on a drive slowed to 100 ms a call', { timeout: 60000 }, tried(async () => {
@@ -170,8 +169,8 @@ describe('the library\'s saves', () => {
       await Promise.resolve()
     })
 
-    expect(lateness.length).toBeGreaterThan(LATENESS_LIMIT / PACER_INTERVAL)
-    expect(Math.max(...lateness)).toBeLessThan(LATENESS_LIMIT)
+    assert.ok(lateness.length > (LATENESS_LIMIT / PACER_INTERVAL))
+    assert.ok(Math.max(...lateness) < LATENESS_LIMIT)
   }))
 
   it('make no synchronous file call on the calling thread at the removal of the pairing record, the identifier cache and the provisioning record, each '
@@ -198,9 +197,9 @@ describe('the library\'s saves', () => {
     }
 
     // Every call went to Node's file threads, and each record's file is gone.
-    expect(calls.filter(name => !name.startsWith('promises.'))).toEqual([])
-    expect(calls).toContain('promises.rm')
-    expect(keys.map(key => storedText(key))).toEqual([undefined, undefined, undefined])
+    assert.deepEqual(calls.filter(name => !name.startsWith('promises.')), [])
+    assert.ok(calls.includes('promises.rm'))
+    assert.deepEqual(keys.map(key => storedText(key)), [undefined, undefined, undefined])
   })
 
   it('keep a 10 ms pacer within 50 ms of each tick through the removal of the pairing record, the identifier cache and the provisioning record on a drive '
@@ -214,7 +213,7 @@ describe('the library\'s saves', () => {
       void RecordingProvisioning.remove(username)
     })
 
-    expect(lateness.length).toBeGreaterThan(LATENESS_LIMIT / PACER_INTERVAL)
-    expect(Math.max(...lateness)).toBeLessThan(LATENESS_LIMIT)
+    assert.ok(lateness.length > (LATENESS_LIMIT / PACER_INTERVAL))
+    assert.ok(Math.max(...lateness) < LATENESS_LIMIT)
   }))
 })

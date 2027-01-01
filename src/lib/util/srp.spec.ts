@@ -1,8 +1,7 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { SRPClient } from '../../test-utils/SRPClient.js'
 import { R15, RECORDED_ANSWERS, RECORDED_INPUTS } from '../../test-utils/srpVectors.js'
@@ -18,11 +17,11 @@ function pad(value: bigint): Buffer {
 describe('srp', () => {
   describe('the arithmetic, against the test vectors of the HAP specification', () => {
     it('gives the verifier v from s, I and p', () => {
-      expect(srp.verifier(R15.s, R15.I, R15.p)).toEqual(R15.v)
+      assert.deepEqual(srp.verifier(R15.s, R15.I, R15.p), R15.v)
     })
 
     it('gives the public key B from v and b', () => {
-      expect(srp.serverPublicKey(srp.verifier(R15.s, R15.I, R15.p), R15.b)).toEqual(R15.B)
+      assert.deepEqual(srp.serverPublicKey(srp.verifier(R15.s, R15.I, R15.p), R15.b), R15.B)
     })
 
     it('gives u, S and K from the public key A', () => {
@@ -30,11 +29,11 @@ describe('srp', () => {
       const B = srp.serverPublicKey(v, R15.b)
 
       const u = srp.scramblingParameter(R15.A, B)
-      expect(u).toEqual(R15.u)
+      assert.deepEqual(u, R15.u)
 
       const S = srp.premasterSecret(R15.A, v, u, R15.b)
-      expect(S).toEqual(R15.S)
-      expect(srp.sessionKey(S)).toEqual(R15.K)
+      assert.deepEqual(S, R15.S)
+      assert.deepEqual(srp.sessionKey(S), R15.K)
     })
   })
 
@@ -44,30 +43,30 @@ describe('srp', () => {
       const client = new SRPClient(salt, identity, code, clientSecret)
 
       const B = server.computeB()
-      expect(B).toHaveLength(384)
-      expect(B).toEqual(RECORDED_ANSWERS.B)
+      assert.equal(B.length, 384)
+      assert.deepEqual(B, RECORDED_ANSWERS.B)
 
       // The inputs hold the zero bytes they were chosen for.
       const v = srp.verifier(salt, identity, code)
       const A = client.computeA()
       const S = srp.premasterSecret(A, v, srp.scramblingParameter(A, B), srp.serverExponent(secret, v))
-      expect([v[0], B[0], S[0]]).toEqual([0, 0, 0])
+      assert.deepEqual([v[0], B[0], S[0]], [0, 0, 0])
 
       server.setA(A)
-      expect(() => server.checkM1(RECORDED_ANSWERS.client.M1)).not.toThrow()
-      expect(server.computeK()).toEqual(RECORDED_ANSWERS.client.K)
-      expect(server.computeM2()).toEqual(RECORDED_ANSWERS.client.M2)
+      assert.doesNotThrow(() => server.checkM1(RECORDED_ANSWERS.client.M1))
+      assert.deepEqual(server.computeK(), RECORDED_ANSWERS.client.K)
+      assert.deepEqual(server.computeM2(), RECORDED_ANSWERS.client.M2)
     })
 
     it('gives the recorded B, and the recorded M1, K and M2 for an A of one byte, padded for u and hashed as it came for M1 and M2', () => {
       const server = new srp.SRPServer(salt, identity, code, secret)
 
-      expect(server.computeB()).toEqual(RECORDED_ANSWERS.B)
+      assert.deepEqual(server.computeB(), RECORDED_ANSWERS.B)
 
       server.setA(Buffer.from([5]))
-      expect(() => server.checkM1(RECORDED_ANSWERS.oneByte.M1)).not.toThrow()
-      expect(server.computeK()).toEqual(RECORDED_ANSWERS.oneByte.K)
-      expect(server.computeM2()).toEqual(RECORDED_ANSWERS.oneByte.M2)
+      assert.doesNotThrow(() => server.checkM1(RECORDED_ANSWERS.oneByte.M1))
+      assert.deepEqual(server.computeK(), RECORDED_ANSWERS.oneByte.K)
+      assert.deepEqual(server.computeM2(), RECORDED_ANSWERS.oneByte.M2)
     })
   })
 
@@ -79,17 +78,17 @@ describe('srp', () => {
     client.setB(server.computeB())
     server.setA(client.computeA())
 
-    expect(() => server.checkM1(client.computeM1())).not.toThrow()
-    expect(() => client.checkM2(server.computeM2())).not.toThrow()
-    expect(server.computeK()).toEqual(client.computeK())
+    assert.doesNotThrow(() => server.checkM1(client.computeM1()))
+    assert.doesNotThrow(() => client.checkM2(server.computeM2()))
+    assert.deepEqual(server.computeK(), client.computeK())
   })
 
   it('derives the exponent from the secret and v rather than taking the secret as it is', () => {
     const B = new srp.SRPServer(salt, identity, code, secret).computeB()
     const v = srp.verifier(salt, identity, code)
 
-    expect(B).not.toEqual(srp.serverPublicKey(v, secret))
-    expect(B).toEqual(srp.serverPublicKey(v, srp.serverExponent(secret, v)))
+    assert.notDeepEqual(B, srp.serverPublicKey(v, secret))
+    assert.deepEqual(B, srp.serverPublicKey(v, srp.serverExponent(secret, v)))
   })
 
   for (const [name, A] of [
@@ -123,7 +122,7 @@ describe('srp', () => {
     ],
   ] as [string, Buffer][]) {
     it(`refuses a client public key ${name}`, () => {
-      expect(() => new srp.SRPServer(salt, identity, code, secret).setA(A)).toThrow(RangeError)
+      assert.throws(() => new srp.SRPServer(salt, identity, code, secret).setA(A), RangeError)
     })
   }
 
@@ -137,22 +136,22 @@ describe('srp', () => {
     const flipped = Buffer.from(M1)
     flipped[0] ^= 1
 
-    expect(() => server.checkM1(flipped)).toThrow('The client proof does not match.')
-    expect(() => server.checkM1(M1.subarray(0, 63))).toThrow('The client proof does not match.')
-    expect(() => server.checkM1(Buffer.alloc(0))).toThrow('The client proof does not match.')
+    assert.throws(() => server.checkM1(flipped), (error: Error) => error.message.includes('The client proof does not match.'))
+    assert.throws(() => server.checkM1(M1.subarray(0, 63)), (error: Error) => error.message.includes('The client proof does not match.'))
+    assert.throws(() => server.checkM1(Buffer.alloc(0)), (error: Error) => error.message.includes('The client proof does not match.'))
   })
 
   it('refuses checkM1, computeM2 and computeK before setA', () => {
     const server = new srp.SRPServer(salt, identity, code, secret)
 
-    expect(() => server.checkM1(Buffer.alloc(64))).toThrow('The client public key has not been set.')
-    expect(() => server.computeM2()).toThrow('The client public key has not been set.')
-    expect(() => server.computeK()).toThrow('The client public key has not been set.')
+    assert.throws(() => server.checkM1(Buffer.alloc(64)), (error: Error) => error.message.includes('The client public key has not been set.'))
+    assert.throws(() => server.computeM2(), (error: Error) => error.message.includes('The client public key has not been set.'))
+    assert.throws(() => server.computeK(), (error: Error) => error.message.includes('The client public key has not been set.'))
   })
 
   it('refuses an exponent wider than a SHA-512 digest rather than ignoring its top bits', () => {
     const v = srp.verifier(salt, identity, code)
 
-    expect(() => srp.serverPublicKey(v, Buffer.alloc(65, 0xFF))).toThrow('The exponent is wider than 512 bits.')
+    assert.throws(() => srp.serverPublicKey(v, Buffer.alloc(65, 0xFF)), (error: Error) => error.message.includes('The exponent is wider than 512 bits.'))
   })
 })

@@ -1,10 +1,9 @@
 import type { EncryptedData } from '../lib/util/hapCrypto.js'
 import type { HAPHTTPClient, HTTPResponse } from './HAPHTTPClient.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
-
-import { expect } from 'vitest'
 
 import { HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
 import { HAPPairingHTTPCode } from '../lib/HAPServer.js'
@@ -57,19 +56,19 @@ export class PairSetupClient {
     // This is the success-path orchestrator, so every hop must come back 200 OK - the TLV payload assertions in the
     // parse steps do not pin the HTTP status on their own.
     const responseM1 = await this.sendM1()
-    expect(responseM1.statusCode).toBe(HAPPairingHTTPCode.OK)
+    assert.equal(responseM1.statusCode, HAPPairingHTTPCode.OK)
 
     const M2 = this.parseM2(responseM1.body)
 
     const M3 = await this.prepareM3(M2, pincode)
     const responseM3 = await this.sendM3(M3)
-    expect(responseM3.statusCode).toBe(HAPPairingHTTPCode.OK)
+    assert.equal(responseM3.statusCode, HAPPairingHTTPCode.OK)
 
     const M4 = this.parseM4(responseM3.body, M3)
 
     const M5 = this.prepareM5(M4, clientInfo)
     const responseM5 = await this.sendM5(M5)
-    expect(responseM5.statusCode).toBe(HAPPairingHTTPCode.OK)
+    assert.equal(responseM5.statusCode, HAPPairingHTTPCode.OK)
 
     return this.parseM6(responseM5.body, M4, M5)
   }
@@ -88,8 +87,8 @@ export class PairSetupClient {
 
   parseM2(m1Response: Buffer): PairSetupM2 {
     const objectsM2 = tlv.decode(m1Response)
-    expect(objectsM2[TLVValues.ERROR_CODE]).toBeUndefined()
-    expect(objectsM2[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
+    assert.equal(objectsM2[TLVValues.ERROR_CODE], undefined)
+    assert.equal(objectsM2[TLVValues.STATE].readUInt8(0), PairingStates.M2)
 
     return {
       serverPublicKey: objectsM2[TLVValues.PUBLIC_KEY],
@@ -121,14 +120,15 @@ export class PairSetupClient {
 
   parseM4(m3Response: Buffer, m3: PairSetupM3): PairSetupM4 {
     const objectsM4 = tlv.decode(m3Response)
-    expect(objectsM4[TLVValues.ERROR_CODE]).toBeUndefined()
-    expect(objectsM4[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M4)
+    assert.equal(objectsM4[TLVValues.ERROR_CODE], undefined)
+    assert.equal(objectsM4[TLVValues.STATE].readUInt8(0), PairingStates.M4)
 
     const serverProof = objectsM4[TLVValues.PASSWORD_PROOF]
     const encryptedDataM4 = objectsM4[TLVValues.ENCRYPTED_DATA]
 
-    expect(() => m3.srpClient.checkM2(serverProof)).not.toThrow()
-    expect(encryptedDataM4).toBeUndefined() // we don't do MFI challenges
+    assert.doesNotThrow(() => m3.srpClient.checkM2(serverProof))
+    // The client makes no MFi challenge, which is what this item would answer.
+    assert.equal(encryptedDataM4, undefined)
 
     return {
       sharedSecret: m3.srpClient.computeK(),
@@ -188,8 +188,8 @@ export class PairSetupClient {
 
   parseM6(responseM5: Buffer, m4: PairSetupM4, m5: PairSetupM5): PairSetupM6 {
     const objectsM6 = tlv.decode(responseM5)
-    expect(objectsM6[TLVValues.ERROR_CODE]).toBeUndefined()
-    expect(objectsM6[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M6)
+    assert.equal(objectsM6[TLVValues.ERROR_CODE], undefined)
+    assert.equal(objectsM6[TLVValues.STATE].readUInt8(0), PairingStates.M6)
 
     // step 1 & 2
     const encryptedDataTagM6 = objectsM6[TLVValues.ENCRYPTED_DATA]
@@ -197,7 +197,7 @@ export class PairSetupClient {
     const authTagM6 = encryptedDataTagM6.subarray(-16)
 
     let plaintextM6: Buffer
-    expect(() => {
+    assert.doesNotThrow(() => {
       const result = hapCrypto.chacha20_poly1305_decryptAndVerify(
         m5.sessionKey,
         Buffer.from('PS-Msg06'),
@@ -206,7 +206,7 @@ export class PairSetupClient {
         authTagM6,
       )
       plaintextM6 = Buffer.from(result)
-    }).not.toThrow()
+    })
 
     const subTLV_M6 = tlv.decode(plaintextM6!)
     const accessoryIdentifier = subTLV_M6[TLVValues.IDENTIFIER]
@@ -228,9 +228,7 @@ export class PairSetupClient {
       accessoryLTPK,
     ])
 
-    expect(
-      hapCrypto.ed25519Verify(accessoryInfo, accessorySignature, accessoryLTPK),
-    ).toEqual(true)
+    assert.equal(hapCrypto.ed25519Verify(accessoryInfo, accessorySignature, accessoryLTPK), true)
 
     return {
       accessoryLTPK,

@@ -3,10 +3,10 @@ import type { Mp4Box } from './mp4Boxes.js'
 import type { SplitSegment, SplitTrack } from './mp4TrackSplit.js'
 import type { SegmentRun } from './mp4Writer.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
+import { isDeepStrictEqual } from 'node:util'
 
 import { streamTracksOf, TIER_STREAM_PARAMETER_SETS, tierStreamInitialization } from '../../../test-utils/mp4Fixtures.js'
 import { ntpSpan } from '../../util/ntp.js'
@@ -108,7 +108,7 @@ describe('mp4TrackSplit', () => {
     const [servedVideo, servedAudio] = readTrackBoxes(initialization, servedMoov)
     const tracks = splitInitialization(initialization)
 
-    expect(tracks.map(({ id, medium, timescale }) => ({ id, medium, timescale }))).toEqual([
+    assert.deepEqual(tracks.map(({ id, medium, timescale }) => ({ id, medium, timescale })), [
       { id: 1, medium: 'video', timescale: 90000 },
       { id: 2, medium: 'audio', timescale: 48000 },
     ])
@@ -124,26 +124,28 @@ describe('mp4TrackSplit', () => {
       const mvex = children.find(({ type }) => type === 'mvex')!
       const trexes = childrenOf(segment, mvex)
 
-      expect(walkBoxes(segment).complete).toBe(true)
-      expect(segment.subarray(0, servedMoov.start)).toEqual(initialization.subarray(0, servedMoov.start))
-      expect(children.map(({ type }) => type)).toEqual(['mvhd', 'trak', 'mvex'])
-      expect(segment.subarray(children[0].start, children[0].end)).toEqual(initialization.subarray(servedChildren[0].start, servedChildren[0].end))
-      expect(trackBoxes.map(({ track }) => track.id)).toEqual([track.id])
-      expect(segment.subarray(trackBoxes[0].trak.start, trackBoxes[0].trak.end)).toEqual(initialization.subarray(servedTrack.trak.start, servedTrack.trak.end))
-      expect(trexes.map(({ payload }) => segment.readUInt32BE(payload + 4))).toEqual([track.id])
+      assert.equal(walkBoxes(segment).complete, true)
+      assert.deepEqual(segment.subarray(0, servedMoov.start), initialization.subarray(0, servedMoov.start))
+      assert.deepEqual(children.map(({ type }) => type), ['mvhd', 'trak', 'mvex'])
+      assert.deepEqual(segment.subarray(children[0].start, children[0].end), initialization.subarray(servedChildren[0].start, servedChildren[0].end))
+      assert.deepEqual(trackBoxes.map(({ track }) => track.id), [track.id])
+      assert.deepEqual(segment.subarray(trackBoxes[0].trak.start, trackBoxes[0].trak.end), initialization.subarray(servedTrack.trak.start, servedTrack.trak.end))
+      assert.deepEqual(trexes.map(({ payload }) => segment.readUInt32BE(payload + 4)), [track.id])
     }
 
-    expect(readTrackBoxEntryBytes(tracks[1].initialization, readTrackBoxes(tracks[1].initialization, only(tracks[1].initialization, 'moov'))[0]))
-      .toEqual(readTrackBoxEntryBytes(initialization, servedAudio))
+    assert.deepEqual(
+      readTrackBoxEntryBytes(tracks[1].initialization, readTrackBoxes(tracks[1].initialization, only(tracks[1].initialization, 'moov'))[0]),
+      readTrackBoxEntryBytes(initialization, servedAudio),
+    )
   })
 
   it('answers a run of picture alone with its one track and the very initialization segment handed in', () => {
     const { initialization } = stamped({ sound: false, video: PICTURES })
     const [track, ...others] = splitInitialization(initialization)
 
-    expect(others).toEqual([])
-    expect(track).toMatchObject({ id: 1, medium: 'video', timescale: 90000 })
-    expect(track.initialization).toBe(initialization)
+    assert.deepEqual(others, [])
+    assert.partialDeepStrictEqual(track, { id: 1, medium: 'video', timescale: 90000 })
+    assert.equal(track.initialization, initialization)
   })
 
   it('splits a fragment of picture and sound into a segment of each, each parsing whole to its samples\' octets, the picture under the served box, the '
@@ -154,7 +156,7 @@ describe('mp4TrackSplit', () => {
     const mdat = only(fragment, 'mdat')
     const servedBox = readProducerReferenceTime(fragment, only(fragment, 'prft'))!
 
-    expect(segments.map(({ id }) => id)).toEqual([1, 2])
+    assert.deepEqual(segments.map(({ id }) => id), [1, 2])
 
     for (const segment of segments) {
       const bytes = joined(segment)
@@ -163,22 +165,22 @@ describe('mp4TrackSplit', () => {
         ? PICTURES
         : SOUNDS
 
-      expect(walkBoxes(bytes)).toMatchObject({ complete: true })
-      expect(walkBoxes(bytes).boxes.map(({ type }) => type)).toEqual(['prft', 'moof', 'mdat'])
-      expect(childrenOf(bytes, only(bytes, 'moof')).map(({ type }) => type)).toEqual(['mfhd', 'traf'])
-      expect(sampleOctets(bytes, segment.id)).toEqual(written.samples.map(({ data }) => data))
+      assert.partialDeepStrictEqual(walkBoxes(bytes), { complete: true })
+      assert.deepEqual(walkBoxes(bytes).boxes.map(({ type }) => type), ['prft', 'moof', 'mdat'])
+      assert.deepEqual(childrenOf(bytes, only(bytes, 'moof')).map(({ type }) => type), ['mfhd', 'traf'])
+      assert.deepEqual(sampleOctets(bytes, segment.id), written.samples.map(({ data }) => data))
 
       // The run is the served mdat's own memory, which a copy cannot be even where the buffer pool hands it the same backing store.
-      expect(segment.parts).toHaveLength(2)
-      expect(run.buffer).toBe(fragment.buffer)
-      expect(run.byteOffset).toBeGreaterThanOrEqual(fragment.byteOffset + mdat.payload)
-      expect(run.byteOffset + run.length).toBeLessThanOrEqual(fragment.byteOffset + mdat.end)
+      assert.equal(segment.parts.length, 2)
+      assert.equal(run.buffer, fragment.buffer)
+      assert.ok(run.byteOffset >= (fragment.byteOffset + mdat.payload))
+      assert.ok((run.byteOffset + run.length) <= (fragment.byteOffset + mdat.end))
     }
 
     const [picture, sound] = segments.map(joined)
 
-    expect(picture.subarray(0, 32)).toEqual(fragment.subarray(0, 32))
-    expect(readProducerReferenceTime(sound, only(sound, 'prft'))).toEqual({
+    assert.deepEqual(picture.subarray(0, 32), fragment.subarray(0, 32))
+    assert.deepEqual(readProducerReferenceTime(sound, only(sound, 'prft')), {
       mediaTime: SOUNDS.decodeTime,
       ntpTime: BigInt.asUintN(64, servedBox.ntpTime - ntpSpan(PICTURES.decodeTime, 90000n) + ntpSpan(SOUNDS.decodeTime, 48000n)),
       trackId: 2,
@@ -192,32 +194,32 @@ describe('mp4TrackSplit', () => {
     const segments = segmentsOf(fragment, splitInitialization(initialization), runs)
 
     for (const segment of segments) {
-      expect(segment.length).toBe(segment.parts.reduce((total, part) => total + part.length, 0))
+      assert.equal(segment.length, segment.parts.reduce((total, part) => total + part.length, 0))
     }
 
-    expect(segments.reduce((total, { length }) => total + length, 0)).toBe(fragment.length + 32 + (8 + 16) + 8)
+    assert.equal(segments.reduce((total, { length }) => total + length, 0), fragment.length + 32 + (8 + 16) + 8)
   })
 
   it('answers a fragment of a run of picture alone with one segment whose one part is the very fragment handed in', () => {
     const { fragment, initialization, runs } = stamped({ sound: false, video: PICTURES })
     const segments = segmentsOf(fragment, splitInitialization(initialization), runs)
 
-    expect(segments).toHaveLength(1)
-    expect(segments[0]).toMatchObject({ id: 1, length: fragment.length })
-    expect(segments[0].parts).toHaveLength(1)
-    expect(segments[0].parts[0]).toBe(fragment)
+    assert.equal(segments.length, 1)
+    assert.partialDeepStrictEqual(segments[0], { id: 1, length: fragment.length })
+    assert.equal(segments[0].parts.length, 1)
+    assert.equal(segments[0].parts[0], fragment)
   })
 
   it('answers a fragment that holds no sound run, in a run with sound, with the picture\'s segment alone', () => {
     const { fragment, initialization, runs } = stamped({ video: PICTURES })
     const tracks = splitInitialization(initialization)
 
-    expect(splitFragment(fragment, tracks, runs, tracks[1].id)).toBeUndefined()
+    assert.equal(splitFragment(fragment, tracks, runs, tracks[1].id), undefined)
 
     const segments = segmentsOf(fragment, tracks, runs)
 
-    expect(segments.map(({ id }) => id)).toEqual([1])
-    expect(sampleOctets(joined(segments[0]), 1)).toEqual(PICTURES.samples.map(({ data }) => data))
+    assert.deepEqual(segments.map(({ id }) => id), [1])
+    assert.deepEqual(sampleOctets(joined(segments[0]), 1), PICTURES.samples.map(({ data }) => data))
   })
 
   for (const [what, write, id, sentence] of [
@@ -260,8 +262,8 @@ describe('mp4TrackSplit', () => {
       const tracks = splitInitialization(initialization)
       const written = write(Buffer.from(fragment))
 
-      expect(() => splitFragment(written, tracks, runs, id)).toThrow(RangeError)
-      expect(() => splitFragment(written, tracks, runs, id)).toThrow(new RangeError(sentence))
+      assert.throws(() => splitFragment(written, tracks, runs, id), RangeError)
+      assert.throws(() => splitFragment(written, tracks, runs, id), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(sentence)))
     })
   }
 })

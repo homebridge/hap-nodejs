@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -6,8 +7,6 @@ import process from 'node:process'
 import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
-
-import { expect } from 'vitest'
 
 // The sources the package's modules are listed from. The suite runs from its compiled folder, where each module stands under the same path.
 const SRC = path.resolve(import.meta.dirname, '../src')
@@ -74,9 +73,9 @@ describe('enums', () => {
   const modules = listModules()
 
   it('finds the modules of the package', () => {
-    expect(modules).toContain('index.ts')
-    expect(modules).toContain('lib/HAPServer.ts')
-    expect(modules.length).toBeGreaterThan(40)
+    assert.ok(modules.includes('index.ts'))
+    assert.ok(modules.includes('lib/HAPServer.ts'))
+    assert.ok(modules.length > 40)
   })
 
   // Every module's load is queued here, ahead of the rows. A load that fails is marked handled, which leaves its error to the row that awaits it.
@@ -100,7 +99,7 @@ describe('enums', () => {
   for (const { file, load } of loads) {
     it(`${file} loads on its own with every export defined`, async () => {
       const missing = await load
-      expect(missing).toEqual([])
+      assert.deepEqual(missing, [])
     })
   }
 })

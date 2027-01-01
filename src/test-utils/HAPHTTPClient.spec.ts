@@ -1,11 +1,10 @@
 import type { AddressInfo, Server, Socket } from 'node:net'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
 import { afterEach, beforeEach, describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { fakeTime } from './clock/fakeTime.js'
 import { HAPHTTPClient } from './HAPHTTPClient.js'
@@ -72,10 +71,10 @@ describe('HAPHTTPClient', () => {
 
     const response = await client.readHTTPResponse()
 
-    expect(response.statusCode).toBe(200)
-    expect(response.body.toString()).toBe(BODY)
-    expect(client.receiveBufferCount).toBe(1)
-    expect(client.popReceiveBuffer()).toEqual(EVENT)
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.body.toString(), BODY)
+    assert.equal(client.receiveBufferCount, 1)
+    assert.deepEqual(client.popReceiveBuffer(), EVENT)
   })
 
   // The client holds the first part before the rest is written: the response reaches it over separate reads on every run.
@@ -89,9 +88,9 @@ describe('HAPHTTPClient', () => {
 
     const response = await client.readHTTPResponse()
 
-    expect(response.statusCode).toBe(200)
-    expect(response.body.toString()).toBe(BODY)
-    expect(client.receiveBufferCount).toBe(0)
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.body.toString(), BODY)
+    assert.equal(client.receiveBufferCount, 0)
   })
 
   // The close itself ends the first read. The second begins once the close has been emitted, after which nothing on the connection could end it, and the
@@ -101,8 +100,8 @@ describe('HAPHTTPClient', () => {
 
     peer.destroy()
 
-    await expect(waiting).rejects.toThrow('Connection closed while awaiting incoming data.')
-    await expect(client.readHTTPResponse()).rejects.toThrow('Connection closed while awaiting incoming data.')
+    await assert.rejects(waiting, (error: Error) => error.message.includes('Connection closed while awaiting incoming data.'))
+    await assert.rejects(client.readHTTPResponse(), (error: Error) => error.message.includes('Connection closed while awaiting incoming data.'))
   })
 
   describe('a wait and its time', () => {
@@ -170,12 +169,12 @@ describe('HAPHTTPClient', () => {
 
         await fakeTime.advanceAsync(60000)
 
-        expect(outcome.read()).toBe('waiting')
+        assert.equal(outcome.read(), 'waiting')
 
         settle()
         await outcome.settled
 
-        expect(outcome.read()).toEqual({ answer })
+        assert.deepEqual(outcome.read(), { answer })
       })
     }
 
@@ -185,11 +184,11 @@ describe('HAPHTTPClient', () => {
 
         await fakeTime.advanceAsync(4999)
 
-        expect(outcome.read()).toBe('waiting')
+        assert.equal(outcome.read(), 'waiting')
 
         await fakeTime.advanceAsync(1)
 
-        expect(outcome.read()).toEqual({ failure: sentence })
+        assert.deepEqual(outcome.read(), { failure: sentence })
       })
     }
   })

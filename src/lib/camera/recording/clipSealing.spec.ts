@@ -1,7 +1,7 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
+import { isDeepStrictEqual } from 'node:util'
 
 import { openSealedSegment, openSealedStart } from '../../../test-utils/sealedValues.js'
 import { contentKeyOf, keyAttributes, seal, sealStart } from './clipSealing.js'
@@ -17,9 +17,9 @@ describe('clipSealing', () => {
   it('derives the content key and its identifier from the Camera Key and its number', () => {
     const contentKey = contentKeyOf(CAMERA_KEY)
 
-    expect(contentKey.key.toString('hex')).toBe(CONTENT_KEY)
-    expect(contentKey.identifier).toBe(0x10004000n)
-    expect(keyAttributes(contentKey)).toBe('METHOD=AES-256-GCM,URI="hksv3:10004000.key"')
+    assert.equal(contentKey.key.toString('hex'), CONTENT_KEY)
+    assert.equal(contentKey.identifier, 0x10004000n)
+    assert.equal(keyAttributes(contentKey), 'METHOD=AES-256-GCM,URI="hksv3:10004000.key"')
   })
 
   it('seals a segment whole as a 16-byte IV, its ciphertext and a 16-byte tag, which decrypts with no additional data', () => {
@@ -27,8 +27,8 @@ describe('clipSealing', () => {
     const segment = Buffer.from('a media segment, prft, moof and mdat')
     const sealed = seal(contentKey, segment)
 
-    expect(sealed).toHaveLength(segment.length + 32)
-    expect(openSealedSegment(contentKey.key, sealed)).toEqual(segment)
+    assert.equal(sealed.length, segment.length + 32)
+    assert.deepEqual(openSealedSegment(contentKey.key, sealed), segment)
   })
 
   it('seals a segment handed in parts as the parts joined, under a fresh IV each time, and a segment of one part as a segment whole', () => {
@@ -41,18 +41,18 @@ describe('clipSealing', () => {
     const whole = Buffer.concat(parts)
     const sealed = seal(contentKey, ...parts)
 
-    expect(sealed).toHaveLength(whole.length + 32)
-    expect(openSealedSegment(contentKey.key, sealed)).toEqual(whole)
-    expect(seal(contentKey, ...parts).subarray(0, 16)).not.toEqual(sealed.subarray(0, 16))
-    expect(seal(contentKey, whole)).toHaveLength(whole.length + 32)
-    expect(openSealedSegment(contentKey.key, seal(contentKey, whole))).toEqual(whole)
+    assert.equal(sealed.length, whole.length + 32)
+    assert.deepEqual(openSealedSegment(contentKey.key, sealed), whole)
+    assert.notDeepEqual(seal(contentKey, ...parts).subarray(0, 16), sealed.subarray(0, 16))
+    assert.equal(seal(contentKey, whole).length, whole.length + 32)
+    assert.deepEqual(openSealedSegment(contentKey.key, seal(contentKey, whole)), whole)
   })
 
   it('takes a fresh IV for every seal', () => {
     const contentKey = contentKeyOf(CAMERA_KEY)
     const segment = Buffer.alloc(64, 0x2A)
 
-    expect(seal(contentKey, segment).subarray(0, 16)).not.toEqual(seal(contentKey, segment).subarray(0, 16))
+    assert.notDeepEqual(seal(contentKey, segment).subarray(0, 16), seal(contentKey, segment).subarray(0, 16))
   })
 
   it('seals a clip\'s start as the base64 of a JSON object of its method, IV, ciphertext, tag and key identifier in that order, its ciphertext opening '
@@ -68,22 +68,22 @@ describe('clipSealing', () => {
       line.ciphertext,
       line.tag,
     ]) {
-      expect(Buffer.from(text, 'base64').toString('base64')).toBe(text)
+      assert.equal(Buffer.from(text, 'base64').toString('base64'), text)
     }
 
-    expect(Object.keys(line)).toEqual([
+    assert.deepEqual(Object.keys(line), [
       'method',
       'iv',
       'ciphertext',
       'tag',
       'kid',
     ])
-    expect(line.method).toBe('AES-256-GCM')
-    expect([line.iv, line.tag].map(text => Buffer.from(text, 'base64').length)).toEqual([16, 16])
-    expect(openSealedStart(contentKey.key, line).toString('utf8')).toBe('2026-11-12T00:00:05.321Z')
-    expect(keyAttributes(contentKey)).toBe(`METHOD=AES-256-GCM,URI="hksv3:${line.kid}.key"`)
-    expect(line.kid).toBe('10004000')
-    expect(sealStart(contentKey, Date.parse('2026-11-12T00:00:05.321Z'))).not.toBe(value)
+    assert.equal(line.method, 'AES-256-GCM')
+    assert.deepEqual([line.iv, line.tag].map(text => Buffer.from(text, 'base64').length), [16, 16])
+    assert.equal(openSealedStart(contentKey.key, line).toString('utf8'), '2026-11-12T00:00:05.321Z')
+    assert.equal(keyAttributes(contentKey), `METHOD=AES-256-GCM,URI="hksv3:${line.kid}.key"`)
+    assert.equal(line.kid, '10004000')
+    assert.notEqual(sealStart(contentKey, Date.parse('2026-11-12T00:00:05.321Z')), value)
   })
 
   it('names a key whose identifier holds letters in lowercase, in a sealed start\'s key identifier and in the key\'s address alike', () => {
@@ -93,9 +93,9 @@ describe('clipSealing', () => {
     })
     const line = JSON.parse(Buffer.from(sealStart(contentKey, Date.parse('2026-11-12T00:00:05.321Z')), 'base64').toString('utf8')) as Record<string, string>
 
-    expect(contentKey.identifier).toBe(0xABCDEF4000n)
-    expect(line.kid).toBe('abcdef4000')
-    expect(keyAttributes(contentKey)).toBe('METHOD=AES-256-GCM,URI="hksv3:abcdef4000.key"')
+    assert.equal(contentKey.identifier, 0xABCDEF4000n)
+    assert.equal(line.kid, 'abcdef4000')
+    assert.equal(keyAttributes(contentKey), 'METHOD=AES-256-GCM,URI="hksv3:abcdef4000.key"')
   })
 
   for (const [what, cameraKey, message] of [
@@ -117,7 +117,7 @@ describe('clipSealing', () => {
     ],
   ] as const) {
     it(`refuses ${what}`, () => {
-      expect(() => contentKeyOf(cameraKey)).toThrow(new RangeError(message))
+      assert.throws(() => contentKeyOf(cameraKey), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(message)))
     })
   }
 })

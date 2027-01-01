@@ -1,9 +1,8 @@
 import type { RTPStreamingControlRequest, RTPStreamingControlResponse } from './rtpStreaming.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import {
   decodeRTPStreamingControlRequest,
@@ -51,53 +50,52 @@ describe('rtp streaming', () => {
   it('encodes and decodes a start', () => {
     const value = Buffer.from(RTP_STREAMING_CONTROL_START_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeRTPStreamingControlRequest(RTP_STREAMING_CONTROL_START), 'base64').toString('hex')).toBe(RTP_STREAMING_CONTROL_START_HEX)
-    expect(decodeRTPStreamingControlRequest(value)).toEqual(RTP_STREAMING_CONTROL_START)
+    assert.equal(Buffer.from(encodeRTPStreamingControlRequest(RTP_STREAMING_CONTROL_START), 'base64').toString('hex'), RTP_STREAMING_CONTROL_START_HEX)
+    assert.deepEqual(decodeRTPStreamingControlRequest(value), RTP_STREAMING_CONTROL_START)
   })
 
   it('encodes and decodes an end', () => {
     const value = Buffer.from(RTP_STREAMING_CONTROL_END_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeRTPStreamingControlRequest(RTP_STREAMING_CONTROL_END), 'base64').toString('hex')).toBe(RTP_STREAMING_CONTROL_END_HEX)
-    expect(decodeRTPStreamingControlRequest(value)).toEqual(RTP_STREAMING_CONTROL_END)
+    assert.equal(Buffer.from(encodeRTPStreamingControlRequest(RTP_STREAMING_CONTROL_END), 'base64').toString('hex'), RTP_STREAMING_CONTROL_END_HEX)
+    assert.deepEqual(decodeRTPStreamingControlRequest(value), RTP_STREAMING_CONTROL_END)
   })
 
   it('encodes and decodes a status', () => {
     const value = Buffer.from(RTP_STREAMING_CONTROL_RESPONSE_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeRTPStreamingControlResponse(RTP_STREAMING_CONTROL_RESPONSE), 'base64').toString('hex'))
-      .toBe(RTP_STREAMING_CONTROL_RESPONSE_HEX)
-    expect(decodeRTPStreamingControlResponse(value)).toEqual(RTP_STREAMING_CONTROL_RESPONSE)
+    assert.equal(Buffer.from(encodeRTPStreamingControlResponse(RTP_STREAMING_CONTROL_RESPONSE), 'base64').toString('hex'), RTP_STREAMING_CONTROL_RESPONSE_HEX)
+    assert.deepEqual(decodeRTPStreamingControlResponse(value), RTP_STREAMING_CONTROL_RESPONSE)
   })
 
   it('ignores an unknown tag', () => {
     const value = Buffer.from(`${RTP_STREAMING_CONTROL_START_HEX}ff0100`, 'hex').toString('base64')
 
-    expect(decodeRTPStreamingControlRequest(value)).toEqual(RTP_STREAMING_CONTROL_START)
+    assert.deepEqual(decodeRTPStreamingControlRequest(value), RTP_STREAMING_CONTROL_START)
   })
 
   it('refuses a write without its session identifier, naming the field', () => {
     const value = Buffer.from(RTP_STREAMING_CONTROL_START_HEX.replace(/^0110[0-9a-f]{32}/, ''), 'hex').toString('base64')
 
-    expect(() => decodeRTPStreamingControlRequest(value)).toThrow('The Session Identifier field is missing.')
+    assert.throws(() => decodeRTPStreamingControlRequest(value), (error: Error) => error.message.includes('The Session Identifier field is missing.'))
   })
 
   it('decodes a start whose video tier is three bytes long', () => {
     const value = Buffer.from(THREE_BYTE_VIDEO_TIER_START_HEX, 'hex').toString('base64')
 
-    expect(decodeRTPStreamingControlRequest(value)).toEqual(RTP_STREAMING_CONTROL_START)
+    assert.deepEqual(decodeRTPStreamingControlRequest(value), RTP_STREAMING_CONTROL_START)
   })
 
   it('decodes a start from a hub, both tiers one byte long', () => {
     const value = Buffer.from(HUB_START_HEX, 'hex').toString('base64')
 
-    expect(decodeRTPStreamingControlRequest(value)).toEqual(HUB_START)
+    assert.deepEqual(decodeRTPStreamingControlRequest(value), HUB_START)
   })
 
   it('refuses a video tier five bytes long, naming the field', () => {
     const value = Buffer.from(RTP_STREAMING_CONTROL_START_HEX.replace('030402000000', '03050200000000'), 'hex').toString('base64')
 
-    expect(() => decodeRTPStreamingControlRequest(value)).toThrow(RangeError)
-    expect(() => decodeRTPStreamingControlRequest(value)).toThrow('The Video Tier field is 5 bytes long, but its format takes at most 4 bytes.')
+    assert.throws(() => decodeRTPStreamingControlRequest(value), RangeError)
+    assert.throws(() => decodeRTPStreamingControlRequest(value), { message: 'The Video Tier field is 5 bytes long, but its format takes at most 4 bytes.' })
   })
 })

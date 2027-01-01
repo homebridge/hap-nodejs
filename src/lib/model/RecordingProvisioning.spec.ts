@@ -1,11 +1,11 @@
 import type { RecordingProvisioningEntry } from './RecordingProvisioning.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { generateKeyPairSync } from 'node:crypto'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import { failWrites, storedText } from '../../test-utils/storeFixtures.js'
 import { Accessory } from '../Accessory.js'
 import { HAPStorage } from './HAPStorage.js'
@@ -52,11 +52,11 @@ describe('recordingProvisioning', () => {
   })
 
   afterEach(() => {
-    vi.restoreAllMocks()
+    mock.reset()
   })
 
   it('keys a username\'s record as AccessoryInfo keys its own', () => {
-    expect(KEY).toBe('RecordingProvisioning.0EAEFC457B91.json')
+    assert.equal(KEY, 'RecordingProvisioning.0EAEFC457B91.json')
   })
 
   it('round trips a full entry exactly, storing strings only', () => {
@@ -67,19 +67,19 @@ describe('recordingProvisioning', () => {
     const stored = HAPStorage.storage().getItem(KEY)
     const loaded = RecordingProvisioning.load(USERNAME, FIRST_CAMERA)
 
-    expect(leaves(stored).every(leaf => typeof leaf === 'string')).toBe(true)
-    expect(stored.accessories[FIRST_CAMERA]).toMatchObject({
+    assert.equal(leaves(stored).every(leaf => typeof leaf === 'string'), true)
+    assert.partialDeepStrictEqual(stored.accessories[FIRST_CAMERA], {
       clipMark: '18446744073709551615',
       keyNumber: '18446744073709551615',
       sequenceMark: '18446744073709551615',
     })
-    expect(loaded?.credential?.ca).toEqual(entry.credential?.ca)
-    expect(loaded?.credential?.certificate).toEqual(entry.credential?.certificate)
-    expect(loaded?.credential?.privateKey.equals(entry.credential!.privateKey)).toBe(true)
-    expect(loaded?.cameraKey).toEqual(entry.cameraKey)
-    expect(loaded?.publishingPoint).toEqual(entry.publishingPoint)
-    expect(loaded?.sequenceMark).toBe(MAX64)
-    expect(loaded?.clipMark).toBe(MAX64)
+    assert.deepEqual(loaded?.credential?.ca, entry.credential?.ca)
+    assert.deepEqual(loaded?.credential?.certificate, entry.credential?.certificate)
+    assert.equal(loaded?.credential?.privateKey.equals(entry.credential!.privateKey), true)
+    assert.deepEqual(loaded?.cameraKey, entry.cameraKey)
+    assert.deepEqual(loaded?.publishingPoint, entry.publishingPoint)
+    assert.equal(loaded?.sequenceMark, MAX64)
+    assert.equal(loaded?.clipMark, MAX64)
   })
 
   it('round trips partial entries as given', () => {
@@ -88,8 +88,8 @@ describe('recordingProvisioning', () => {
     RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { clipMark: 7n, sequenceMark: 0n })
     RecordingProvisioning.save(USERNAME, SECOND_CAMERA, { credential })
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toStrictEqual({ clipMark: 7n, sequenceMark: 0n })
-    expect(Object.keys(RecordingProvisioning.load(USERNAME, SECOND_CAMERA)!)).toEqual(['credential'])
+    assert.deepEqual(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), { clipMark: 7n, sequenceMark: 0n })
+    assert.deepEqual(Object.keys(RecordingProvisioning.load(USERNAME, SECOND_CAMERA)!), ['credential'])
   })
 
   it('writes nothing for a save or removal that would leave the record as it is', async () => {
@@ -99,29 +99,31 @@ describe('recordingProvisioning', () => {
 
     RecordingProvisioning.save(USERNAME, SECOND_CAMERA, entry)
 
-    const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
-    const removeItem = vi.spyOn(HAPStorage.storage(), 'removeItem')
+    const setItem = mock.method(HAPStorage.storage(), 'setItem')
+    const removeItem = mock.method(HAPStorage.storage(), 'removeItem')
 
     await RecordingProvisioning.save(USERNAME, SECOND_CAMERA, entry)
     await RecordingProvisioning.save(USERNAME, 'a1b2c3d4-0000-4000-8000-000000000009', {})
     await RecordingProvisioning.removeEntry(USERNAME, 'a1b2c3d4-0000-4000-8000-000000000009')
 
-    expect(setItem).not.toHaveBeenCalled()
-    expect(removeItem).not.toHaveBeenCalled()
+    assert.equal(setItem.mock.callCount(), 0)
+    assert.equal(removeItem.mock.callCount(), 0)
   })
 
   it('removes the file when an empty entry is saved for the only stored camera', async () => {
     await RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { sequenceMark: 1n })
 
-    const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
-    const removeItem = vi.spyOn(HAPStorage.storage(), 'removeItem')
+    const setItem = mock.method(HAPStorage.storage(), 'setItem')
+    const removeItem = mock.method(HAPStorage.storage(), 'removeItem')
 
     await RecordingProvisioning.save(USERNAME, FIRST_CAMERA, {})
 
-    expect(setItem).not.toHaveBeenCalled()
-    expect(removeItem).toHaveBeenCalledExactlyOnceWith(KEY)
-    expect(HAPStorage.storage().getItem(KEY)).toBeUndefined()
-    expect(storedText(KEY)).toBeUndefined()
+    assert.equal(setItem.mock.callCount(), 0)
+    assert.deepEqual(callArguments(removeItem), [
+      [KEY],
+    ])
+    assert.equal(HAPStorage.storage().getItem(KEY), undefined)
+    assert.equal(storedText(KEY), undefined)
   })
 
   it('writes again after a failed write, the store\'s own copy left as it was', async () => {
@@ -132,9 +134,9 @@ describe('recordingProvisioning', () => {
     // The store's own copy is the file, which keeps the record as stored, while memory holds the state the failed write left wanted.
     try {
       failing = failWrites(KEY, 'ENOSPC')
-      await expect(RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { sequenceMark: 2n })).rejects.toMatchObject({ code: 'ENOSPC' })
-      expect(storedText(KEY)).toBe(before)
-      expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toStrictEqual({ sequenceMark: 2n })
+      await assert.rejects(RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { sequenceMark: 2n }), { code: 'ENOSPC' })
+      assert.equal(storedText(KEY), before)
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), { sequenceMark: 2n })
     } finally {
       failing?.restore()
     }
@@ -142,8 +144,8 @@ describe('recordingProvisioning', () => {
     // The same save made again writes the state the failed write left wanted.
     await RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { sequenceMark: 2n })
 
-    expect(failing!.attempts()).toBe(1)
-    expect(JSON.parse(storedText(KEY)!).accessories[FIRST_CAMERA]).toStrictEqual({ sequenceMark: '2' })
+    assert.equal(failing!.attempts(), 1)
+    assert.deepEqual(JSON.parse(storedText(KEY)!).accessories[FIRST_CAMERA], { sequenceMark: '2' })
   })
 
   it('removes an entry again after a failed removal, the store\'s own copy left as it was', async () => {
@@ -155,18 +157,18 @@ describe('recordingProvisioning', () => {
     // The store's own copy is the file, which keeps the record as stored, while memory holds the state the failed removal left wanted.
     try {
       failing = failWrites(KEY, 'ENOSPC')
-      await expect(RecordingProvisioning.removeEntry(USERNAME, FIRST_CAMERA)).rejects.toMatchObject({ code: 'ENOSPC' })
-      expect(storedText(KEY)).toBe(before)
-      expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toBeUndefined()
+      await assert.rejects(RecordingProvisioning.removeEntry(USERNAME, FIRST_CAMERA), { code: 'ENOSPC' })
+      assert.equal(storedText(KEY), before)
+      assert.equal(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), undefined)
     } finally {
       failing?.restore()
     }
 
     await RecordingProvisioning.removeEntry(USERNAME, FIRST_CAMERA)
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toBeUndefined()
-    expect(RecordingProvisioning.load(USERNAME, SECOND_CAMERA)).toStrictEqual({ sequenceMark: 2n })
-    expect(Object.keys(JSON.parse(storedText(KEY)!).accessories)).toEqual([SECOND_CAMERA])
+    assert.equal(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), undefined)
+    assert.deepEqual(RecordingProvisioning.load(USERNAME, SECOND_CAMERA), { sequenceMark: 2n })
+    assert.deepEqual(Object.keys(JSON.parse(storedText(KEY)!).accessories), [SECOND_CAMERA])
   })
 
   it('writes a camera\'s marks into its stored entry as it stands, every other part left as stored, an unreadable one among them', () => {
@@ -184,7 +186,7 @@ describe('recordingProvisioning', () => {
     })
     RecordingProvisioning.saveMarks(USERNAME, FIRST_CAMERA, { clipMark: 4n, sequenceMark: 5n })
 
-    expect(HAPStorage.storage().getItem(KEY).accessories).toStrictEqual({
+    assert.deepEqual(HAPStorage.storage().getItem(KEY).accessories, {
       [FIRST_CAMERA]: { ...unreadable, clipMark: '4', sequenceMark: '5' },
       [SECOND_CAMERA]: { clipMark: '3' },
     })
@@ -193,19 +195,19 @@ describe('recordingProvisioning', () => {
   it('writes a marks-only entry for a camera with none, keeps a stored mark it is not given, and writes nothing when the marks are as stored', async () => {
     RecordingProvisioning.saveMarks(USERNAME, FIRST_CAMERA, { clipMark: 2n, sequenceMark: 1n })
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toStrictEqual({ clipMark: 2n, sequenceMark: 1n })
+    assert.deepEqual(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), { clipMark: 2n, sequenceMark: 1n })
 
     RecordingProvisioning.saveMarks(USERNAME, FIRST_CAMERA, { sequenceMark: 6n })
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toStrictEqual({ clipMark: 2n, sequenceMark: 6n })
+    assert.deepEqual(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), { clipMark: 2n, sequenceMark: 6n })
 
-    const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+    const setItem = mock.method(HAPStorage.storage(), 'setItem')
 
     await RecordingProvisioning.saveMarks(USERNAME, FIRST_CAMERA, { clipMark: 2n, sequenceMark: 6n })
     await RecordingProvisioning.saveMarks(USERNAME, SECOND_CAMERA, {})
 
-    expect(setItem).not.toHaveBeenCalled()
-    expect(RecordingProvisioning.load(USERNAME, SECOND_CAMERA)).toBeUndefined()
+    assert.equal(setItem.mock.callCount(), 0)
+    assert.equal(RecordingProvisioning.load(USERNAME, SECOND_CAMERA), undefined)
   })
 
   it('throws at a mark write that fails, the store\'s own copy left as it was', async () => {
@@ -216,9 +218,9 @@ describe('recordingProvisioning', () => {
     // The store's own copy is the file, which keeps the record as stored, while memory holds the state the failed write left wanted.
     try {
       failing = failWrites(KEY, 'ENOSPC')
-      await expect(RecordingProvisioning.saveMarks(USERNAME, FIRST_CAMERA, { sequenceMark: 2n })).rejects.toMatchObject({ code: 'ENOSPC' })
-      expect(storedText(KEY)).toBe(before)
-      expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toStrictEqual({ sequenceMark: 2n })
+      await assert.rejects(RecordingProvisioning.saveMarks(USERNAME, FIRST_CAMERA, { sequenceMark: 2n }), { code: 'ENOSPC' })
+      assert.equal(storedText(KEY), before)
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), { sequenceMark: 2n })
     } finally {
       failing?.restore()
       await HAPStorage.storage().settled(KEY)
@@ -236,7 +238,7 @@ describe('recordingProvisioning', () => {
         failing = failWrites(KEY, 'ENOSPC')
         void RecordingProvisioning.clearProvisioning(USERNAME)
         await HAPStorage.storage().idle()
-        expect(storedText(KEY)).toBe(before)
+        assert.equal(storedText(KEY), before)
       } finally {
         failing?.restore()
       }
@@ -244,8 +246,8 @@ describe('recordingProvisioning', () => {
       // Memory already holds the clear, which leaves the same clear made again unchanged: it answers the record's retried write.
       await RecordingProvisioning.clearProvisioning(USERNAME)
 
-      expect(failing!.attempts()).toBe(1)
-      expect(JSON.parse(storedText(KEY)!).accessories[FIRST_CAMERA]).toStrictEqual({
+      assert.equal(failing!.attempts(), 1)
+      assert.deepEqual(JSON.parse(storedText(KEY)!).accessories[FIRST_CAMERA], {
         clipMark: String(MAX64),
         sequenceMark: String(MAX64),
       })
@@ -258,16 +260,16 @@ describe('recordingProvisioning', () => {
     RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { sequenceMark: 1n })
     RecordingProvisioning.save(USERNAME, SECOND_CAMERA, { sequenceMark: 2n })
 
-    expect(Object.keys(HAPStorage.storage().getItem(KEY).accessories)).toEqual([FIRST_CAMERA, SECOND_CAMERA])
+    assert.deepEqual(Object.keys(HAPStorage.storage().getItem(KEY).accessories), [FIRST_CAMERA, SECOND_CAMERA])
 
     RecordingProvisioning.removeEntry(USERNAME, FIRST_CAMERA)
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toBeUndefined()
-    expect(RecordingProvisioning.load(USERNAME, SECOND_CAMERA)).toStrictEqual({ sequenceMark: 2n })
+    assert.equal(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), undefined)
+    assert.deepEqual(RecordingProvisioning.load(USERNAME, SECOND_CAMERA), { sequenceMark: 2n })
 
     RecordingProvisioning.removeEntry(USERNAME, SECOND_CAMERA)
 
-    expect(HAPStorage.storage().getItem(KEY)).toBeUndefined()
+    assert.equal(HAPStorage.storage().getItem(KEY), undefined)
   })
 
   it('clears every camera\'s entry under a username to its marks', () => {
@@ -280,8 +282,8 @@ describe('recordingProvisioning', () => {
 
     RecordingProvisioning.clearProvisioning(USERNAME)
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toStrictEqual({ clipMark: MAX64, sequenceMark: MAX64 })
-    expect(RecordingProvisioning.load(USERNAME, SECOND_CAMERA)).toStrictEqual({ clipMark: 7n })
+    assert.deepEqual(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), { clipMark: MAX64, sequenceMark: MAX64 })
+    assert.deepEqual(RecordingProvisioning.load(USERNAME, SECOND_CAMERA), { clipMark: 7n })
   })
 
   it('clears one camera\'s entry to its marks and leaves another camera\'s whole', async () => {
@@ -291,29 +293,29 @@ describe('recordingProvisioning', () => {
 
     RecordingProvisioning.clearProvisioning(USERNAME, FIRST_CAMERA)
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toStrictEqual({ clipMark: MAX64, sequenceMark: MAX64 })
-    expect(HAPStorage.storage().getItem(KEY).accessories[SECOND_CAMERA]).toStrictEqual(neighbor)
+    assert.deepEqual(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), { clipMark: MAX64, sequenceMark: MAX64 })
+    assert.deepEqual(HAPStorage.storage().getItem(KEY).accessories[SECOND_CAMERA], neighbor)
 
-    const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+    const setItem = mock.method(HAPStorage.storage(), 'setItem')
 
     await RecordingProvisioning.clearProvisioning(USERNAME, FIRST_CAMERA)
     await RecordingProvisioning.clearProvisioning(USERNAME, 'a1b2c3d4-0000-4000-8000-000000000003')
 
-    expect(setItem).not.toHaveBeenCalled()
+    assert.equal(setItem.mock.callCount(), 0)
   })
 
   it('writes nothing for a clear that leaves the record as it is', async () => {
     RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { clipMark: 1n, sequenceMark: 2n })
 
-    const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
-    const removeItem = vi.spyOn(HAPStorage.storage(), 'removeItem')
+    const setItem = mock.method(HAPStorage.storage(), 'setItem')
+    const removeItem = mock.method(HAPStorage.storage(), 'removeItem')
 
     await RecordingProvisioning.clearProvisioning(USERNAME)
     await RecordingProvisioning.clearProvisioning('0E:AE:FC:45:7B:99')
 
-    expect(setItem).not.toHaveBeenCalled()
-    expect(removeItem).not.toHaveBeenCalled()
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toStrictEqual({ clipMark: 1n, sequenceMark: 2n })
+    assert.equal(setItem.mock.callCount(), 0)
+    assert.equal(removeItem.mock.callCount(), 0)
+    assert.deepEqual(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), { clipMark: 1n, sequenceMark: 2n })
   })
 
   it('removes an entry a clear leaves with no mark, and the file once no entry is left', async () => {
@@ -323,36 +325,38 @@ describe('recordingProvisioning', () => {
 
     RecordingProvisioning.clearProvisioning(USERNAME)
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toBeUndefined()
-    expect(Object.keys(HAPStorage.storage().getItem(KEY).accessories)).toEqual([SECOND_CAMERA])
+    assert.equal(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), undefined)
+    assert.deepEqual(Object.keys(HAPStorage.storage().getItem(KEY).accessories), [SECOND_CAMERA])
 
     RecordingProvisioning.save(USERNAME, SECOND_CAMERA, { publishingPoint })
-    const removeItem = vi.spyOn(HAPStorage.storage(), 'removeItem')
+    const removeItem = mock.method(HAPStorage.storage(), 'removeItem')
 
     await RecordingProvisioning.clearProvisioning(USERNAME)
 
-    expect(removeItem).toHaveBeenCalledExactlyOnceWith(KEY)
-    expect(HAPStorage.storage().getItem(KEY)).toBeUndefined()
-    expect(storedText(KEY)).toBeUndefined()
+    assert.deepEqual(callArguments(removeItem), [
+      [KEY],
+    ])
+    assert.equal(HAPStorage.storage().getItem(KEY), undefined)
+    assert.equal(storedText(KEY), undefined)
   })
 
   it('is removed by username, through its own removal and with the accessory\'s data', () => {
     RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { sequenceMark: 1n })
     RecordingProvisioning.remove(USERNAME)
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toBeUndefined()
+    assert.equal(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), undefined)
 
     RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { sequenceMark: 1n })
     Accessory.cleanupAccessoryData(USERNAME)
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toBeUndefined()
+    assert.equal(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), undefined)
   })
 
   it('loads a missing username or camera as undefined', () => {
     RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { sequenceMark: 1n })
 
-    expect(RecordingProvisioning.load('0E:AE:FC:45:7B:92', FIRST_CAMERA)).toBeUndefined()
-    expect(RecordingProvisioning.load(USERNAME, SECOND_CAMERA)).toBeUndefined()
+    assert.equal(RecordingProvisioning.load('0E:AE:FC:45:7B:92', FIRST_CAMERA), undefined)
+    assert.equal(RecordingProvisioning.load(USERNAME, SECOND_CAMERA), undefined)
   })
 
   it('leaves out each unreadable part and never throws on stored data', () => {
@@ -375,17 +379,17 @@ describe('recordingProvisioning', () => {
     const negativeMark = RecordingProvisioning.load(USERNAME, 'a1b2c3d4-0000-4000-8000-000000000005')
     const malformedCA = RecordingProvisioning.load(USERNAME, 'a1b2c3d4-0000-4000-8000-000000000006')
 
-    expect(Object.keys(unreadableKey!).sort()).toEqual([
+    assert.deepEqual(Object.keys(unreadableKey!).sort(), [
       'cameraKey',
       'clipMark',
       'publishingPoint',
       'sequenceMark',
     ])
-    expect(RecordingProvisioning.load(USERNAME, 'a1b2c3d4-0000-4000-8000-000000000004')).toBeUndefined()
-    expect(negativeMark?.sequenceMark).toBeUndefined()
-    expect(negativeMark?.clipMark).toBe(MAX64)
-    expect(malformedCA?.credential).toBeUndefined()
-    expect(malformedCA?.sequenceMark).toBe(MAX64)
+    assert.equal(RecordingProvisioning.load(USERNAME, 'a1b2c3d4-0000-4000-8000-000000000004'), undefined)
+    assert.equal(negativeMark?.sequenceMark, undefined)
+    assert.equal(negativeMark?.clipMark, MAX64)
+    assert.equal(malformedCA?.credential, undefined)
+    assert.equal(malformedCA?.sequenceMark, MAX64)
   })
 
   it('leaves out a stored number past the uint64 range', () => {
@@ -398,18 +402,18 @@ describe('recordingProvisioning', () => {
       },
     })
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toStrictEqual({ clipMark: MAX64 })
+    assert.deepEqual(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), { clipMark: MAX64 })
   })
 
   it('reads a stored value without an accessories object as an empty record in every method', () => {
     HAPStorage.storage().setItemSync(KEY, { accessories: 'unreadable' })
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toBeUndefined()
-    expect(() => RecordingProvisioning.removeEntry(USERNAME, FIRST_CAMERA)).not.toThrow()
+    assert.equal(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), undefined)
+    assert.doesNotThrow(() => RecordingProvisioning.removeEntry(USERNAME, FIRST_CAMERA))
 
     RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { sequenceMark: 1n })
 
-    expect(RecordingProvisioning.load(USERNAME, FIRST_CAMERA)).toStrictEqual({ sequenceMark: 1n })
-    expect(Object.keys(HAPStorage.storage().getItem(KEY).accessories)).toEqual([FIRST_CAMERA])
+    assert.deepEqual(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), { sequenceMark: 1n })
+    assert.deepEqual(Object.keys(HAPStorage.storage().getItem(KEY).accessories), [FIRST_CAMERA])
   })
 })

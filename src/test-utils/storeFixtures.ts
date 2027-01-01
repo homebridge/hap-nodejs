@@ -1,16 +1,15 @@
 // The store's helpers every spec shares, in a module of their own: a row reads a record's file on disk through them, never the store's memory alone,
 // holds or fails a record's background writes through the stand-ins here, each restored by the row in a finally, and keeps the records of a store given
 // through HAPStorage.setStore in an application's store held in memory, whose every call it reads.
-import type { Mock, MockInstance } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { HAPStore } from '../lib/model/HAPStorage.js'
 
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import path from 'node:path'
+import { mock } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-
-import { vi } from 'vitest'
 
 import { HAPStorage } from '../lib/model/HAPStorage.js'
 import { deferred } from './settle.js'
@@ -33,11 +32,11 @@ export interface MemoryStore extends HAPStore {
 
 export function memoryStore(values = new Map<string, unknown>()): MemoryStore {
   return {
-    getItem: vi.fn((key: string): unknown => values.get(key)),
-    removeItem: vi.fn(async (key: string): Promise<void> => {
+    getItem: mock.fn((key: string): unknown => values.get(key)),
+    removeItem: mock.fn(async (key: string): Promise<void> => {
       values.delete(key)
     }),
-    setItem: vi.fn(async (key: string, value: unknown): Promise<void> => {
+    setItem: mock.fn(async (key: string, value: unknown): Promise<void> => {
       values.set(key, value)
     }),
     values,
@@ -132,7 +131,7 @@ export interface HeldWrites {
 export function holdWrites(key: string): HeldWrites {
   const held = hold()
   const rename = fs.promises.rename.bind(fs.promises)
-  const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => temporaryOf(from, key)
+  const spy = mock.method(fs.promises, 'rename', async (...[from, to]: Parameters<typeof rename>) => temporaryOf(from, key)
     ? held.step(`rename '${String(from)}'`, () => rename(from, to))
     : rename(from, to))
 
@@ -143,7 +142,7 @@ export function holdWrites(key: string): HeldWrites {
     release: held.release,
     restore: () => {
       held.release()
-      spy.mockRestore()
+      spy.mock.restore()
     },
   }
 }
@@ -170,11 +169,11 @@ export function holdFileSteps(key: string): HeldFileSteps {
   const held = hold()
   const rm = fs.promises.rm.bind(fs.promises)
   const rename = fs.promises.rename.bind(fs.promises)
-  const spies: MockInstance[] = [
-    vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => path.basename(String(file)) === key
+  const spies = [
+    mock.method(fs.promises, 'rm', async (...[file, options]: Parameters<typeof rm>) => path.basename(String(file)) === key
       ? held.step(`rm '${String(file)}'`, () => rm(file, options))
       : rm(file, options)),
-    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => path.basename(String(to)).startsWith(`.${key}.corrupt-`)
+    mock.method(fs.promises, 'rename', async (...[from, to]: Parameters<typeof rename>) => path.basename(String(to)).startsWith(`.${key}.corrupt-`)
       ? held.step(`rename '${String(from)}'`, () => rename(from, to))
       : rename(from, to)),
   ]
@@ -188,7 +187,7 @@ export function holdFileSteps(key: string): HeldFileSteps {
       held.release()
 
       for (const spy of spies) {
-        spy.mockRestore()
+        spy.mock.restore()
       }
     },
   }
@@ -196,8 +195,8 @@ export function holdFileSteps(key: string): HeldFileSteps {
 
 /**
  * A stand-in that fails each background write of the given records with an error of the given code: a value's write at the creation of its temporary
- * file, and a removal at the removal of the record's file. It counts the writes it failed. One stand-in takes every record a row fails, as a second spy on
- * the same file call would replace the first.
+ * file, and a removal at the removal of the record's file. It counts the writes it failed. One stand-in takes every record a row fails, as a second on the
+ * same file call would wrap the first, and the two would come off clean only with the second restored first.
  */
 export interface FailedWrites {
   // The writes of the records the stand-in has failed.
@@ -219,15 +218,15 @@ export function failWrites(keys: string | readonly string[], code: string): Fail
 
   const open = fs.promises.open.bind(fs.promises)
   const rm = fs.promises.rm.bind(fs.promises)
-  const spies: MockInstance[] = [
-    vi.spyOn(fs.promises, 'open').mockImplementation(async (file, ...args) => {
+  const spies = [
+    mock.method(fs.promises, 'open', async (...[file, ...args]: Parameters<typeof open>) => {
       if (records.some(key => temporaryOf(file, key))) {
         throw failure(file)
       }
 
       return open(file, ...args)
     }),
-    vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => {
+    mock.method(fs.promises, 'rm', async (...[file, options]: Parameters<typeof rm>) => {
       if (records.includes(path.basename(String(file)))) {
         throw failure(file)
       }
@@ -240,7 +239,7 @@ export function failWrites(keys: string | readonly string[], code: string): Fail
     attempts: () => attempts,
     restore: () => {
       for (const spy of spies) {
-        spy.mockRestore()
+        spy.mock.restore()
       }
     },
   }
@@ -278,14 +277,14 @@ const STORE_BACKGROUND_CALLS = [
 
 export function slowDrive(delay: number): SlowDrive {
   const blocked = new Int32Array(new SharedArrayBuffer(4))
-  const spies: MockInstance[] = []
+  const spies: Mock<(...args: unknown[]) => unknown>[] = []
   const calls = fs as unknown as Record<string, (...args: unknown[]) => unknown>
   const backgroundCalls = fs.promises as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>
 
   for (const name of STORE_SYNC_CALLS) {
     const original = calls[name]
 
-    spies.push(vi.spyOn(calls, name).mockImplementation(function (this: unknown, ...args: unknown[]) {
+    spies.push(mock.method(calls, name, function (this: unknown, ...args: unknown[]) {
       Atomics.wait(blocked, 0, 0, delay)
 
       return original.apply(this, args)
@@ -295,7 +294,7 @@ export function slowDrive(delay: number): SlowDrive {
   for (const name of STORE_BACKGROUND_CALLS) {
     const original = backgroundCalls[name]
 
-    spies.push(vi.spyOn(backgroundCalls, name).mockImplementation(async function (this: unknown, ...args: unknown[]) {
+    spies.push(mock.method(backgroundCalls, name, async function (this: unknown, ...args: unknown[]) {
       await sleep(delay)
 
       return await original.apply(this, args)
@@ -307,7 +306,7 @@ export function slowDrive(delay: number): SlowDrive {
   return {
     restore: () => {
       for (const spy of spies) {
-        spy.mockRestore()
+        spy.mock.restore()
       }
 
       syncBuiltinESMExports()
@@ -317,7 +316,7 @@ export function slowDrive(delay: number): SlowDrive {
 
 /**
  * The file calls watcher: every function of `node:fs` whose name ends in `Sync` and every function of `fs.promises`, spied and made visible to a named
- * import through `syncBuiltinESMExports`. The calls are read before the restore, which clears what the spies recorded.
+ * import through `syncBuiltinESMExports`. The calls can be read after the restore too, which takes the spies off and clears nothing.
  */
 export interface FileCalls {
   // The name of each call made since the watch began, in order.
@@ -328,10 +327,10 @@ export interface FileCalls {
 
 export function watchFileCalls(): FileCalls {
   const calls: string[] = []
-  const spies: MockInstance[] = []
+  const spies: Mock<(...args: unknown[]) => unknown>[] = []
   const watch = (target: Record<string, unknown>, name: string, label: string): void => {
     const original = target[name] as (...args: unknown[]) => unknown
-    spies.push(vi.spyOn(target as Record<string, (...args: unknown[]) => unknown>, name).mockImplementation(function (this: unknown, ...args: unknown[]) {
+    spies.push(mock.method(target as Record<string, (...args: unknown[]) => unknown>, name, function (this: unknown, ...args: unknown[]) {
       calls.push(label)
 
       return original.apply(this, args)
@@ -352,7 +351,7 @@ export function watchFileCalls(): FileCalls {
     calls: () => [...calls],
     restore: () => {
       for (const spy of spies) {
-        spy.mockRestore()
+        spy.mock.restore()
       }
 
       syncBuiltinESMExports()

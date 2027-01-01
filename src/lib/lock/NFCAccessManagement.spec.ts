@@ -1,9 +1,9 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { createHash, randomBytes } from 'node:crypto'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { Characteristic } from '../Characteristic.js'
@@ -63,24 +63,24 @@ describe('NFCAccessManagement', () => {
     it('should create its own service and publish the supported configuration', () => {
       const service = new NFCAccessManagement().getService()
 
-      expect(service.UUID).toBe(Service.NFCAccess.UUID)
+      assert.equal(service.UUID, Service.NFCAccess.UUID)
       const configuration = service.getCharacteristic(Characteristic.NFCAccessSupportedConfiguration).value as string
-      expect(Buffer.from(configuration, 'base64').toString('hex')).toBe('010110020110')
-      expect(service.getCharacteristic(Characteristic.ConfigurationState).value).toBe(0)
+      assert.equal(Buffer.from(configuration, 'base64').toString('hex'), '010110020110')
+      assert.equal(service.getCharacteristic(Characteristic.ConfigurationState).value, 0)
     })
 
     it('should use the given service', () => {
       const service = new Service.NFCAccess('Home Key')
-      expect(new NFCAccessManagement({ service }).getService()).toBe(service)
+      assert.equal(new NFCAccessManagement({ service }).getService(), service)
     })
 
     it('should encode the four card colours the Home app accepts, low byte first', () => {
       const hex = (finish: HomeKeyFinish) => Buffer.from(encodeHardwareFinish(finish), 'base64').toString('hex')
 
-      expect(hex(HomeKeyFinish.TAN)).toBe('0104ced5da00')
-      expect(hex(HomeKeyFinish.GOLD)).toBe('0104aad6ec00')
-      expect(hex(HomeKeyFinish.SILVER)).toBe('0104e3e3e300')
-      expect(hex(HomeKeyFinish.BLACK)).toBe('010400000000')
+      assert.equal(hex(HomeKeyFinish.TAN), '0104ced5da00')
+      assert.equal(hex(HomeKeyFinish.GOLD), '0104aad6ec00')
+      assert.equal(hex(HomeKeyFinish.SILVER), '0104e3e3e300')
+      assert.equal(hex(HomeKeyFinish.BLACK), '010400000000')
     })
 
     it('should stop answering after destroy', async () => {
@@ -88,7 +88,7 @@ describe('NFCAccessManagement', () => {
       management.destroy()
 
       await management.getService().getCharacteristic(Characteristic.NFCAccessControlPoint).handleSetRequest(addReaderKey())
-      expect(management.getState().readerKey).toBeUndefined()
+      assert.equal(management.getState().readerKey, undefined)
     })
 
     it('should keep the reader key from the value and the cache, after destroy too', async () => {
@@ -99,15 +99,15 @@ describe('NFCAccessManagement', () => {
       const holdsKey = (value: unknown) => typeof value === 'string' && Buffer.from(value, 'base64').includes(privateKey)
 
       const answer = await controlPoint.handleSetRequest(addReaderKey(), writer)
-      expect(await controlPoint.handleGetRequest(writer)).toBe(answer)
-      expect(await controlPoint.handleGetRequest(other)).toBe('')
+      assert.equal(await controlPoint.handleGetRequest(writer), answer)
+      assert.equal(await controlPoint.handleGetRequest(other), '')
 
       // without a handler nothing answers the write, which carries the private key
       management.destroy()
       await controlPoint.handleSetRequest(addReaderKey(), writer)
-      expect(holdsKey(controlPoint.value)).toBe(false)
-      expect(holdsKey(Characteristic.serialize(controlPoint).value)).toBe(false)
-      expect(controlPoint.props).toMatchObject({ transient: true, sensitive: true })
+      assert.equal(holdsKey(controlPoint.value), false)
+      assert.equal(holdsKey(Characteristic.serialize(controlPoint).value), false)
+      assert.partialDeepStrictEqual(controlPoint.props, { transient: true, sensitive: true })
     })
 
     it('should release the answer it holds for the controller which wrote when destroyed', async () => {
@@ -116,51 +116,51 @@ describe('NFCAccessManagement', () => {
       const writer = buildEmitterConnection()
 
       const answer = await controlPoint.handleSetRequest(addReaderKey(), writer)
-      expect(answer).not.toBe('')
-      expect(await controlPoint.handleGetRequest(writer)).toBe(answer)
-      expect(writer.listenerCount(HAPConnectionEvent.CLOSED)).toBe(1)
+      assert.notEqual(answer, '')
+      assert.equal(await controlPoint.handleGetRequest(writer), answer)
+      assert.equal(writer.listenerCount(HAPConnectionEvent.CLOSED), 1)
 
       management.destroy()
-      expect(await controlPoint.handleGetRequest(writer)).toBe('')
-      expect(writer.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
+      assert.equal(await controlPoint.handleGetRequest(writer), '')
+      assert.equal(writer.listenerCount(HAPConnectionEvent.CLOSED), 0)
     })
   })
 
   describe('reader key', () => {
     it('should answer a list on a lock without a key with nothing', async () => {
-      expect(await write(new NFCAccessManagement(), request(LIST, READER_KEY_REQUEST))).toBe('')
+      assert.equal(await write(new NFCAccessManagement(), request(LIST, READER_KEY_REQUEST)), '')
     })
 
     it('should store a key, refuse it a second time, list it and remove it', async () => {
       const management = new NFCAccessManagement()
 
-      expect(await write(management, addReaderKey())).toBe('0703020100')
-      expect(management.getState().readerKey).toEqual({
+      assert.equal(await write(management, addReaderKey()), '0703020100')
+      assert.deepEqual(management.getState().readerKey, {
         identifier: keyIdentifier,
         privateKey: privateKey.toString('hex'),
         readerIdentifier: 'a1b2c3d4e5f6a7b8',
       })
-      expect(await write(management, addReaderKey())).toBe('0703020102') // duplicate
-      expect(await write(management, request(LIST, READER_KEY_REQUEST))).toBe(`070a0108${keyIdentifier}`)
+      assert.equal(await write(management, addReaderKey()), '0703020102') // duplicate
+      assert.equal(await write(management, request(LIST, READER_KEY_REQUEST)), `070a0108${keyIdentifier}`)
 
       const remove = request(REMOVE, READER_KEY_REQUEST, [
         4,
         Buffer.from(keyIdentifier, 'hex'),
       ])
-      expect(await write(management, remove)).toBe('0703020100')
-      expect(management.getState().readerKey).toBeUndefined()
-      expect(await write(management, remove)).toBe('0703020103') // does not exist
+      assert.equal(await write(management, remove), '0703020100')
+      assert.equal(management.getState().readerKey, undefined)
+      assert.equal(await write(management, remove), '0703020103') // does not exist
     })
 
     it('should refuse a key of the wrong type or length', async () => {
       const management = new NFCAccessManagement()
 
-      expect(await write(management, request(ADD, READER_KEY_REQUEST, [1, 1], [2, privateKey]))).toBe('0703020104')
-      expect(await write(management, request(ADD, READER_KEY_REQUEST, [1, 2], [
+      assert.equal(await write(management, request(ADD, READER_KEY_REQUEST, [1, 1], [2, privateKey])), '0703020104')
+      assert.equal(await write(management, request(ADD, READER_KEY_REQUEST, [1, 2], [
         2,
         privateKey.subarray(0, 16),
-      ]))).toBe('0703020104')
-      expect(management.getState().readerKey).toBeUndefined()
+      ])), '0703020104')
+      assert.equal(management.getState().readerKey, undefined)
     })
 
     it('should drop the device credential keys with the reader key', async () => {
@@ -172,7 +172,7 @@ describe('NFCAccessManagement', () => {
         4,
         Buffer.from(keyIdentifier, 'hex'),
       ]))
-      expect(management.getState().deviceCredentialKeys).toEqual([])
+      assert.deepEqual(management.getState().deviceCredentialKeys, [])
     })
   })
 
@@ -180,8 +180,8 @@ describe('NFCAccessManagement', () => {
     it('should store a key and answer with the issuer key identifier', async () => {
       const management = new NFCAccessManagement()
 
-      expect(await write(management, addDeviceCredentialKey())).toBe(`050d0208${issuer.toString('hex')}030100`)
-      expect(management.getState().deviceCredentialKeys).toEqual([
+      assert.equal(await write(management, addDeviceCredentialKey()), `050d0208${issuer.toString('hex')}030100`)
+      assert.deepEqual(management.getState().deviceCredentialKeys, [
         {
           identifier: credentialIdentifier.toString('hex'),
           publicKey: publicKey.toString('hex'),
@@ -189,19 +189,19 @@ describe('NFCAccessManagement', () => {
           active: true,
         },
       ])
-      expect(await write(management, addDeviceCredentialKey())).toBe(`050d0208${issuer.toString('hex')}030102`) // duplicate
+      assert.equal(await write(management, addDeviceCredentialKey()), `050d0208${issuer.toString('hex')}030102`) // duplicate
     })
 
     it('should refuse a key when the lock is full, and a suspended key when the suspended ones are full', async () => {
       const full = new NFCAccessManagement({ maximumDeviceCredentialKeys: 1 })
-      expect((await write(full, addDeviceCredentialKey())).endsWith('030100')).toBe(true)
-      expect((await write(full, addDeviceCredentialKey(randomBytes(64)))).endsWith('030101')).toBe(true)
+      assert.equal((await write(full, addDeviceCredentialKey())).endsWith('030100'), true)
+      assert.equal((await write(full, addDeviceCredentialKey(randomBytes(64)))).endsWith('030101'), true)
 
       const suspended = new NFCAccessManagement({ maximumSuspendedDeviceCredentialKeys: 1 })
-      expect((await write(suspended, addDeviceCredentialKey(randomBytes(64), 0))).endsWith('030100')).toBe(true)
-      expect((await write(suspended, addDeviceCredentialKey(randomBytes(64), 0))).endsWith('030101')).toBe(true)
-      expect((await write(suspended, addDeviceCredentialKey(randomBytes(64), 1))).endsWith('030100')).toBe(true)
-      expect(suspended.getState().deviceCredentialKeys.map(key => key.active)).toEqual([false, true])
+      assert.equal((await write(suspended, addDeviceCredentialKey(randomBytes(64), 0))).endsWith('030100'), true)
+      assert.equal((await write(suspended, addDeviceCredentialKey(randomBytes(64), 0))).endsWith('030101'), true)
+      assert.equal((await write(suspended, addDeviceCredentialKey(randomBytes(64), 1))).endsWith('030100'), true)
+      assert.deepEqual(suspended.getState().deviceCredentialKeys.map(key => key.active), [false, true])
     })
 
     it('should answer each of several keys in one write, in the same order', async () => {
@@ -223,8 +223,8 @@ describe('NFCAccessManagement', () => {
       ]).toString('base64')
 
       const answer = `050d0208${issuer.toString('hex')}0301`
-      expect(await write(management, value)).toBe(`${answer}00` + '0000' + `${answer}00` + '0000' + `${answer}02`)
-      expect(management.getState().deviceCredentialKeys.map(key => key.publicKey)).toEqual([
+      assert.equal(await write(management, value), `${answer}00` + '0000' + `${answer}00` + '0000' + `${answer}02`)
+      assert.deepEqual(management.getState().deviceCredentialKeys.map(key => key.publicKey), [
         publicKey.toString('hex'),
         second.toString('hex'),
       ])
@@ -237,19 +237,19 @@ describe('NFCAccessManagement', () => {
       await write(management, addDeviceCredentialKey(other))
 
       const remove = request(REMOVE, DEVICE_CREDENTIAL_KEY_REQUEST, [5, credentialIdentifier])
-      expect(await write(management, remove)).toBe('0503030100')
-      expect(await write(management, remove)).toBe('0503030103') // does not exist
-      expect(await write(management, request(REMOVE, DEVICE_CREDENTIAL_KEY_REQUEST, [5, other]))).toBe('0503030100')
-      expect(management.getState().deviceCredentialKeys).toEqual([])
+      assert.equal(await write(management, remove), '0503030100')
+      assert.equal(await write(management, remove), '0503030103') // does not exist
+      assert.equal(await write(management, request(REMOVE, DEVICE_CREDENTIAL_KEY_REQUEST, [5, other])), '0503030100')
+      assert.deepEqual(management.getState().deviceCredentialKeys, [])
     })
 
     it('should list the stored keys, split by empty entries', async () => {
       const management = new NFCAccessManagement()
-      expect(await write(management, request(LIST, DEVICE_CREDENTIAL_KEY_REQUEST))).toBe('')
+      assert.equal(await write(management, request(LIST, DEVICE_CREDENTIAL_KEY_REQUEST)), '')
 
       await write(management, addDeviceCredentialKey())
       const entry = `0515 0106${credentialIdentifier.toString('hex')} 0208${issuer.toString('hex')} 030100`.replace(/\s/g, '')
-      expect(await write(management, request(LIST, DEVICE_CREDENTIAL_KEY_REQUEST))).toBe(entry)
+      assert.equal(await write(management, request(LIST, DEVICE_CREDENTIAL_KEY_REQUEST)), entry)
     })
   })
 
@@ -260,21 +260,21 @@ describe('NFCAccessManagement', () => {
       const identifier = NFCAccessManagement.keyIdentifier(key).toString('hex')
       const add = request(ADD, ISSUER_KEY_REQUEST, [1, 1], [2, key])
 
-      expect(await write(management, add)).toBe(`030d0108${identifier}020100`)
-      expect(await write(management, add)).toBe(`030d0108${identifier}020102`)
-      expect(await write(management, request(LIST, ISSUER_KEY_REQUEST))).toBe(`030d0108${identifier}020100`)
-      expect(await write(management, request(REMOVE, ISSUER_KEY_REQUEST, [
+      assert.equal(await write(management, add), `030d0108${identifier}020100`)
+      assert.equal(await write(management, add), `030d0108${identifier}020102`)
+      assert.equal(await write(management, request(LIST, ISSUER_KEY_REQUEST)), `030d0108${identifier}020100`)
+      assert.equal(await write(management, request(REMOVE, ISSUER_KEY_REQUEST, [
         3,
         Buffer.from(identifier, 'hex'),
-      ]))).toBe(`030d0108${identifier}020100`)
-      expect(management.getState().issuerKeys).toEqual([])
+      ])), `030d0108${identifier}020100`)
+      assert.deepEqual(management.getState().issuerKeys, [])
     })
 
     it('should refuse a key of the wrong type', async () => {
-      expect(await write(new NFCAccessManagement(), request(ADD, ISSUER_KEY_REQUEST, [1, 2], [
+      assert.equal(await write(new NFCAccessManagement(), request(ADD, ISSUER_KEY_REQUEST, [1, 2], [
         2,
         randomBytes(32),
-      ]))).toBe('0303020104')
+      ])), '0303020104')
     })
   })
 
@@ -290,7 +290,8 @@ describe('NFCAccessManagement', () => {
     await write(management, request(add, DEVICE_CREDENTIAL_KEY_REQUEST, [1, nist256], [2, publicKey], [3, issuer], [4, active]))
     await write(management, request(add, ISSUER_KEY_REQUEST, [1, ed25519], [2, issuerKey]))
 
-    expect(management.getState()).toMatchObject({
+    const state = management.getState()
+    assert.partialDeepStrictEqual(state, {
       readerKey: {
         privateKey: privateKey.toString('hex'),
       },
@@ -306,23 +307,30 @@ describe('NFCAccessManagement', () => {
         },
       ],
     })
+    // a part of a list satisfies the check above, which leaves each length to a check of its own
+    assert.equal(state.deviceCredentialKeys.length, 1)
+    assert.equal(state.issuerKeys.length, 1)
   })
 
   describe('state', () => {
     it('should emit the new state after a change, and not for a list or a refused write', async () => {
       const management = new NFCAccessManagement()
-      const listener = vi.fn()
+      const listener = mock.fn()
       management.on(NFCAccessManagementEvent.STATE_UPDATED, listener)
 
       await write(management, request(LIST, READER_KEY_REQUEST))
       await write(management, request(ADD, READER_KEY_REQUEST, [1, 1], [2, privateKey])) // refused
       fakeTime.runAll()
-      expect(listener).not.toHaveBeenCalled()
+      assert.equal(listener.mock.callCount(), 0)
 
       await write(management, addReaderKey())
-      expect(listener).not.toHaveBeenCalled() // not in sync with the HAP request
+      assert.equal(listener.mock.callCount(), 0) // not in sync with the HAP request
       fakeTime.runAll()
-      expect(listener).toHaveBeenCalledExactlyOnceWith(management.getState())
+      assert.deepEqual(callArguments(listener), [
+        [
+          management.getState(),
+        ],
+      ])
     })
 
     it('should start from a saved state, and never hand out its own copy', async () => {
@@ -332,20 +340,20 @@ describe('NFCAccessManagement', () => {
       const state = JSON.parse(JSON.stringify(saved.getState()))
 
       const restored = new NFCAccessManagement({ state })
-      expect(await write(restored, request(LIST, READER_KEY_REQUEST))).toBe(`070a0108${keyIdentifier}`)
-      expect(restored.getState()).toEqual(state)
+      assert.equal(await write(restored, request(LIST, READER_KEY_REQUEST)), `070a0108${keyIdentifier}`)
+      assert.deepEqual(restored.getState(), state)
 
       restored.getState().deviceCredentialKeys.length = 0
       state.deviceCredentialKeys.length = 0
-      expect(restored.getState().deviceCredentialKeys).toHaveLength(1)
+      assert.equal(restored.getState().deviceCredentialKeys.length, 1)
     })
 
     it('should answer a value it cannot read, or a request it does not know, with nothing', async () => {
       const management = new NFCAccessManagement()
 
-      expect(await write(management, Buffer.from('0105ff', 'hex').toString('base64'))).toBe('')
-      expect(await write(management, Buffer.from('010101', 'hex').toString('base64'))).toBe('')
-      expect(await write(management, request(9, READER_KEY_REQUEST))).toBe('')
+      assert.equal(await write(management, Buffer.from('0105ff', 'hex').toString('base64')), '')
+      assert.equal(await write(management, Buffer.from('010101', 'hex').toString('base64')), '')
+      assert.equal(await write(management, request(9, READER_KEY_REQUEST)), '')
     })
 
     // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
@@ -362,23 +370,23 @@ describe('NFCAccessManagement', () => {
         'behind a space',
         value => ` ${value}`,
       ],
-    ] as [string, (value: string) => string][]) {
+    ] satisfies [string, (value: string) => string][]) {
       it(`should answer a reader key add in base64 ${how} with nothing, storing nothing, telling nothing and logging nothing`, async () => {
         const management = new NFCAccessManagement()
-        const listener = vi.fn()
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const listener = mock.fn()
+        const warn = mock.method(console, 'warn', () => undefined)
         management.on(NFCAccessManagementEvent.STATE_UPDATED, listener)
 
         try {
-          expect(await write(management, rewritten(addReaderKey()))).toBe('')
+          assert.equal(await write(management, rewritten(addReaderKey())), '')
           fakeTime.runAll()
-          expect([
+          assert.deepEqual([
             management.getState().readerKey,
-            listener.mock.calls,
-            warn.mock.calls,
-          ]).toEqual([undefined, [], []])
+            callArguments(listener),
+            callArguments(warn),
+          ], [undefined, [], []])
         } finally {
-          warn.mockRestore()
+          warn.mock.restore()
         }
       })
     }

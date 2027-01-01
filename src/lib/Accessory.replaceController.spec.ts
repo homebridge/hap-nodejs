@@ -11,12 +11,13 @@ import type {
   PrepareStreamCallback,
 } from './controller/index.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
-import { afterEach, describe, it } from 'node:test'
+import { afterEach, describe, it, mock } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../test-utils/callArguments.js'
 import {
   bufferCamera,
   buildEmitterConnection,
@@ -84,7 +85,7 @@ afterEach(() => {
     camera.handleControllerRemoved()
   }
 
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 // A username of the row's own, whose records the destroy of each accessory published under it removes.
@@ -259,7 +260,7 @@ function homeKitCameraActiveOf(accessory: Accessory): Characteristic {
 }
 
 // The refusal of a call made inside the accessory's own controller work, whatever the accessory's name reads once a publish has tagged it.
-const REFUSAL = expect.stringMatching(/^\[Camera.*\] replaceController was called while HAP-NodeJS was calling a controller of the accessory\. Call it on a later turn\./)
+const REFUSAL = /^\[Camera.*\] replaceController was called while HAP-NodeJS was calling a controller of the accessory\. Call it on a later turn\./
 
 describe('Accessory.replaceController', () => {
   describe('what a replacement keeps', () => {
@@ -311,10 +312,10 @@ describe('Accessory.replaceController', () => {
       it(`keeps the pairing, every service and its instance ID and the settings of a ${form} camera ${topology}`, async () => {
         const { accessory, host, numbers, pairings, replacement } = await replaced(form, topology, async () => undefined)
 
-        expect(standingOf(accessory)).toBe(replacement)
-        expect(numbersOf(accessory)).toEqual(numbers)
-        expect(Object.keys(host._accessoryInfo!.pairedClients)).toEqual(pairings)
-        expect([replacement.serialize()!.operatingMode?.homeKitCameraActive, homeKitCameraActiveOf(accessory).value]).toEqual([
+        assert.equal(standingOf(accessory), replacement)
+        assert.deepEqual(numbersOf(accessory), numbers)
+        assert.deepEqual(Object.keys(host._accessoryInfo!.pairedClients), pairings)
+        assert.deepEqual([replacement.serialize()!.operatingMode?.homeKitCameraActive, homeKitCameraActiveOf(accessory).value], [
           false,
           Characteristic.HomeKitCameraActive.OFF,
         ])
@@ -329,10 +330,10 @@ describe('Accessory.replaceController', () => {
         })
         const state = replacement.serialize()!
 
-        expect([state.microphoneMuted, accessory.getService(Service.Microphone)!.getCharacteristic(Characteristic.Mute).value]).toEqual([true, true])
-        expect(accessory.getService(Service.CameraMotionZones)!.getCharacteristic(Characteristic.CameraZones).value).toBe(DRAWN)
-        expect(Object.values(state.motionZonesManagements!).map(({ zones }) => zones)).toContain(DRAWN)
-        expect(RecordingProvisioning.load(name, accessory.UUID)?.cameraKey?.keyNumber).toBe(7n)
+        assert.deepEqual([state.microphoneMuted, accessory.getService(Service.Microphone)!.getCharacteristic(Characteristic.Mute).value], [true, true])
+        assert.equal(accessory.getService(Service.CameraMotionZones)!.getCharacteristic(Characteristic.CameraZones).value, DRAWN)
+        assert.ok(Object.values(state.motionZonesManagements!).map(({ zones }) => zones).includes(DRAWN))
+        assert.equal(RecordingProvisioning.load(name, accessory.UUID)?.cameraKey?.keyNumber, 7n)
       })
     }
 
@@ -350,7 +351,7 @@ describe('Accessory.replaceController', () => {
       const restored = Accessory.deserialize(Accessory.serialize(saved))
       const first = legacy()
       const replacement = legacy()
-      const firstRestores = vi.spyOn(first, 'deserialize')
+      const firstRestores = mock.method(first, 'deserialize')
 
       const reasons: string[] = []
 
@@ -362,10 +363,10 @@ describe('Accessory.replaceController', () => {
 
       await publish(restored, name)
 
-      expect(beforePublish).not.toContain('restore')
-      expect(reasons).toContain('restore')
-      expect(replacement.serialize()!.operatingMode?.homeKitCameraActive).toBe(false)
-      expect(firstRestores).not.toHaveBeenCalled()
+      assert.ok(!beforePublish.includes('restore'))
+      assert.ok(reasons.includes('restore'))
+      assert.equal(replacement.serialize()!.operatingMode?.homeKitCameraActive, false)
+      assert.equal(firstRestores.mock.callCount(), 0)
     })
 
     it('takes a camera to a doorbell and back, the Doorbell joining and leaving and every other service keeping its instance ID', async () => {
@@ -380,16 +381,16 @@ describe('Accessory.replaceController', () => {
 
       accessory.replaceController(camera, doorbell)
 
-      expect(accessory.getService(Service.Doorbell)).toBeDefined()
-      expect(numbersOf(accessory)).toMatchObject(numbers)
+      assert.notEqual(accessory.getService(Service.Doorbell), undefined)
+      assert.partialDeepStrictEqual(numbersOf(accessory), numbers)
 
       const again = legacy()
 
       accessory.replaceController(doorbell, again)
 
-      expect(accessory.getService(Service.Doorbell)).toBeUndefined()
-      expect(numbersOf(accessory)).toEqual(numbers)
-      expect(standingOf(accessory)).toBe(again)
+      assert.equal(accessory.getService(Service.Doorbell), undefined)
+      assert.deepEqual(numbersOf(accessory), numbers)
+      assert.equal(standingOf(accessory), again)
     })
 
     for (const topology of ['alone', 'bridged'] as const) {
@@ -405,19 +406,19 @@ describe('Accessory.replaceController', () => {
         const number = advertised.iid
         const replacement = legacy()
 
-        expect(capabilityKeysOf(accessory).length).toBeGreaterThan(1)
+        assert.ok(capabilityKeysOf(accessory).length > 1)
 
         accessory.replaceController(first.camera, replacement)
         await settle()
 
         const kept = accessory.getService(Service.CameraCapabilities)
 
-        expect(standingOf(accessory)).toBe(replacement)
-        expect(capabilityKeysOf(accessory)).toEqual(['cameraCapabilities:cameraCapabilities'])
-        expect(kept).toBe(advertised)
-        expect(kept?.iid).toBe(number)
-        expect(Buffer.from(advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value as string, 'base64').toString('hex')).toBe('0101010200')
-        expect(accessory.getService(Service.CameraGlobalOperatingMode)).toBeUndefined()
+        assert.equal(standingOf(accessory), replacement)
+        assert.deepEqual(capabilityKeysOf(accessory), ['cameraCapabilities:cameraCapabilities'])
+        assert.equal(kept, advertised)
+        assert.equal(kept?.iid, number)
+        assert.equal(Buffer.from(advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value as string, 'base64').toString('hex'), '0101010200')
+        assert.equal(accessory.getService(Service.CameraGlobalOperatingMode), undefined)
       })
     }
 
@@ -439,16 +440,16 @@ describe('Accessory.replaceController', () => {
         accessory.replaceController(first.camera, returned)
         await settle()
 
-        expect(attempt(() => accessory.replaceController(returned, back.camera))).toBeUndefined()
+        assert.equal(attempt(() => accessory.replaceController(returned, back.camera)), undefined)
         await settle()
 
         const adopted = accessory.getService(Service.CameraCapabilities)
 
-        expect(standingOf(accessory)).toBe(back.camera)
-        expect(capabilityKeysOf(accessory).length).toBeGreaterThan(1)
-        expect(adopted).toBe(advertised)
-        expect(adopted?.iid).toBe(number)
-        expect(advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value).toBe(value)
+        assert.equal(standingOf(accessory), back.camera)
+        assert.ok(capabilityKeysOf(accessory).length > 1)
+        assert.equal(adopted, advertised)
+        assert.equal(adopted?.iid, number)
+        assert.equal(advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value, value)
       })
     }
   })
@@ -457,17 +458,30 @@ describe('Accessory.replaceController', () => {
     it('hands the running camera a context reading not published before its teardown, as at a removal', async () => {
       const { accessory } = hosted('alone')
       const first = legacy()
-      const handed = vi.spyOn(first, 'handleAccessoryContext')
-      const removed = vi.spyOn(first, 'handleControllerRemoved')
+      const handleAccessoryContext = first.handleAccessoryContext.bind(first)
+      const handleControllerRemoved = first.handleControllerRemoved.bind(first)
+      const calls: ({ published: boolean } | 'removed')[] = []
+
+      mock.method(first, 'handleAccessoryContext').mock.mockImplementation((context) => {
+        calls.push({ published: context.published })
+        handleAccessoryContext(context)
+      })
+      const removed = mock.method(first, 'handleControllerRemoved', () => {
+        calls.push('removed')
+        handleControllerRemoved()
+      })
 
       accessory.configureController(first)
       await publish(accessory, username())
-      handed.mockClear()
+      const standing = calls.length
+
       accessory.replaceController(first, legacy())
 
-      expect(handed.mock.calls.map(([{ published }]) => published)).toEqual([false])
-      expect(removed).toHaveBeenCalledOnce()
-      expect(handed.mock.invocationCallOrder[0]).toBeLessThan(removed.mock.invocationCallOrder[0])
+      assert.deepEqual(calls.slice(standing), [
+        { published: false },
+        'removed',
+      ])
+      assert.equal(removed.mock.callCount(), 1)
     })
 
     it('ends every tier\'s stream inside the call, its cleanup before the replacement\'s start of the tier, and a snapshot in progress, the replacement hearing '
@@ -485,7 +499,7 @@ describe('Accessory.replaceController', () => {
         },
       })
 
-      first.delegate.tierDemandStarted.mockImplementation(async (stream) => {
+      first.delegate.tierDemandStarted.mock.mockImplementation(async (stream) => {
         log.push(`start ${stream.tier.id}`)
         stream.defer(() => void log.push(`cleanup ${stream.tier.id}`))
       })
@@ -497,7 +511,7 @@ describe('Accessory.replaceController', () => {
       const second = modern({ keepRunning: true })
 
       second.camera.on('operating-mode-change', ({ reason }: OperatingModeChange) => void log.push(`second ${reason}`))
-      second.delegate.tierDemandStarted.mockImplementation(async (stream) => {
+      second.delegate.tierDemandStarted.mock.mockImplementation(async (stream) => {
         log.push(`second start ${stream.tier.id}`)
       })
       log.push('call')
@@ -505,16 +519,18 @@ describe('Accessory.replaceController', () => {
       log.push('returned')
       fetched.resolve()
 
-      expect(log.slice(log.indexOf('call'))).toEqual(expect.arrayContaining([
+      const heard = log.slice(log.indexOf('call'))
+
+      assert.ok([
         'snapshot aborted',
         'cleanup 2',
         'second restore',
         'second start 2',
-      ]))
-      expect(log.indexOf('snapshot aborted')).toBeLessThan(log.indexOf('returned'))
-      await expect(snapshot).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(log.indexOf('cleanup 2')).toBeLessThan(log.indexOf('second start 2'))
-      expect(log.indexOf('second start 2')).toBeLessThan(log.indexOf('returned'))
+      ].every(entry => heard.includes(entry)))
+      assert.ok(log.indexOf('snapshot aborted') < log.indexOf('returned'))
+      await assert.rejects(snapshot, (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.ok(log.indexOf('cleanup 2') < log.indexOf('second start 2'))
+      assert.ok(log.indexOf('second start 2') < log.indexOf('returned'))
     })
   })
 
@@ -561,7 +577,7 @@ describe('Accessory.replaceController', () => {
             accessory.replaceController(first.camera, modern({ occupancy: false, ...change }).camera)
             await fakeTime.advanceAsync(CONFIGURATION_PASS_WAIT)
 
-            expect(host._accessoryInfo!.getConfigVersion() - number).toBe(raised)
+            assert.equal(host._accessoryInfo!.getConfigVersion() - number, raised)
           }
         } finally {
           fakeTime.uninstall()
@@ -593,7 +609,7 @@ describe('Accessory.replaceController', () => {
           accessory.replaceController(first.camera, modern({ ...streaming, tiers }).camera)
           await fakeTime.advanceAsync(CONFIGURATION_PASS_WAIT)
 
-          expect(host._accessoryInfo!.getConfigVersion() - number).toBe(1)
+          assert.equal(host._accessoryInfo!.getConfigVersion() - number, 1)
         }
       } finally {
         fakeTime.uninstall()
@@ -618,14 +634,14 @@ describe('Accessory.replaceController', () => {
 
         const status = accessory.getService(Service.CameraClientCertificateManagement)!.getCharacteristic(Characteristic.CameraClientCertificateStatus)
 
-        expect(decodeCameraClientCertificateStatus(status.value as string)).toEqual({ needsUpdate: false })
+        assert.deepEqual(decodeCameraClientCertificateStatus(status.value as string), { needsUpdate: false })
 
         const moves = movesOf(accessory)
 
         accessory.replaceController(first.camera, modern().camera)
         await settle()
 
-        expect(new Set(moves)).toEqual(new Set(['Buffer Event Sequence Number']))
+        assert.deepEqual(new Set(moves), new Set(['Buffer Event Sequence Number']))
       })
     }
   })
@@ -659,8 +675,8 @@ describe('Accessory.replaceController', () => {
 
     const dropped = changed.serialize()!
 
-    expect([kept.operatingMode?.recordingActive, kept.recordingManagement?.selectedConfiguration]).toEqual([true, SELECTED_CONFIGURATION])
-    expect([dropped.operatingMode?.recordingActive, dropped.recordingManagement?.selectedConfiguration]).toEqual([true, undefined])
+    assert.deepEqual([kept.operatingMode?.recordingActive, kept.recordingManagement?.selectedConfiguration], [true, SELECTED_CONFIGURATION])
+    assert.deepEqual([dropped.operatingMode?.recordingActive, dropped.recordingManagement?.selectedConfiguration], [true, undefined])
   })
 
   it('runs a hub\'s next Setup Endpoints write on a replaced legacy camera\'s stream through one prepareStream, the replacement\'s delegate\'s', async () => {
@@ -670,7 +686,7 @@ describe('Accessory.replaceController', () => {
     const labeled = (label: string): CameraController => {
       const delegate = new MockDelegate()
 
-      vi.spyOn(delegate, 'prepareStream').mockImplementation(((_request: unknown, callback: PrepareStreamCallback) => {
+      mock.method(delegate, 'prepareStream', ((_request: unknown, callback: PrepareStreamCallback) => {
         prepared.push(label)
         callback(new Error('The row prepares no stream.'))
       }) as () => void)
@@ -685,8 +701,11 @@ describe('Accessory.replaceController', () => {
 
     const setupEndpoints = accessory.getServiceById(Service.CameraRTPStreamManagement, '0')!.getCharacteristic(Characteristic.SetupEndpoints)
 
-    await expect(setupEndpoints.handleSetRequest(SETUP_ENDPOINTS_HUB_REQUEST, buildEmitterConnection('IPv4'))).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-    expect(prepared).toEqual(['replacement'])
+    await assert.rejects(
+      setupEndpoints.handleSetRequest(SETUP_ENDPOINTS_HUB_REQUEST, buildEmitterConnection('IPv4')),
+      (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+    )
+    assert.deepEqual(prepared, ['replacement'])
   })
 
   describe('its refusals', () => {
@@ -697,19 +716,19 @@ describe('Accessory.replaceController', () => {
       accessory.configureController(camera)
       await publish(accessory, username())
 
-      expect([
+      assert.deepEqual([
         attempt(() => accessory.replaceController(legacy(), legacy())),
         attempt(() => accessory.replaceController(camera, camera)),
         // @ts-expect-error: a controller that is no camera's
         attempt(() => accessory.replaceController(camera, {
           controllerId: () => 'camera',
         })),
-      ]).toEqual([
+      ], [
         `[${accessory.displayName}] replaceController was handed a camera's controller that is not the one configured on the accessory.`,
         `[${accessory.displayName}] replaceController takes a camera's controller configured on the accessory and another camera's controller to take its place.`,
         `[${accessory.displayName}] replaceController takes a camera's controller configured on the accessory and another camera's controller to take its place.`,
       ])
-      expect(standingOf(accessory)).toBe(camera)
+      assert.equal(standingOf(accessory), camera)
     })
 
     for (const [what, type, own, standing, change] of [
@@ -738,24 +757,24 @@ describe('Accessory.replaceController', () => {
         const { accessory } = hosted('alone')
         // The running camera records nothing, and gives no motion sensor where the row's replacement adds one.
         const first = modern({ ...standing, keepRunning: true, recording: false })
-        const heard = vi.fn<(change: OperatingModeChange) => void>()
+        const heard = mock.fn<(change: OperatingModeChange) => void>()
 
         first.camera.on('operating-mode-change', heard)
         accessory.configureController(first.camera)
         accessory.addService(own())
         await publish(accessory, username())
 
-        expect(attempt(() => accessory.replaceController(first.camera, modern(change).camera))).toBe(`[${accessory.displayName}] replaceController cannot `
-          + `replace the camera: the replacement builds its own ${type} service, and the accessory holds another the running camera does not. Remove that service `
-          + 'from the accessory first or, where the replacement\'s options take one, hand it to the replacement.')
-        expect(standingOf(accessory)).toBe(first.camera)
-        expect(streamsOf(first.delegate, 2).map(stream => first.delegate.disposals.get(stream)?.mock.calls.length)).toEqual([0])
+        assert.equal(attempt(() => accessory.replaceController(first.camera, modern(change).camera)), `[${accessory.displayName}] replaceController cannot `
+        + `replace the camera: the replacement builds its own ${type} service, and the accessory holds another the running camera does not. Remove that service `
+        + 'from the accessory first or, where the replacement\'s options take one, hand it to the replacement.')
+        assert.equal(standingOf(accessory), first.camera)
+        assert.deepEqual(streamsOf(first.delegate, 2).map(stream => first.delegate.disposals.get(stream)?.mock.callCount()), [0])
 
         const active = accessory.getService(Service.CameraGlobalOperatingMode)!.getCharacteristic(Characteristic.HomeKitCameraActive)
 
         await active.handleSetRequest(Characteristic.HomeKitCameraActive.OFF, buildEmitterConnection())
 
-        expect(heard).toHaveBeenCalled()
+        assert.ok(heard.mock.callCount() > 0)
       })
     }
 
@@ -769,8 +788,8 @@ describe('Accessory.replaceController', () => {
 
       const replacement = legacy()
 
-      expect(attempt(() => accessory.replaceController(camera, replacement))).toBeUndefined()
-      expect(accessory.services.filter(service => service.UUID === Service.MotionSensor.UUID).map(({ subtype }) => subtype)).toEqual(['', 'person'])
+      assert.equal(attempt(() => accessory.replaceController(camera, replacement)), undefined)
+      assert.deepEqual(accessory.services.filter(service => service.UUID === Service.MotionSensor.UUID).map(({ subtype }) => subtype), ['', 'person'])
     })
 
     for (const [what, build] of [
@@ -804,7 +823,7 @@ describe('Accessory.replaceController', () => {
         const types = camera.serviceTypesWithoutSubtype().map(({ UUID }) => UUID)
         const built = Object.values(savedMapOf(build())).filter(service => service?.subtype === '').map(service => service!.UUID)
 
-        expect(types.toSorted()).toEqual(built.toSorted())
+        assert.deepEqual(types.toSorted(), built.toSorted())
       })
     }
   })
@@ -857,12 +876,15 @@ describe('Accessory.replaceController', () => {
       accessory.removeController(inside)
 
       // The configure, the unpairing's reset, and the removal's reset and teardown.
-      expect(refusals).toEqual([REFUSAL, REFUSAL, REFUSAL, REFUSAL])
-      expect(standingOf(accessory)).toBe(camera)
+      assert.equal(refusals.length, 4)
+      for (const refusal of refusals) {
+        assert.match(refusal!, REFUSAL)
+      }
+      assert.equal(standingOf(accessory), camera)
 
       await new Promise(resolve => setImmediate(resolve))
 
-      expect(attempt(() => accessory.replaceController(camera, legacy()))).toBeUndefined()
+      assert.equal(attempt(() => accessory.replaceController(camera, legacy())), undefined)
     })
 
     it('refuses it inside a restore at a configure, at a publish and at a link, and inside the reset of a restore that failed at a publish', async () => {
@@ -937,16 +959,19 @@ describe('Accessory.replaceController', () => {
           ],
         },
       })
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       unreadable.configureController(hooked(unreadable, 'reset'))
       await publish(unreadable, unreadableName)
 
-      expect(Object.fromEntries(refusals)).toEqual({
-        configure: REFUSAL,
-        link: REFUSAL,
-        publish: REFUSAL,
-        reset: REFUSAL,
-      })
+      assert.deepEqual(new Set(refusals.keys()), new Set([
+        'configure',
+        'link',
+        'publish',
+        'reset',
+      ]))
+      for (const refusal of refusals.values()) {
+        assert.match(refusal!, REFUSAL)
+      }
     })
 
     it('refuses it inside a tier\'s start at a publish and inside the context hand at an unlink and at an unpublish', async () => {
@@ -955,7 +980,7 @@ describe('Accessory.replaceController', () => {
       const kept = modern({ keepRunning: true })
       const pending = deferred()
 
-      kept.delegate.tierDemandStarted.mockImplementation(async (_stream, signal) => {
+      kept.delegate.tierDemandStarted.mock.mockImplementation(async (_stream, signal) => {
         refusals.push(attempt(() => accessory.replaceController(kept.camera, legacy())))
         signal.addEventListener('abort', () => void refusals.push(attempt(() => accessory.replaceController(kept.camera, legacy()))))
         await pending.promise
@@ -967,7 +992,7 @@ describe('Accessory.replaceController', () => {
       const alone = new Accessory('Camera', uuid.generate(crypto.randomUUID()))
       const camera = modern({ keepRunning: true })
 
-      camera.delegate.tierDemandStarted.mockImplementation(async (_stream, signal) => {
+      camera.delegate.tierDemandStarted.mock.mockImplementation(async (_stream, signal) => {
         signal.addEventListener('abort', () => void refusals.push(attempt(() => alone.replaceController(camera.camera, legacy()))))
         await pending.promise
       })
@@ -976,15 +1001,18 @@ describe('Accessory.replaceController', () => {
       await alone.unpublish()
       pending.resolve()
 
-      expect(refusals).toEqual([REFUSAL, REFUSAL, REFUSAL])
+      assert.equal(refusals.length, 3)
+      for (const refusal of refusals) {
+        assert.match(refusal!, REFUSAL)
+      }
     })
   })
 
   describe('the moments it is allowed in', () => {
     it('allows it inside a listener of a hub\'s write, the replacement holding the written value, and inside a tier\'s start that the source\'s return raised, '
       + 'printing nothing a turn later', async () => {
-      const warn = vi.spyOn(console, 'warn')
-      const error = vi.spyOn(console, 'error')
+      const warn = mock.method(console, 'warn')
+      const error = mock.method(console, 'error')
       const { accessory } = hosted('alone')
       const first = modern({ keepRunning: true })
       const replacements: CameraController[] = []
@@ -999,14 +1027,14 @@ describe('Accessory.replaceController', () => {
       await publish(accessory, username())
       await homeKitCameraActiveOf(accessory).handleSetRequest(Characteristic.HomeKitCameraActive.OFF, buildEmitterConnection())
 
-      expect(standingOf(accessory)).toBe(replacements[0])
-      expect(replacements[0].serialize()!.operatingMode?.homeKitCameraActive).toBe(false)
+      assert.equal(standingOf(accessory), replacements[0])
+      assert.equal(replacements[0].serialize()!.operatingMode?.homeKitCameraActive, false)
 
       const away = modern({ keepRunning: true })
       const third = modern({ keepRunning: true })
 
       away.camera.updateSourceState('away')
-      away.delegate.tierDemandStarted.mockImplementation(async () => {
+      away.delegate.tierDemandStarted.mock.mockImplementation(async () => {
         accessory.replaceController(away.camera, third.camera)
       })
       await homeKitCameraActiveOf(accessory).handleSetRequest(Characteristic.HomeKitCameraActive.ON, buildEmitterConnection())
@@ -1015,20 +1043,23 @@ describe('Accessory.replaceController', () => {
       await new Promise(resolve => setImmediate(resolve))
       await settle()
 
-      expect(standingOf(accessory)).toBe(third.camera)
-      expect([warn.mock.calls, error.mock.calls]).toEqual([[], []])
+      assert.equal(standingOf(accessory), third.camera)
+      assert.deepEqual([
+        callArguments(warn),
+        callArguments(error),
+      ], [[], []])
     })
   })
 
   it('allows it inside a listener of the accessory\'s unpaired event, printing nothing a turn later', async () => {
-    const warn = vi.spyOn(console, 'warn')
-    const error = vi.spyOn(console, 'error')
+    const warn = mock.method(console, 'warn')
+    const error = mock.method(console, 'error')
     const { accessory } = hosted('alone')
     const first = legacy()
     const replacement = legacy()
-    const callback = vi.fn()
+    const callback = mock.fn()
 
-    vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+    mock.method(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair', () => undefined)
     accessory.configureController(first)
     await publish(accessory, username())
     accessory._accessoryInfo!.addPairedClient('Hub', crypto.randomBytes(32), PermissionTypes.ADMIN)
@@ -1039,9 +1070,12 @@ describe('Accessory.replaceController', () => {
     await HAPStorage.storage().idle()
     await settle()
 
-    expect(callback).toHaveBeenCalledWith(0)
-    expect(standingOf(accessory)).toBe(replacement)
-    expect([warn.mock.calls, error.mock.calls]).toEqual([[], []])
+    assert.ok(callArguments(callback).some(given => isDeepStrictEqual(given, [0])))
+    assert.equal(standingOf(accessory), replacement)
+    assert.deepEqual([
+      callArguments(warn),
+      callArguments(error),
+    ], [[], []])
   })
 
   describe('a throw past its check', () => {
@@ -1085,20 +1119,20 @@ describe('Accessory.replaceController', () => {
           accessory.addService(new Service.Switch('Switch', `switch ${accessory.services.length}`))
         }
 
-        expect(attempt(() => accessory.replaceController(first, build(true)))).toBe('Cannot add more than 100 services to a single accessory!')
-        expect(standingOf(accessory)).toBeUndefined()
+        assert.equal(attempt(() => accessory.replaceController(first, build(true))), 'Cannot add more than 100 services to a single accessory!')
+        assert.equal(standingOf(accessory), undefined)
         // @ts-expect-error: private access
-        expect(accessory.activeCameraController).toBeUndefined()
+        assert.equal(accessory.activeCameraController, undefined)
         // @ts-expect-error: private access
-        expect(accessory.controllerStorage.controllerData.camera).toBeDefined()
+        assert.notEqual(accessory.controllerStorage.controllerData.camera, undefined)
 
         accessory.removeService(accessory.services.at(-1)!)
 
         const corrected = build(true)
 
-        expect(attempt(() => accessory.configureController(corrected))).toBeUndefined()
-        expect(standingOf(accessory)).toBe(corrected)
-        expect(listenersOf(shared)).toEqual(before)
+        assert.equal(attempt(() => accessory.configureController(corrected)), undefined)
+        assert.equal(standingOf(accessory), corrected)
+        assert.deepEqual(listenersOf(shared), before)
       })
     }
   })
@@ -1114,8 +1148,8 @@ describe('Accessory.replaceController', () => {
     accessory.replaceController(first, second)
     accessory.replaceController(second, third)
 
-    expect(standingOf(accessory)).toBe(third)
+    assert.equal(standingOf(accessory), third)
     // @ts-expect-error: private access
-    expect(accessory.activeCameraController).toBe(third)
+    assert.equal(accessory.activeCameraController, third)
   })
 })

@@ -5,10 +5,9 @@ import type { StreamTierMedium } from '../StreamingOptions.js'
 import type { Tier, TierTable } from '../TierTable.js'
 import type { EngineStreamOptions } from './EngineSession.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { afterEach, describe, it } from 'node:test'
-
-import { expect, vi } from 'vitest'
+import { afterEach, describe, it, mock } from 'node:test'
 
 import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
@@ -30,7 +29,7 @@ async function plainStream(medium: StreamTierMedium, cutter: FrameCutter): Promi
   const actual = await import('werift')
   const handed: HandedPacket[] = []
   const sender = {
-    sendRtp: vi.fn(async (packet: werift.RtpPacket) => {
+    sendRtp: mock.fn(async (packet: werift.RtpPacket) => {
       handed.push({
         packet,
         sentPayload: Buffer.from(packet.payload),
@@ -72,14 +71,13 @@ function engineSession(): EngineSession {
 
 afterEach(() => {
   fakeTime.uninstall()
-  vi.restoreAllMocks()
 })
 
 describe('engineSession', () => {
   it('releases what a session holds in the reverse of the order it was made, none of it inside the turn its teardown begins in', async () => {
     const session = engineSession()
     const released: string[] = []
-    const close = vi.fn(async () => {
+    const close = mock.fn(async () => {
       released.push('connection')
     })
 
@@ -91,22 +89,22 @@ describe('engineSession', () => {
 
     const teardown = session.end()
 
-    expect(session.ending).toBe(true)
-    expect(released).toEqual([])
+    assert.equal(session.ending, true)
+    assert.deepEqual(released, [])
 
     await teardown
 
-    expect(released).toEqual(['sealer', 'key', 'connection'])
-    expect(close).toHaveBeenCalledOnce()
+    assert.deepEqual(released, ['sealer', 'key', 'connection'])
+    assert.equal(close.mock.callCount(), 1)
   })
 
   it('marks its end once, answering whether the call set the mark', () => {
     const session = engineSession()
 
-    expect(session.ending).toBe(false)
-    expect(session.markEnding()).toBe(true)
-    expect(session.markEnding()).toBe(false)
-    expect(session.ending).toBe(true)
+    assert.equal(session.ending, false)
+    assert.equal(session.markEnding(), true)
+    assert.equal(session.markEnding(), false)
+    assert.equal(session.ending, true)
   })
 
   it('settles its teardown within the call budget when the connection\'s close never settles', async () => {
@@ -128,50 +126,50 @@ describe('engineSession', () => {
 
     await fakeTime.advanceAsync(CALL_TIMEOUT - 1)
 
-    expect(settled).toBe(false)
+    assert.equal(settled, false)
 
     await fakeTime.advanceAsync(1)
     await teardown
 
-    expect(settled).toBe(true)
+    assert.equal(settled, true)
   })
 
   it('rejects its teardown with a release\'s failure, every other release still run', async () => {
     const session = engineSession()
     const failure = new Error('The release failed.')
-    const released = vi.fn()
+    const released = mock.fn()
 
     session.defer(released)
     session.defer(() => {
       throw failure
     })
 
-    await expect(session.end()).rejects.toBe(failure)
-    expect(released).toHaveBeenCalledOnce()
+    await assert.rejects(session.end(), (reason: unknown) => reason === failure)
+    assert.equal(released.mock.callCount(), 1)
   })
 
   it('answers a werift operation\'s value or failure, or nothing for a wait its signal cut, keeping a handler on an operation that rejects after the cut', async () => {
     const failure = new Error('The operation failed.')
-    const unhandled = vi.fn()
+    const unhandled = mock.fn()
     const late = deferred<number>()
     const controller = new AbortController()
 
     process.on('unhandledRejection', unhandled)
 
     try {
-      expect(await settleWerift(Promise.resolve(7), new AbortController().signal)).toEqual({ value: 7 })
-      expect(await settleWerift(Promise.reject(failure), new AbortController().signal)).toEqual({ error: failure })
+      assert.deepEqual(await settleWerift(Promise.resolve(7), new AbortController().signal), { value: 7 })
+      assert.deepEqual(await settleWerift(Promise.reject(failure), new AbortController().signal), { error: failure })
 
       const cut = settleWerift(late.promise, controller.signal)
 
       controller.abort()
 
-      expect(await cut).toBeUndefined()
+      assert.equal(await cut, undefined)
 
       late.reject(failure)
       await settle()
 
-      expect(unhandled).not.toHaveBeenCalled()
+      assert.equal(unhandled.mock.callCount(), 0)
     } finally {
       process.off('unhandledRejection', unhandled)
     }
@@ -181,7 +179,7 @@ describe('engineSession', () => {
     const actual = await import('werift')
     const sent: werift.RtpPacket[] = []
     const sender = {
-      sendRtp: vi.fn(async (packet: werift.RtpPacket) => {
+      sendRtp: mock.fn(async (packet: werift.RtpPacket) => {
         sent.push(packet)
       }),
       ssrc: 0x1A2B3C4D,
@@ -208,9 +206,9 @@ describe('engineSession', () => {
 
     const [first] = sent.map(({ header }) => header.sequenceNumber)
 
-    expect(sent.map(({ header }) => header.timestamp)).toEqual([7, 7])
-    expect(sent.map(({ header }) => header.sequenceNumber)).toEqual([first, (first + 1) % 0x10000])
-    expect(stream.counts).toEqual({ failedSends: 0, frames: 1, packets: 2 })
+    assert.deepEqual(sent.map(({ header }) => header.timestamp), [7, 7])
+    assert.deepEqual(sent.map(({ header }) => header.sequenceNumber), [first, (first + 1) % 0x10000])
+    assert.deepEqual(stream.counts, { failedSends: 0, frames: 1, packets: 2 })
   })
 
   it('cuts a plain picture stream\'s every vector frame into the payloads ffmpeg cut at each packet size, numbered, stamped and marked as RTP has them, '
@@ -237,21 +235,21 @@ describe('engineSession', () => {
       const first = handed[0].packet.header.sequenceNumber
       const read = <T>(field: (packet: werift.RtpPacket) => T): T[][] => byFrame.map(packets => packets.map(({ packet }) => field(packet)))
 
-      expect({
+      assert.deepEqual({
         size,
         payloads: read(packet => packet.payload.toString('hex')),
-      }).toEqual({
+      }, {
         size,
         payloads: frames.map(frame => frame.cuts[size]),
       })
-      expect(read(packet => packet.header.marker)).toEqual(byFrame.map(packets => packets.map((_packet, index) => index === packets.length - 1)))
-      expect(handed.map(({ packet }) => packet.header.sequenceNumber)).toEqual(handed.map((_packet, step) => (first + step) % 0x10000))
-      expect(read(packet => packet.header.timestamp)).toEqual(byFrame.map((packets, index) => packets.map(() => index * 3000)))
-      expect(handed.every(({ packet }) => packet.header.payloadType === 99)).toBe(true)
-      expect(payloads.some(payload => overlapping(payload, buffer))).toBe(false)
-      expect(payloads.some((payload, index) => payloads.slice(index + 1).some(other => overlapping(payload, other)))).toBe(false)
-      expect(handed.every(({ packet, sentPayload }) => packet.payload.equals(sentPayload))).toBe(true)
-      expect(stream.counts).toEqual({ failedSends: 0, frames: frames.length, packets: handed.length })
+      assert.deepEqual(read(packet => packet.header.marker), byFrame.map(packets => packets.map((_packet, index) => index === packets.length - 1)))
+      assert.deepEqual(handed.map(({ packet }) => packet.header.sequenceNumber), handed.map((_packet, step) => (first + step) % 0x10000))
+      assert.deepEqual(read(packet => packet.header.timestamp), byFrame.map((packets, index) => packets.map(() => index * 3000)))
+      assert.equal(handed.every(({ packet }) => packet.header.payloadType === 99), true)
+      assert.equal(payloads.some(payload => overlapping(payload, buffer)), false)
+      assert.equal(payloads.some((payload, index) => payloads.slice(index + 1).some(other => overlapping(payload, other))), false)
+      assert.equal(handed.every(({ packet, sentPayload }) => packet.payload.equals(sentPayload)), true)
+      assert.deepEqual(stream.counts, { failedSends: 0, frames: frames.length, packets: handed.length })
     }
   })
 
@@ -266,17 +264,17 @@ describe('engineSession', () => {
     stream.take({ data: sounds[0], time: 0 }, 960, true)
     stream.take({ data: sounds[1], time: 20000 }, 1920, false)
 
-    expect(() => stream.take({
+    assert.doesNotThrow(() => stream.take({
       data: Buffer.alloc(ENGINE_PACKET_SIZE - 12 + 1, 3),
       time: 40000,
-    }, 2880, false)).not.toThrow()
-    expect(handed.map(({ packet }) => packet.payload)).toEqual(sounds)
-    expect(handed.map(({ packet }) => [packet.header.marker, packet.header.timestamp, packet.header.payloadType])).toEqual([
+    }, 2880, false))
+    assert.deepEqual(handed.map(({ packet }) => packet.payload), sounds)
+    assert.deepEqual(handed.map(({ packet }) => [packet.header.marker, packet.header.timestamp, packet.header.payloadType]), [
       [true, 960, 110],
       [false, 1920, 110],
     ])
-    expect(handed[1].packet.header.sequenceNumber).toBe((handed[0].packet.header.sequenceNumber + 1) % 0x10000)
-    expect(stream.counts).toEqual({ failedSends: 0, frames: 3, packets: 2 })
+    assert.equal(handed[1].packet.header.sequenceNumber, (handed[0].packet.header.sequenceNumber + 1) % 0x10000)
+    assert.deepEqual(stream.counts, { failedSends: 0, frames: 3, packets: 2 })
   })
 
   it('takes a sealer or a cutter as its framing, the types refusing a stream given both or neither', () => {
@@ -297,7 +295,7 @@ describe('engineSession', () => {
     // @ts-expect-error The types refuse a stream given neither a sealer nor a cutter.
     const neither: EngineStreamOptions = { ...parts }
 
-    expect([sealed, plain, both, neither].map(options => [options.sealer === sealer, options.cutter === cutter])).toEqual([
+    assert.deepEqual([sealed, plain, both, neither].map(options => [options.sealer === sealer, options.cutter === cutter]), [
       [true, false],
       [false, true],
       [true, true],

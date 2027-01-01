@@ -1,8 +1,8 @@
 import type { VideoStreamTier } from '../capabilities/streamTiers.js'
 
+import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { expect } from 'vitest'
 import { SessionDescription } from 'werift'
 
 import { CameraVideoQuality } from '../capabilities/streamTiers.js'
@@ -55,16 +55,16 @@ describe('sessionDescription', () => {
     ]))
     const lines = written.split('\r\n')
 
-    expect(lines.filter(line => line.startsWith('a=rid:'))).toEqual([
+    assert.deepEqual(lines.filter(line => line.startsWith('a=rid:')), [
       'a=rid:1 send max-width=1920;max-height=1080;max-fps=30;max-br=1700000',
       'a=rid:2 send max-width=1280;max-height=720;max-fps=15;max-br=600000',
     ])
-    expect(lines.filter(line => !line.startsWith('a=rid:'))).toEqual(DESCRIPTION.split('\r\n').filter(line => !line.startsWith('a=rid:')))
-    expect(written.endsWith('\r\n')).toBe(true)
+    assert.deepEqual(lines.filter(line => !line.startsWith('a=rid:')), DESCRIPTION.split('\r\n').filter(line => !line.startsWith('a=rid:')))
+    assert.equal(written.endsWith('\r\n'), true)
   })
 
   it('counts a description\'s sections by kind and its candidates by type, each candidate once however many sections repeat it', () => {
-    expect(describeShape(DESCRIPTION)).toEqual({
+    assert.deepEqual(describeShape(DESCRIPTION), {
       audioSections: 1,
       candidates: { host: 1, srflx: 1 },
       videoSections: 2,
@@ -83,20 +83,20 @@ describe('sessionDescription', () => {
     ].join('\r\n')
     const { dropped, sdp } = dropMDNSCandidates(answer)
 
-    expect(dropped).toBe(1)
-    expect(sdp).toBe(answer.replace(`${mdns}\r\n`, ''))
-    expect(isMDNSCandidate(mdns.slice('a='.length))).toBe(true)
-    expect(CANDIDATES.map(isMDNSCandidate)).toEqual([false, false])
+    assert.equal(dropped, 1)
+    assert.equal(sdp, answer.replace(`${mdns}\r\n`, ''))
+    assert.equal(isMDNSCandidate(mdns.slice('a='.length)), true)
+    assert.deepEqual(CANDIDATES.map(isMDNSCandidate), [false, false])
 
     // werift looks up every host that contains .local: a host with a label after it or a trailing dot reads as on an mDNS host too, in any case.
-    expect([
+    assert.deepEqual([
       'printer.local',
       'printer.local.example',
       'printer.local.',
       'PRINTER.LOCAL.EXAMPLE',
       '192.0.2.40',
       'printer.example',
-    ].map(host => isMDNSCandidate(`a=candidate:4 1 udp 2122317823 ${host} 50003 typ host`))).toEqual([true, true, true, true, false, false])
+    ].map(host => isMDNSCandidate(`a=candidate:4 1 udp 2122317823 ${host} 50003 typ host`)), [true, true, true, true, false, false])
   })
 
   it('leaves out the same mDNS candidate of an answer written in CRLF and in LF alone, each text keeping its own line ending', () => {
@@ -111,7 +111,7 @@ describe('sessionDescription', () => {
     ]
 
     for (const end of ['\r\n', '\n']) {
-      expect(dropMDNSCandidates(lines.join(end))).toEqual({
+      assert.deepEqual(dropMDNSCandidates(lines.join(end)), {
         dropped: 1,
         sdp: lines.filter(line => line !== mdns).join(end),
       })
@@ -132,14 +132,14 @@ describe('sessionDescription', () => {
     const hosts = (sdp: string): string[] => SessionDescription.parse(sdp).media.flatMap(({ iceCandidates }) => iceCandidates.map(({ ip }) => ip))
     const { dropped, sdp } = dropMDNSCandidates(answer)
 
-    expect(hosts(answer)).toEqual(['192.0.2.10', 'camera.local'])
-    expect(dropped).toBe(1)
-    expect(sdp).toBe(answer.replace('a=candidate:4 1 udp 2122317823 camera.local 50006 typ host\r\n', ''))
-    expect(hosts(sdp)).toEqual(['192.0.2.10'])
+    assert.deepEqual(hosts(answer), ['192.0.2.10', 'camera.local'])
+    assert.equal(dropped, 1)
+    assert.equal(sdp, answer.replace('a=candidate:4 1 udp 2122317823 camera.local 50006 typ host\r\n', ''))
+    assert.deepEqual(hosts(sdp), ['192.0.2.10'])
   })
 
   it('counts the sections and candidates of a description written in LF alone as those of its CRLF text', () => {
-    expect(describeShape(DESCRIPTION.replaceAll('\r\n', '\n'))).toEqual({
+    assert.deepEqual(describeShape(DESCRIPTION.replaceAll('\r\n', '\n')), {
       audioSections: 1,
       candidates: { host: 1, srflx: 1 },
       videoSections: 2,
@@ -160,11 +160,11 @@ describe('sessionDescription', () => {
     ]
 
     for (const end of ['\r\n', '\n']) {
-      expect([
+      assert.deepEqual([
         ...retransmissionSSRCs(lines.join(end)),
-      ]).toEqual([2222222222, 6666666666])
+      ], [2222222222, 6666666666])
     }
 
-    expect(retransmissionSSRCs(['v=0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111', ''].join('\r\n')).size).toBe(0)
+    assert.equal(retransmissionSSRCs(['v=0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111', ''].join('\r\n')).size, 0)
   })
 })

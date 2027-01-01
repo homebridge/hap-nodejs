@@ -1,38 +1,37 @@
+import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { errorMessage, errorStack } from './errors.js'
 
 describe('#errorMessage()', () => {
   it('should return the message of an Error', () => {
-    expect(errorMessage(new Error('something failed'))).toBe('something failed')
-    expect(errorMessage(new TypeError('wrong type'))).toBe('wrong type')
+    assert.equal(errorMessage(new Error('something failed')), 'something failed')
+    assert.equal(errorMessage(new TypeError('wrong type')), 'wrong type')
   })
 
   it('should keep an empty Error message empty', () => {
     const error = new Error('placeholder')
     error.message = ''
 
-    expect(errorMessage(error)).toBe('')
+    assert.equal(errorMessage(error), '')
   })
 
   it('should return the message of an object with a string message', () => {
-    expect(errorMessage({ message: 'from an object' })).toBe('from an object')
+    assert.equal(errorMessage({ message: 'from an object' }), 'from an object')
   })
 
   it('should fall back to the string form when the message is not a string', () => {
-    expect(errorMessage({ message: 42 })).toBe('[object Object]')
+    assert.equal(errorMessage({ message: 42 }), '[object Object]')
   })
 
   it('should return a thrown string as it is', () => {
-    expect(errorMessage('just a string')).toBe('just a string')
+    assert.equal(errorMessage('just a string'), 'just a string')
   })
 
   it('should return the string form of undefined, null and a number', () => {
-    expect(errorMessage(undefined)).toBe('undefined')
-    expect(errorMessage(null)).toBe('null')
-    expect(errorMessage(-70402)).toBe('-70402')
+    assert.equal(errorMessage(undefined), 'undefined')
+    assert.equal(errorMessage(null), 'null')
+    assert.equal(errorMessage(-70402), '-70402')
   })
 })
 
@@ -40,24 +39,24 @@ describe('#errorStack()', () => {
   it('should return the stack of an Error', () => {
     const error = new Error('something failed')
 
-    expect(errorStack(error)).toBe(error.stack)
-    expect(errorStack(error)).toContain('something failed')
+    assert.equal(errorStack(error), error.stack)
+    assert.ok(errorStack(error)?.includes('something failed'))
   })
 
   it('should return the stack of an object with a string stack', () => {
-    expect(errorStack({ stack: 'a stack' })).toBe('a stack')
+    assert.equal(errorStack({ stack: 'a stack' }), 'a stack')
   })
 
   it('should return undefined when there is no string stack', () => {
     const error = new Error('no stack')
     delete error.stack
 
-    expect(errorStack(error)).toBeUndefined()
-    expect(errorStack({ message: 'only a message' })).toBeUndefined()
-    expect(errorStack({ stack: 42 })).toBeUndefined()
-    expect(errorStack('just a string')).toBeUndefined()
-    expect(errorStack(undefined)).toBeUndefined()
-    expect(errorStack(null)).toBeUndefined()
-    expect(errorStack(-70402)).toBeUndefined()
+    assert.equal(errorStack(error), undefined)
+    assert.equal(errorStack({ message: 'only a message' }), undefined)
+    assert.equal(errorStack({ stack: 42 }), undefined)
+    assert.equal(errorStack('just a string'), undefined)
+    assert.equal(errorStack(undefined), undefined)
+    assert.equal(errorStack(null), undefined)
+    assert.equal(errorStack(-70402), undefined)
   })
 })

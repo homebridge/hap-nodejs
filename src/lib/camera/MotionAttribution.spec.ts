@@ -6,11 +6,11 @@ import type { CameraReporter } from './diagnostics/CameraReporter.js'
 import type { CameraProblem } from './diagnostics/problems.js'
 import type { OperatingModeChange } from './OperatingModePolicy.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { afterEach, describe, it } from 'node:test'
+import { afterEach, describe, it, mock } from 'node:test'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import {
   createCameraControllerOptions,
   definedEntries,
@@ -54,7 +54,7 @@ afterEach(() => {
     camera.handleControllerRemoved()
   }
 
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 // An attribution over the given motion sensor and the fixture's video sensors, which hears no edge of Motion Detected, its reporter one of no camera
@@ -101,12 +101,12 @@ describe('motion attribution', () => {
   it('adds contributing sensors listing none to a sensor at rest, and lists every sensor in registry order on one with motion and a stale list', () => {
     const sensor = new Service.MotionSensor('', '')
 
-    expect(sensor.testCharacteristic(Characteristic.ContributingSensors)).toBe(false)
+    assert.equal(sensor.testCharacteristic(Characteristic.ContributingSensors), false)
 
     attributed(sensor)
 
-    expect(sensor.testCharacteristic(Characteristic.ContributingSensors)).toBe(true)
-    expect(listed(sensor)).toEqual([])
+    assert.equal(sensor.testCharacteristic(Characteristic.ContributingSensors), true)
+    assert.deepEqual(listed(sensor), [])
 
     const stale = new Service.MotionSensor('', '')
     const staleList = encodeContributingSensors({
@@ -119,7 +119,7 @@ describe('motion attribution', () => {
 
     attributed(stale)
 
-    expect(listed(stale)).toEqual([FIRST, SECOND])
+    assert.deepEqual(listed(stale), [FIRST, SECOND])
   })
 
   it('lists every sensor in registry order at a direct write of motion detected true', () => {
@@ -127,7 +127,7 @@ describe('motion attribution', () => {
 
     sensor.updateCharacteristic(Characteristic.MotionDetected, true)
 
-    expect(listed(sensor)).toEqual([FIRST, SECOND])
+    assert.deepEqual(listed(sensor), [FIRST, SECOND])
   })
 
   it('lists no sensor at a direct write of motion detected false', () => {
@@ -136,7 +136,7 @@ describe('motion attribution', () => {
 
     sensor.updateCharacteristic(Characteristic.MotionDetected, false)
 
-    expect(listed(sensor)).toEqual([])
+    assert.deepEqual(listed(sensor), [])
   })
 
   it('writes the list before the service forwards the motion change at a direct write of motion detected, raised and cleared alike', () => {
@@ -147,7 +147,7 @@ describe('motion attribution', () => {
     sensor.updateCharacteristic(Characteristic.MotionDetected, true)
     sensor.updateCharacteristic(Characteristic.MotionDetected, false)
 
-    expect(forwarded).toEqual([
+    assert.deepEqual(forwarded, [
       Characteristic.ContributingSensors.UUID,
       Characteristic.MotionDetected.UUID,
       Characteristic.ContributingSensors.UUID,
@@ -160,17 +160,17 @@ describe('motion attribution', () => {
 
     attribution.report(true)
 
-    expect(listed(sensor)).toEqual([FIRST, SECOND])
+    assert.deepEqual(listed(sensor), [FIRST, SECOND])
 
     attribution.report(true, [SECOND])
     attribution.report(true, [])
 
-    expect(listed(sensor)).toEqual([FIRST, SECOND])
+    assert.deepEqual(listed(sensor), [FIRST, SECOND])
   })
 
   it('lists each named sensor once in registry order whatever its case, leaving out an unknown one with one warning, and every sensor for all unknown', () => {
     const { attribution, sensor } = attributed()
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
 
     attribution.report(true, [
       SECOND_VIDEO_SENSOR.uuid,
@@ -179,17 +179,17 @@ describe('motion attribution', () => {
       UNKNOWN,
     ])
 
-    expect(listed(sensor)).toEqual([FIRST, SECOND])
-    expect(warn).toHaveBeenCalledTimes(1)
-    expect(warn.mock.calls[0][0]).toContain(UNKNOWN)
+    assert.deepEqual(listed(sensor), [FIRST, SECOND])
+    assert.equal(warn.mock.callCount(), 1)
+    assert.ok(warn.mock.calls[0].arguments[0].includes(UNKNOWN))
 
-    warn.mockClear()
+    warn.mock.resetCalls()
     attribution.report(true, [UNKNOWN, ANOTHER_UNKNOWN])
 
-    expect(listed(sensor)).toEqual([FIRST, SECOND])
-    expect(warn).toHaveBeenCalledTimes(2)
-    expect(warn.mock.calls[0][0]).toContain(UNKNOWN)
-    expect(warn.mock.calls[1][0]).toContain(ANOTHER_UNKNOWN)
+    assert.deepEqual(listed(sensor), [FIRST, SECOND])
+    assert.equal(warn.mock.callCount(), 2)
+    assert.ok(warn.mock.calls[0].arguments[0].includes(UNKNOWN))
+    assert.ok(warn.mock.calls[1].arguments[0].includes(ANOTHER_UNKNOWN))
   })
 
   it('rewrites the list and writes no motion detected for a report of motion while motion is detected', () => {
@@ -199,21 +199,21 @@ describe('motion attribution', () => {
 
     attribution.report(true, [FIRST])
 
-    expect(listed(sensor)).toEqual([FIRST])
-    expect(writes).toEqual(['contributing sensors'])
-    expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(true)
+    assert.deepEqual(listed(sensor), [FIRST])
+    assert.deepEqual(writes, ['contributing sensors'])
+    assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, true)
   })
 
   it('lists no sensor and warns nothing for a report of cleared motion naming an unknown sensor', () => {
     const { attribution, sensor } = attributed()
     attribution.report(true)
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
 
     attribution.report(false, [UNKNOWN])
 
-    expect(listed(sensor)).toEqual([])
-    expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(false)
-    expect(warn).not.toHaveBeenCalled()
+    assert.deepEqual(listed(sensor), [])
+    assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, false)
+    assert.equal(warn.mock.callCount(), 0)
   })
 
   it('writes the list once and then motion detected once for a report of motion at rest', () => {
@@ -222,8 +222,8 @@ describe('motion attribution', () => {
 
     attribution.report(true, [SECOND])
 
-    expect(writes).toEqual(['contributing sensors', 'motion detected'])
-    expect(listed(sensor)).toEqual([SECOND])
+    assert.deepEqual(writes, ['contributing sensors', 'motion detected'])
+    assert.deepEqual(listed(sensor), [SECOND])
   })
 
   it('writes the list once and then motion detected once for a report of cleared motion while motion is detected', () => {
@@ -233,8 +233,8 @@ describe('motion attribution', () => {
 
     attribution.report(false)
 
-    expect(writes).toEqual(['contributing sensors', 'motion detected'])
-    expect(listed(sensor)).toEqual([])
+    assert.deepEqual(writes, ['contributing sensors', 'motion detected'])
+    assert.deepEqual(listed(sensor), [])
   })
 
   it('lists no sensor at a direct write of motion detected false after a report of motion naming the second sensor', () => {
@@ -243,7 +243,7 @@ describe('motion attribution', () => {
 
     sensor.updateCharacteristic(Characteristic.MotionDetected, false)
 
-    expect(listed(sensor)).toEqual([])
+    assert.deepEqual(listed(sensor), [])
   })
 
   it('leaves the list at a motion detected write after its camera\'s removal, the service keeping its own listener alone', () => {
@@ -252,14 +252,14 @@ describe('motion attribution', () => {
     const own = motionDetected.listenerCount(CharacteristicEventTypes.CHANGE)
     const { attribution, camera } = wired(sensor)
 
-    expect(motionDetected.listenerCount(CharacteristicEventTypes.CHANGE)).toBe(own + 1)
+    assert.equal(motionDetected.listenerCount(CharacteristicEventTypes.CHANGE), own + 1)
 
     attribution.report(true, [SECOND])
     camera.handleControllerRemoved()
     sensor.updateCharacteristic(Characteristic.MotionDetected, false)
 
-    expect(motionDetected.listenerCount(CharacteristicEventTypes.CHANGE)).toBe(own)
-    expect(listed(sensor)).toEqual([SECOND])
+    assert.equal(motionDetected.listenerCount(CharacteristicEventTypes.CHANGE), own)
+    assert.deepEqual(listed(sensor), [SECOND])
   })
 
   it('keeps a named list at a direct write that leaves motion detected as it stands, and writes no motion detected for cleared motion at rest', () => {
@@ -268,31 +268,31 @@ describe('motion attribution', () => {
 
     sensor.updateCharacteristic(Characteristic.MotionDetected, true)
 
-    expect(listed(sensor)).toEqual([SECOND])
+    assert.deepEqual(listed(sensor), [SECOND])
 
     attribution.report(false)
     const writes = writesOf(sensor)
     attribution.report(false)
 
-    expect(writes).toEqual(['contributing sensors'])
-    expect(listed(sensor)).toEqual([])
+    assert.deepEqual(writes, ['contributing sensors'])
+    assert.deepEqual(listed(sensor), [])
   })
 
   it('lists every sensor for a report whose names are no list, and leaves out an entry that is no string, each with one warning', () => {
     const { attribution, sensor } = attributed()
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
 
     attribution.report(true, SECOND as unknown as readonly string[])
 
-    expect(listed(sensor)).toEqual([FIRST, SECOND])
-    expect(warn).toHaveBeenCalledTimes(1)
+    assert.deepEqual(listed(sensor), [FIRST, SECOND])
+    assert.equal(warn.mock.callCount(), 1)
 
-    warn.mockClear()
+    warn.mock.resetCalls()
     attribution.report(true, [SECOND, 7] as unknown as readonly string[])
 
-    expect(listed(sensor)).toEqual([SECOND])
-    expect(warn).toHaveBeenCalledTimes(1)
-    expect(warn.mock.calls[0][0]).toContain('7')
+    assert.deepEqual(listed(sensor), [SECOND])
+    assert.equal(warn.mock.callCount(), 1)
+    assert.ok(warn.mock.calls[0].arguments[0].includes('7'))
   })
 
   for (const { refusal, named } of [
@@ -315,15 +315,19 @@ describe('motion attribution', () => {
 
       attribution.report(true, named)
 
+      const { accessoryUUID, sentence } = problems[0]
+
       // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
-      expect(problems).toEqual([
+      assert.deepEqual(problems, [
         {
-          accessoryUUID: expect.any(String),
+          accessoryUUID,
           kind: 'value-refused',
           level: 'warning',
-          sentence: expect.any(String),
+          sentence,
         },
       ])
+      assert.equal(typeof accessoryUUID, 'string')
+      assert.equal(typeof sentence, 'string')
     })
   }
 
@@ -427,17 +431,17 @@ describe('motion attribution', () => {
       configured(camera)
       const sensor = camera.motionService!
 
-      expect(sensor.testCharacteristic(Characteristic.ContributingSensors)).toBe(true)
-      expect(listed(sensor)).toEqual([])
-      expect(sensor.getCharacteristic(Characteristic.MotionEnabled).value).toBe(true)
+      assert.equal(sensor.testCharacteristic(Characteristic.ContributingSensors), true)
+      assert.deepEqual(listed(sensor), [])
+      assert.equal(sensor.getCharacteristic(Characteristic.MotionEnabled).value, true)
     })
 
     it('adds neither characteristic to the motion sensor of a camera without the block', () => {
       const camera = cameraOf(createCameraControllerOptions())
       configured(camera)
 
-      expect(camera.motionService!.testCharacteristic(Characteristic.ContributingSensors)).toBe(false)
-      expect(camera.motionService!.testCharacteristic(Characteristic.MotionEnabled)).toBe(false)
+      assert.equal(camera.motionService!.testCharacteristic(Characteristic.ContributingSensors), false)
+      assert.equal(camera.motionService!.testCharacteristic(Characteristic.MotionEnabled), false)
     })
 
     it('raises motion naming the second sensor and clears it, listing the second sensor and then none', () => {
@@ -447,67 +451,67 @@ describe('motion attribution', () => {
 
       camera.updateMotionDetected(true, [SECOND_VIDEO_SENSOR.uuid])
 
-      expect(listed(sensor)).toEqual([SECOND])
-      expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(true)
+      assert.deepEqual(listed(sensor), [SECOND])
+      assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, true)
 
       camera.updateMotionDetected(false)
 
-      expect(listed(sensor)).toEqual([])
-      expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(false)
+      assert.deepEqual(listed(sensor), [])
+      assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, false)
     })
 
     it('hands the attribution each edge of a direct write of motion detected once, from the controller\'s one listener', () => {
-      const motionChanged = vi.spyOn(MotionAttribution.prototype, 'motionChanged')
+      const motionChanged = mock.method(MotionAttribution.prototype, 'motionChanged')
       const camera = cameraOf()
       configured(camera)
       const sensor = camera.motionService!
 
       sensor.updateCharacteristic(Characteristic.MotionDetected, true)
 
-      expect(listed(sensor)).toEqual([FIRST, SECOND])
+      assert.deepEqual(listed(sensor), [FIRST, SECOND])
 
       sensor.updateCharacteristic(Characteristic.MotionDetected, false)
 
-      expect(listed(sensor)).toEqual([])
-      expect(motionChanged.mock.calls).toEqual([
+      assert.deepEqual(listed(sensor), [])
+      assert.deepEqual(callArguments(motionChanged), [
         [true],
         [false],
       ])
     })
 
     it('hands the attribution the edge of a report once, which leaves the list the report named', () => {
-      const motionChanged = vi.spyOn(MotionAttribution.prototype, 'motionChanged')
+      const motionChanged = mock.method(MotionAttribution.prototype, 'motionChanged')
       const camera = cameraOf()
       configured(camera)
       const sensor = camera.motionService!
 
       camera.updateMotionDetected(true, [SECOND_VIDEO_SENSOR.uuid])
 
-      expect(listed(sensor)).toEqual([SECOND])
-      expect(motionChanged.mock.calls).toEqual([
+      assert.deepEqual(listed(sensor), [SECOND])
+      assert.deepEqual(callArguments(motionChanged), [
         [true],
       ])
     })
 
     it('hands the attribution nothing for a repeat, and releases the controller\'s listener at a removal', () => {
-      const motionChanged = vi.spyOn(MotionAttribution.prototype, 'motionChanged')
+      const motionChanged = mock.method(MotionAttribution.prototype, 'motionChanged')
       const camera = cameraOf()
       configured(camera)
       const sensor = camera.motionService!
       const motionDetected = sensor.getCharacteristic(Characteristic.MotionDetected)
       const listening = motionDetected.listenerCount(CharacteristicEventTypes.CHANGE)
       camera.updateMotionDetected(true, [SECOND_VIDEO_SENSOR.uuid])
-      motionChanged.mockClear()
+      motionChanged.mock.resetCalls()
 
       sensor.updateCharacteristic(Characteristic.MotionDetected, true)
       camera.updateMotionDetected(true, [SECOND_VIDEO_SENSOR.uuid])
 
-      expect(motionChanged).not.toHaveBeenCalled()
-      expect(listed(sensor)).toEqual([SECOND])
+      assert.equal(motionChanged.mock.callCount(), 0)
+      assert.deepEqual(listed(sensor), [SECOND])
 
       camera.handleControllerRemoved()
 
-      expect(motionDetected.listenerCount(CharacteristicEventTypes.CHANGE)).toBe(listening - 1)
+      assert.equal(motionDetected.listenerCount(CharacteristicEventTypes.CHANGE), listening - 1)
     })
 
     it('writes motion detected alone on a camera without the block', () => {
@@ -516,8 +520,8 @@ describe('motion attribution', () => {
 
       camera.updateMotionDetected(true, [SECOND_VIDEO_SENSOR.uuid])
 
-      expect(camera.motionService!.getCharacteristic(Characteristic.MotionDetected).value).toBe(true)
-      expect(camera.motionService!.testCharacteristic(Characteristic.ContributingSensors)).toBe(false)
+      assert.equal(camera.motionService!.getCharacteristic(Characteristic.MotionDetected).value, true)
+      assert.equal(camera.motionService!.testCharacteristic(Characteristic.ContributingSensors), false)
     })
 
     it('warns once and changes nothing for a motion update on a camera without a motion sensor', () => {
@@ -531,14 +535,14 @@ describe('motion attribution', () => {
 
       const map = configured(camera)
       const before = camera.serialize()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
 
       camera.updateMotionDetected(true, [FIRST])
 
-      expect(warn).toHaveBeenCalledTimes(1)
-      expect(camera.motionService).toBeUndefined()
-      expect(Object.values(map).some(service => service?.UUID === Service.MotionSensor.UUID)).toBe(false)
-      expect(camera.serialize()).toEqual(before)
+      assert.equal(warn.mock.callCount(), 1)
+      assert.equal(camera.motionService, undefined)
+      assert.equal(Object.values(map).some(service => service?.UUID === Service.MotionSensor.UUID), false)
+      assert.deepEqual(camera.serialize(), before)
     })
 
     it('reports a motion update on a camera with the block and without a motion sensor as a refused value, printed bare before its configure and '
@@ -548,13 +552,13 @@ describe('motion attribution', () => {
         ...twoSensorCameraOptions(),
         sensors: { occupancy: true },
       })
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const problems: CameraProblem[] = []
 
       cameras.push(camera)
       camera.updateMotionDetected(true)
 
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(callArguments(warn), [
         [sentence],
       ])
 
@@ -569,7 +573,7 @@ describe('motion attribution', () => {
       camera.updateMotionDetected(true, [FIRST])
       await settle()
 
-      expect(problems).toEqual([
+      assert.deepEqual(problems, [
         {
           accessoryUUID: NUMBERED_ACCESSORY_UUID,
           kind: 'value-refused',
@@ -577,7 +581,7 @@ describe('motion attribution', () => {
           sentence,
         },
       ])
-      expect(warn).toHaveBeenCalledOnce()
+      assert.equal(warn.mock.callCount(), 1)
     })
 
     it('adds each characteristic only the block adds to a plugin\'s own motion sensor and removes them from it at a restore without the block, where a '
@@ -588,8 +592,8 @@ describe('motion attribution', () => {
         sensors: { motion: supplied, occupancy: true },
       }))
 
-      expect(supplied.testCharacteristic(Characteristic.ContributingSensors)).toBe(true)
-      expect(supplied.testCharacteristic(Characteristic.MotionEnabled)).toBe(true)
+      assert.equal(supplied.testCharacteristic(Characteristic.ContributingSensors), true)
+      assert.equal(supplied.testCharacteristic(Characteristic.MotionEnabled), true)
 
       const legacy = cameraOf({
         ...createCameraControllerOptions(),
@@ -598,9 +602,9 @@ describe('motion attribution', () => {
       legacy.initWithServices(definedEntries(map))
       legacy.configureServices()
 
-      expect(legacy.motionService).toBe(supplied)
-      expect(supplied.testCharacteristic(Characteristic.ContributingSensors)).toBe(false)
-      expect(supplied.testCharacteristic(Characteristic.MotionEnabled)).toBe(false)
+      assert.equal(legacy.motionService, supplied)
+      assert.equal(supplied.testCharacteristic(Characteristic.ContributingSensors), false)
+      assert.equal(supplied.testCharacteristic(Characteristic.MotionEnabled), false)
 
       // A plugin's own sensor on a camera that never had the block carries the Motion Enabled its plugin gave it, and the map that camera saved carries no
       // key under the capability prefix.
@@ -614,8 +618,8 @@ describe('motion attribution', () => {
 
       cameraOf(ownOptions).initWithServices(legacySaved)
 
-      expect(Object.keys(legacySaved).filter(key => key.startsWith('cameraCapabilities:'))).toEqual([])
-      expect(own.testCharacteristic(Characteristic.MotionEnabled)).toBe(true)
+      assert.deepEqual(Object.keys(legacySaved).filter(key => key.startsWith('cameraCapabilities:')), [])
+      assert.equal(own.testCharacteristic(Characteristic.MotionEnabled), true)
     })
 
     it('adopts a block camera\'s saved owned sensor a plugin hands back as its own at a restore without the block, removing each characteristic only the '
@@ -629,35 +633,35 @@ describe('motion attribution', () => {
       })
       restored.initWithServices(saved)
 
-      expect(restored.motionService).toBe(owned)
-      expect(owned.testCharacteristic(Characteristic.ContributingSensors)).toBe(false)
-      expect(owned.testCharacteristic(Characteristic.MotionEnabled)).toBe(false)
+      assert.equal(restored.motionService, owned)
+      assert.equal(owned.testCharacteristic(Characteristic.ContributingSensors), false)
+      assert.equal(owned.testCharacteristic(Characteristic.MotionEnabled), false)
     })
 
     it('drops each characteristic only the block adds from an owned sensor a block camera saved at a restore without the block, and keeps a legacy camera\'s', () => {
       const saved = definedEntries(configured(cameraOf()))
       const owned = saved.motionService!
 
-      expect(owned.testCharacteristic(Characteristic.ContributingSensors)).toBe(true)
-      expect(owned.testCharacteristic(Characteristic.MotionEnabled)).toBe(true)
+      assert.equal(owned.testCharacteristic(Characteristic.ContributingSensors), true)
+      assert.equal(owned.testCharacteristic(Characteristic.MotionEnabled), true)
 
       const restored = cameraOf(createCameraControllerOptions())
       restored.initWithServices(saved)
 
-      expect(restored.motionService).toBe(owned)
-      expect(owned.testCharacteristic(Characteristic.ContributingSensors)).toBe(false)
-      expect(owned.testCharacteristic(Characteristic.MotionEnabled)).toBe(false)
+      assert.equal(restored.motionService, owned)
+      assert.equal(owned.testCharacteristic(Characteristic.ContributingSensors), false)
+      assert.equal(owned.testCharacteristic(Characteristic.MotionEnabled), false)
 
       // A legacy camera's plugin gave its own sensor Motion Enabled, and the map it saved carries no key under the capability prefix.
       const legacySaved = definedEntries(configured(cameraOf(createCameraControllerOptions())))
       const legacy = legacySaved.motionService!
       legacy.getCharacteristic(Characteristic.MotionEnabled)
 
-      expect(Object.keys(legacySaved).filter(key => key.startsWith('cameraCapabilities:'))).toEqual([])
+      assert.deepEqual(Object.keys(legacySaved).filter(key => key.startsWith('cameraCapabilities:')), [])
 
       cameraOf(createCameraControllerOptions()).initWithServices(legacySaved)
 
-      expect(legacy.testCharacteristic(Characteristic.MotionEnabled)).toBe(true)
+      assert.equal(legacy.testCharacteristic(Characteristic.MotionEnabled), true)
     })
 
     it('reports motion enabled for a hub write, a factory reset and a restore, each under its reason, and serializes the value each leaves', async () => {
@@ -670,15 +674,15 @@ describe('motion attribution', () => {
 
       await motionEnabled.handleSetRequest(false, HUB)
 
-      expect(heard()).toEqual([
+      assert.deepEqual(heard(), [
         { field: 'motionEnabled', value: false, reason: 'write' },
       ])
-      expect(camera.serialize()!.operatingMode!.motionEnabled).toBe(false)
+      assert.equal(camera.serialize()!.operatingMode!.motionEnabled, false)
 
       camera.handleFactoryReset()
 
-      expect(heard().at(-1)).toEqual({ field: 'motionEnabled', value: true, reason: 'reset' })
-      expect(camera.serialize()!.operatingMode!.motionEnabled).toBe(true)
+      assert.deepEqual(heard().at(-1), { field: 'motionEnabled', value: true, reason: 'reset' })
+      assert.equal(camera.serialize()!.operatingMode!.motionEnabled, true)
 
       camera.deserialize({
         streamManagements: [],
@@ -688,10 +692,10 @@ describe('motion attribution', () => {
         },
       })
 
-      expect(heard().at(-1)).toEqual({ field: 'motionEnabled', value: false, reason: 'restore' })
-      expect(heard()).toHaveLength(3)
-      expect(camera.serialize()!.operatingMode!.motionEnabled).toBe(false)
-      expect(motionEnabled.value).toBe(false)
+      assert.deepEqual(heard().at(-1), { field: 'motionEnabled', value: false, reason: 'restore' })
+      assert.equal(heard().length, 3)
+      assert.equal(camera.serialize()!.operatingMode!.motionEnabled, false)
+      assert.equal(motionEnabled.value, false)
     })
 
     it('refuses a user pairing\'s write of a motion enabled cached without the admin-only mark, leaving the value and the policy', async () => {
@@ -705,11 +709,11 @@ describe('motion attribution', () => {
       const restored = Accessory.deserialize(json)
       const motionEnabled = restored.getService(Service.MotionSensor)!.getCharacteristic(Characteristic.MotionEnabled)
 
-      expect(motionEnabled.props.adminOnlyAccess).toEqual([Access.WRITE])
+      assert.deepEqual(motionEnabled.props.adminOnlyAccess, [Access.WRITE])
 
       const camera = cameraOf()
       const accessory = numberedAccessory(camera, new IdentifierCache(USERNAME), restored)
-      const changes = vi.fn()
+      const changes = mock.fn()
       camera.on(CameraControllerEvents.OPERATING_MODE_CHANGED, changes)
       const pairings = AccessoryInfo.create(USERNAME)
       pairings.addPairedClient(ADMIN, Buffer.alloc(32, 1), PermissionTypes.ADMIN)
@@ -725,15 +729,15 @@ describe('motion attribution', () => {
         }, (_error: unknown, written: unknown) => resolve(written))
       })
 
-      expect(response).toEqual({
+      assert.deepEqual(response, {
         characteristics: [
           { aid: accessory.aid, iid: motionEnabled.iid, status: HAPStatus.INSUFFICIENT_PRIVILEGES },
         ],
       })
-      expect(motionEnabled.props.adminOnlyAccess).toEqual([Access.WRITE])
-      expect(motionEnabled.value).toBe(true)
-      expect(camera.serialize()!.operatingMode!.motionEnabled).toBe(true)
-      expect(changes).not.toHaveBeenCalled()
+      assert.deepEqual(motionEnabled.props.adminOnlyAccess, [Access.WRITE])
+      assert.equal(motionEnabled.value, true)
+      assert.equal(camera.serialize()!.operatingMode!.motionEnabled, true)
+      assert.equal(changes.mock.callCount(), 0)
     })
 
     it('leaves motion detected and motion enabled their service\'s listener alone after a removal, a motion detected write rewriting no list', () => {
@@ -744,12 +748,12 @@ describe('motion attribution', () => {
 
       camera.handleControllerRemoved()
 
-      expect(sensor.getCharacteristic(Characteristic.MotionDetected).listenerCount(CharacteristicEventTypes.CHANGE)).toBe(1)
-      expect(sensor.getCharacteristic(Characteristic.MotionEnabled).listenerCount(CharacteristicEventTypes.CHANGE)).toBe(1)
+      assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).listenerCount(CharacteristicEventTypes.CHANGE), 1)
+      assert.equal(sensor.getCharacteristic(Characteristic.MotionEnabled).listenerCount(CharacteristicEventTypes.CHANGE), 1)
 
       sensor.updateCharacteristic(Characteristic.MotionDetected, false)
 
-      expect(listed(sensor)).toEqual([SECOND])
+      assert.deepEqual(listed(sensor), [SECOND])
     })
 
     for (const { writer, write } of WRITERS) {
@@ -761,8 +765,8 @@ describe('motion attribution', () => {
 
         await write(sensor)
 
-        expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(true)
-        expect(forwarded).toEqual([
+        assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, true)
+        assert.deepEqual(forwarded, [
           {
             newValue: true,
             oldValue: false,
@@ -784,8 +788,8 @@ describe('motion attribution', () => {
 
       sensor.getCharacteristic(Characteristic.MotionDetected).updateValue(true)
 
-      expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(true)
-      expect(forwarded).toEqual([
+      assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, true)
+      assert.deepEqual(forwarded, [
         {
           newValue: true,
           oldValue: false,
@@ -800,9 +804,9 @@ describe('motion attribution', () => {
       const sensor = numberedAccessory(camera, new IdentifierCache(USERNAME), cachedAccessory(saved)).getService(Service.MotionSensor)!
       const motionEnabled = sensor.getCharacteristic(Characteristic.MotionEnabled)
 
-      expect(sensor.characteristics.filter(({ UUID }) => UUID === Characteristic.ContributingSensors.UUID)).toHaveLength(1)
-      expect(sensor.characteristics.filter(({ UUID }) => UUID === Characteristic.MotionEnabled.UUID)).toHaveLength(1)
-      expect(motionEnabled.value).toBe(false)
+      assert.equal(sensor.characteristics.filter(({ UUID }) => UUID === Characteristic.ContributingSensors.UUID).length, 1)
+      assert.equal(sensor.characteristics.filter(({ UUID }) => UUID === Characteristic.MotionEnabled.UUID).length, 1)
+      assert.equal(motionEnabled.value, false)
 
       camera.deserialize({
         streamManagements: [],
@@ -812,7 +816,7 @@ describe('motion attribution', () => {
         },
       })
 
-      expect(motionEnabled.value).toBe(true)
+      assert.equal(motionEnabled.value, true)
     })
 
     describe('motion enabled off', () => {
@@ -851,24 +855,24 @@ describe('motion attribution', () => {
         await sensor.getCharacteristic(Characteristic.MotionEnabled).handleSetRequest(false, HUB)
 
         const writes = writesOf(sensor)
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
 
         // The refused report names a sensor the camera does not have beside its own, and reads neither.
         camera.updateMotionDetected(true, [SECOND_VIDEO_SENSOR.uuid, UNKNOWN])
 
-        expect(writes).toEqual([])
-        expect(warn).not.toHaveBeenCalled()
-        expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(false)
+        assert.deepEqual(writes, [])
+        assert.equal(warn.mock.callCount(), 0)
+        assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, false)
 
         // Motion the plugin writes directly is stored as no motion, and a reported clear lists none.
         sensor.updateCharacteristic(Characteristic.MotionDetected, true)
 
-        expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(false)
+        assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, false)
 
         camera.updateMotionDetected(false)
 
-        expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(false)
-        expect(listed(sensor)).toEqual([])
+        assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, false)
+        assert.deepEqual(listed(sensor), [])
       })
 
       for (const { writer, read, write } of WRITERS) {
@@ -879,15 +883,15 @@ describe('motion attribution', () => {
 
           await sensor.getCharacteristic(Characteristic.MotionEnabled).handleSetRequest(false, HUB)
 
-          const clip = vi.spyOn(CMAFRecordingManagement.prototype, 'motionChanged')
+          const clip = mock.method(CMAFRecordingManagement.prototype, 'motionChanged')
           const forwarded = motionForwarded(sensor)
           const motionDetected = sensor.getCharacteristic(Characteristic.MotionDetected)
 
           await write(sensor)
 
-          expect(motionDetected.value).toBe(false)
+          assert.equal(motionDetected.value, false)
           // A write forwards one change of no motion to no motion, and a read handler's answer forwards none.
-          expect(forwarded).toEqual(read
+          assert.deepEqual(forwarded, read
             ? []
             : [
                 {
@@ -895,9 +899,9 @@ describe('motion attribution', () => {
                   oldValue: false,
                 },
               ])
-          expect(listed(sensor)).toEqual([])
-          expect(clip).not.toHaveBeenCalled()
-          expect(await motionDetected.handleGetRequest(HUB)).toBe(false)
+          assert.deepEqual(listed(sensor), [])
+          assert.equal(clip.mock.callCount(), 0)
+          assert.equal(await motionDetected.handleGetRequest(HUB), false)
         })
       }
 
@@ -910,12 +914,12 @@ describe('motion attribution', () => {
         await sensor.getCharacteristic(Characteristic.MotionEnabled).handleSetRequest(false, HUB)
         motionDetected.value = true
 
-        expect(await motionDetected.handleGetRequest(HUB)).toBe(false)
+        assert.equal(await motionDetected.handleGetRequest(HUB), false)
       })
 
       it('clears standing motion at a hub write of motion enabled off, writing an empty list and then motion detected false, and hands the clip path '
         + 'the clear', async () => {
-        const clip = vi.spyOn(CMAFRecordingManagement.prototype, 'motionChanged')
+        const clip = mock.method(CMAFRecordingManagement.prototype, 'motionChanged')
         const camera = cameraOf()
         configured(camera)
         const sensor = camera.motionService!
@@ -926,10 +930,10 @@ describe('motion attribution', () => {
 
         await sensor.getCharacteristic(Characteristic.MotionEnabled).handleSetRequest(false, HUB)
 
-        expect(writes).toEqual(['contributing sensors', 'motion detected'])
-        expect(listed(sensor)).toEqual([])
-        expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(false)
-        expect(clip.mock.calls).toEqual([
+        assert.deepEqual(writes, ['contributing sensors', 'motion detected'])
+        assert.deepEqual(listed(sensor), [])
+        assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, false)
+        assert.deepEqual(callArguments(clip), [
           [true],
           [false],
         ])
@@ -938,8 +942,8 @@ describe('motion attribution', () => {
       it('clears the motion a cached accessory restored standing at a restore of motion enabled off', () => {
         const { camera, sensor } = restoredStanding(true)
 
-        expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(true)
-        expect(listed(sensor)).toEqual([FIRST, SECOND])
+        assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, true)
+        assert.deepEqual(listed(sensor), [FIRST, SECOND])
 
         camera.deserialize({
           streamManagements: [],
@@ -949,16 +953,16 @@ describe('motion attribution', () => {
           },
         })
 
-        expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(false)
-        expect(listed(sensor)).toEqual([])
+        assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, false)
+        assert.deepEqual(listed(sensor), [])
       })
 
       it('clears the motion a cached accessory restored standing beside motion enabled off at its configure, with no stored operating mode', () => {
         const { sensor } = restoredStanding(false)
 
-        expect(sensor.getCharacteristic(Characteristic.MotionEnabled).value).toBe(false)
-        expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(false)
-        expect(listed(sensor)).toEqual([])
+        assert.equal(sensor.getCharacteristic(Characteristic.MotionEnabled).value, false)
+        assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, false)
+        assert.deepEqual(listed(sensor), [])
       })
 
       it('raises nothing as motion enabled turns on again, and the next report of motion passes', async () => {
@@ -974,13 +978,13 @@ describe('motion attribution', () => {
 
         await motionEnabled.handleSetRequest(true, HUB)
 
-        expect(writes).toEqual([])
-        expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(false)
+        assert.deepEqual(writes, [])
+        assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, false)
 
         camera.updateMotionDetected(true, [SECOND_VIDEO_SENSOR.uuid])
 
-        expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(true)
-        expect(listed(sensor)).toEqual([SECOND])
+        assert.equal(sensor.getCharacteristic(Characteristic.MotionDetected).value, true)
+        assert.deepEqual(listed(sensor), [SECOND])
       })
     })
 
@@ -988,7 +992,7 @@ describe('motion attribution', () => {
       const camera = cameraOf(createCameraControllerOptions())
       configured(camera)
 
-      expect(Object.keys(camera.serialize()!.operatingMode!)).toEqual([
+      assert.deepEqual(Object.keys(camera.serialize()!.operatingMode!), [
         'recordingActive',
         'recordingAudioActive',
         'eventSnapshotsActive',

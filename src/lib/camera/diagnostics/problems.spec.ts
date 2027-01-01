@@ -1,10 +1,10 @@
 import type { CameraProblemReport } from './CameraReporter.js'
 import type { CameraProblem } from './problems.js'
 
-import { afterEach, describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { afterEach, describe, it, mock } from 'node:test'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../../test-utils/callArguments.js'
 import { namedReporter } from '../../../test-utils/reporterFixtures.js'
 import { afterRow } from '../../../test-utils/runner/afterRow.js'
 import { settle } from '../../../test-utils/settle.js'
@@ -50,18 +50,18 @@ function subscribed(accessoryUUID: string, subscriber: (problem: CameraProblem) 
 }
 
 afterEach(() => {
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 describe('cameraProblemsChannel', () => {
   it('names a camera\'s problems channel by its accessory\'s UUID', () => {
-    expect(cameraProblemsChannel(CAMERA)).toBe(`HAP-NodeJS:Camera:Problems:${CAMERA}`)
+    assert.equal(cameraProblemsChannel(CAMERA), `HAP-NodeJS:Camera:Problems:${CAMERA}`)
   })
 })
 
 describe('onCameraProblem', () => {
   it('hands each problem published from the subscription on to every subscriber in order, as one frozen object, and none published before it', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
     const reporter = namedReporter('Camera', CAMERA)
     const first: CameraProblem[] = []
     const second: CameraProblem[] = []
@@ -73,20 +73,22 @@ describe('onCameraProblem', () => {
     reporter.problem(RESUMED)
     await settle()
 
-    expect(first).toEqual([
+    assert.deepEqual(first, [
       { ...FAILED, accessoryUUID: CAMERA },
       { ...RESUMED, accessoryUUID: CAMERA },
     ])
-    expect(second.map((problem, index) => problem === first[index])).toEqual([true, true])
-    expect(first.map(problem => Object.isFrozen(problem))).toEqual([true, true])
-    expect(warn).toHaveBeenCalledExactlyOnceWith(`[Camera] ${STALLED.sentence}`)
+    assert.deepEqual(second.map((problem, index) => problem === first[index]), [true, true])
+    assert.deepEqual(first.map(problem => Object.isFrozen(problem)), [true, true])
+    assert.deepEqual(callArguments(warn), [
+      [`[Camera] ${STALLED.sentence}`],
+    ])
   })
 
   it('logs a subscriber\'s throw and its rejection once each under the sentence that carries the problem\'s, and still calls the next subscriber, '
     + 'raising no uncaught exception and no unhandled rejection', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    const uncaught = vi.fn<(thrown: unknown) => void>()
-    const unhandled = vi.fn<(reason: unknown) => void>()
+    const error = mock.method(console, 'error', () => undefined)
+    const uncaught = mock.fn<(thrown: unknown) => void>()
+    const unhandled = mock.fn<(reason: unknown) => void>()
     const thrown = new Error('The subscriber failed.')
     const rejected = new Error('The subscriber rejected.')
     const heard: string[] = []
@@ -110,12 +112,15 @@ describe('onCameraProblem', () => {
 
     const failure = `A subscriber of the problems of the camera ${CAMERA} failed on the problem "${STALLED.sentence}"`
 
-    expect(error.mock.calls).toEqual([
+    assert.deepEqual(callArguments(error), [
       [`${failure}: ${thrown.stack}`],
       [`${failure}: ${rejected.stack}`],
     ])
-    expect(heard).toEqual(['tier-stalled'])
-    expect([uncaught.mock.calls, unhandled.mock.calls]).toEqual([[], []])
+    assert.deepEqual(heard, ['tier-stalled'])
+    assert.deepEqual([
+      callArguments(uncaught),
+      callArguments(unhandled),
+    ], [[], []])
   })
 
   it('calls a subscriber once the publishing call has returned and its microtasks run, in the order the problems were published, and hands a problem it '
@@ -134,11 +139,11 @@ describe('onCameraProblem', () => {
     reporter.problem(STALLED)
     reporter.problem(FAILED)
 
-    expect(heard).toEqual([])
+    assert.deepEqual(heard, [])
 
     await settle()
 
-    expect(heard).toEqual([
+    assert.deepEqual(heard, [
       'tier-stalled',
       'published from inside',
       'tier-failed',
@@ -147,7 +152,7 @@ describe('onCameraProblem', () => {
   })
 
   it('ends a subscription at its disposal, dropping a problem published before it and not yet handed over, and does nothing at a second disposal', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
     const reporter = namedReporter('Camera', CAMERA)
     const ended: string[] = []
     const standing: string[] = []
@@ -161,11 +166,11 @@ describe('onCameraProblem', () => {
     reporter.problem(FAILED)
     await settle()
 
-    expect([ended, standing]).toEqual([
+    assert.deepEqual([ended, standing], [
       [],
       ['tier-stalled', 'tier-resumed', 'tier-failed'],
     ])
-    expect(warn).not.toHaveBeenCalled()
+    assert.equal(warn.mock.callCount(), 0)
   })
 
   it('hands a subscription made before any reporter of its camera exists the problems of a reporter made after it', async () => {
@@ -176,7 +181,7 @@ describe('onCameraProblem', () => {
     namedReporter('Camera', later).problem(STALLED)
     await settle()
 
-    expect(heard).toEqual([
+    assert.deepEqual(heard, [
       { ...STALLED, accessoryUUID: later },
     ])
   })
@@ -223,13 +228,13 @@ describe('the cause a problem carries', () => {
       { ...TIER, cause: 'silent-gap', kind: 'tier-stalled' },
     ]
 
-    expect(accepted.map(causeOf)).toEqual([
+    assert.deepEqual(accepted.map(causeOf), [
       'silent-gap',
       'undecodable-keyframe',
       'no-segment',
       undefined,
     ])
-    expect(refused.map(({ kind }) => kind)).toEqual([
+    assert.deepEqual(refused.map(({ kind }) => kind), [
       'stream-failed',
       'stream-failed',
       'recording-timed-out',

@@ -1,11 +1,10 @@
 import type { SFrameVector } from '../../../test-utils/sframeVectors.js'
 import type { SFrameStreamKeys, SFrameSuite } from './sframe.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { randomBytes } from 'node:crypto'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { openSFrameReference, SFRAME_VECTORS } from '../../../test-utils/sframeVectors.js'
 import {
@@ -72,17 +71,17 @@ describe('sframe', () => {
       const keys = keysOf(vector)
       const plaintext = plaintextOf(vector)
 
-      expect(keys.secret.toString('hex')).toBe(vector.streamSecret)
-      expect(keys.encryptionKey.toString('hex')).toBe(vector.encryptionKey)
-      expect(keys.authenticationKey.toString('hex')).toBe(vector.authenticationKey)
-      expect(keys.salt.toString('hex')).toBe(vector.salt)
-      expect(sframeNonce(keys.salt, vector.counter).toString('hex')).toBe(vector.nonce)
-      expect(sframeHeader(vector.keyId, vector.counter).toString('hex')).toBe(vector.header)
+      assert.equal(keys.secret.toString('hex'), vector.streamSecret)
+      assert.equal(keys.encryptionKey.toString('hex'), vector.encryptionKey)
+      assert.equal(keys.authenticationKey.toString('hex'), vector.authenticationKey)
+      assert.equal(keys.salt.toString('hex'), vector.salt)
+      assert.equal(sframeNonce(keys.salt, vector.counter).toString('hex'), vector.nonce)
+      assert.equal(sframeHeader(vector.keyId, vector.counter).toString('hex'), vector.header)
 
       const ciphertext = sealSFrame(keys, vector.counter, plaintext)
 
-      expect(ciphertext.toString('hex')).toBe(vector.ciphertext)
-      expect(ciphertext.subarray(ciphertext.length - vector.tagLength).toString('hex')).toBe(vector.tag)
+      assert.equal(ciphertext.toString('hex'), vector.ciphertext)
+      assert.equal(ciphertext.subarray(ciphertext.length - vector.tagLength).toString('hex'), vector.tag)
     }
 
     const counted = SFRAME_VECTORS.vectors.filter(vector => vector.counter < COUNTED_LIMIT)
@@ -95,14 +94,16 @@ describe('sframe', () => {
         sealer.seal(plaintext)
       }
 
-      expect(sealer.seal(plaintext).toString('hex')).toBe(vector.ciphertext)
+      assert.equal(sealer.seal(plaintext).toString('hex'), vector.ciphertext)
     }
 
-    expect(counted.length).toBeGreaterThan(0)
-    expect(counted.length).toBeLessThan(SFRAME_VECTORS.vectors.length)
-    expect(sealSFrame(keysOf(SFRAME_VECTORS.vectors[0]), 0xFFFFFFFFFFFFFFFFn, Buffer.from('frame')).subarray(0, 17).toString('hex'))
-      .toBe(`ff${SFRAME_VECTORS.vectors[0].keyId.toString(16)}ffffffffffffffff`)
-    expect(() => sealSFrame(keysOf(SFRAME_VECTORS.vectors[0]), 0x10000000000000000n, Buffer.from('frame'))).toThrow(RangeError)
+    assert.ok(counted.length > 0)
+    assert.ok(counted.length < SFRAME_VECTORS.vectors.length)
+    assert.equal(
+      sealSFrame(keysOf(SFRAME_VECTORS.vectors[0]), 0xFFFFFFFFFFFFFFFFn, Buffer.from('frame')).subarray(0, 17).toString('hex'),
+      `ff${SFRAME_VECTORS.vectors[0].keyId.toString(16)}ffffffffffffffff`,
+    )
+    assert.throws(() => sealSFrame(keysOf(SFRAME_VECTORS.vectors[0]), 0x10000000000000000n, Buffer.from('frame')), RangeError)
   })
 
   it('seals what opens under the suite\'s own opener to its frame, which refuses a changed header octet, ciphertext octet or tag octet', () => {
@@ -127,7 +128,7 @@ describe('sframe', () => {
           tagLength: suite.tagLength,
         })
 
-        expect(open(ciphertext)?.equals(frame)).toBe(true)
+        assert.equal(open(ciphertext)?.equals(frame), true)
 
         for (const offset of [
           0,
@@ -138,7 +139,7 @@ describe('sframe', () => {
           const changed = Buffer.from(ciphertext)
 
           changed[offset] ^= 0x01
-          expect(open(changed)).toBeUndefined()
+          assert.equal(open(changed), undefined)
         }
       }
     }
@@ -147,13 +148,13 @@ describe('sframe', () => {
       const ciphertext = Buffer.from(vector.ciphertext, 'hex')
       const headerLength = vector.header.length / 2
 
-      expect(openVector(vector, ciphertext)?.equals(plaintextOf(vector))).toBe(true)
+      assert.equal(openVector(vector, ciphertext)?.equals(plaintextOf(vector)), true)
 
       for (const offset of [headerLength - 1, headerLength, ciphertext.length - 1]) {
         const changed = Buffer.from(ciphertext)
 
         changed[offset] ^= 0x80
-        expect(openVector(vector, changed)).toBeUndefined()
+        assert.equal(openVector(vector, changed), undefined)
       }
     }
   })
@@ -170,20 +171,20 @@ describe('sframe', () => {
             0x40,
           ]
 
-      expect(payloads.map(payload => payload.toString('hex'))).toEqual(vector.rtpPayloads)
-      expect(Buffer.concat(payloads.map(payload => payload.subarray(1))).equals(ciphertext)).toBe(true)
-      expect(payloads.every(payload => payload.length <= SFRAME_VECTORS.rtpPayloadSize)).toBe(true)
-      expect(payloads.map(payload => payload[0])).toEqual(octets)
+      assert.deepEqual(payloads.map(payload => payload.toString('hex')), vector.rtpPayloads)
+      assert.equal(Buffer.concat(payloads.map(payload => payload.subarray(1))).equals(ciphertext), true)
+      assert.equal(payloads.every(payload => payload.length <= SFRAME_VECTORS.rtpPayloadSize), true)
+      assert.deepEqual(payloads.map(payload => payload[0]), octets)
     }
 
-    expect(SFRAME_VECTORS.vectors.some(vector => vector.rtpPayloads.length > 2)).toBe(true)
+    assert.equal(SFRAME_VECTORS.vectors.some(vector => vector.rtpPayloads.length > 2), true)
 
     const ciphertext = randomBytes(5000)
     const payloads = sframePayloads(ciphertext, 1088)
 
-    expect(payloads.map(payload => payload.length)).toEqual([1088, 1088, 1088, 1088, 653])
-    expect(new Set(payloads.map(payload => payload.buffer)).size).toBe(payloads.length)
-    expect(Buffer.concat(payloads.map(payload => payload.subarray(1))).equals(ciphertext)).toBe(true)
+    assert.deepEqual(payloads.map(payload => payload.length), [1088, 1088, 1088, 1088, 653])
+    assert.equal(new Set(payloads.map(payload => payload.buffer)).size, payloads.length)
+    assert.equal(Buffer.concat(payloads.map(payload => payload.subarray(1))).equals(ciphertext), true)
   })
 
   it('zeroes a sealer\'s stream secret, keys and salt at its disposal, read on the bytes', () => {
@@ -204,7 +205,7 @@ describe('sframe', () => {
         keys.authenticationKey,
         keys.salt,
       ]) {
-        expect(value.some(octet => octet !== 0)).toBe(true)
+        assert.equal(value.some(octet => octet !== 0), true)
       }
 
       sealer[Symbol.dispose]()
@@ -215,15 +216,15 @@ describe('sframe', () => {
         keys.authenticationKey,
         keys.salt,
       ]) {
-        expect(value.every(octet => octet === 0)).toBe(true)
+        assert.equal(value.every(octet => octet === 0), true)
       }
 
-      expect([
+      assert.deepEqual([
         keys.secret.length,
         keys.encryptionKey.length,
         keys.authenticationKey.length,
         keys.salt.length,
-      ]).toEqual([64, 32, 64, 12])
+      ], [64, 32, 64, 12])
     }
   })
 
@@ -231,12 +232,12 @@ describe('sframe', () => {
     for (const vector of SFRAME_VECTORS.vectors) {
       const ciphertext = Buffer.from(vector.ciphertext, 'hex')
 
-      expect(readSFrameHeader(ciphertext)).toEqual({
+      assert.deepEqual(readSFrameHeader(ciphertext), {
         counter: vector.counter,
         keyId: vector.keyId,
         length: vector.header.length / 2,
       })
-      expect(opened(keysOf(vector), ciphertext)?.equals(plaintextOf(vector))).toBe(true)
+      assert.equal(opened(keysOf(vector), ciphertext)?.equals(plaintextOf(vector)), true)
     }
   })
 
@@ -249,7 +250,7 @@ describe('sframe', () => {
         const changed = Buffer.from(ciphertext)
 
         changed[offset] ^= 0x80
-        expect(opened(keysOf(vector), changed)).toBeUndefined()
+        assert.equal(opened(keysOf(vector), changed), undefined)
       }
     }
 
@@ -276,7 +277,7 @@ describe('sframe', () => {
           const changed = Buffer.from(ciphertext)
 
           changed[offset] ^= 0x01
-          expect(opened(keys, changed)).toBeUndefined()
+          assert.equal(opened(keys, changed), undefined)
         }
       }
     }
@@ -299,10 +300,10 @@ describe('sframe', () => {
       const shorterThanHeaderAndTag = sealed.subarray(0, header.length + suite.tagLength - 1)
       const shorterThanHeader = sframeHeader(keyId, 300n).subarray(0, 6)
 
-      expect(readSFrameHeader(shorterThanTag)).toEqual({ counter: 0n, keyId: 0n, length: 1 })
-      expect(shorterThanHeaderAndTag.length).toBeGreaterThanOrEqual(suite.tagLength)
-      expect(readSFrameHeader(shorterThanHeader)).toBeUndefined()
-      expect(readSFrameHeader(Buffer.alloc(0))).toBeUndefined()
+      assert.deepEqual(readSFrameHeader(shorterThanTag), { counter: 0n, keyId: 0n, length: 1 })
+      assert.ok(shorterThanHeaderAndTag.length >= suite.tagLength)
+      assert.equal(readSFrameHeader(shorterThanHeader), undefined)
+      assert.equal(readSFrameHeader(Buffer.alloc(0)), undefined)
 
       for (const ciphertext of [
         shorterThanTag,
@@ -310,8 +311,8 @@ describe('sframe', () => {
         shorterThanHeader,
         Buffer.alloc(0),
       ]) {
-        expect(() => opened(keys, ciphertext)).not.toThrow()
-        expect(opened(keys, ciphertext)).toBeUndefined()
+        assert.doesNotThrow(() => opened(keys, ciphertext))
+        assert.equal(opened(keys, ciphertext), undefined)
       }
     }
   })
@@ -333,15 +334,15 @@ describe('sframe', () => {
         for (const counter of values) {
           const header = sframeHeader(keyId, counter)
 
-          expect(readSFrameHeader(Buffer.concat([
+          assert.deepEqual(readSFrameHeader(Buffer.concat([
             header,
             Buffer.from([0xFF, 0xFF]),
-          ]))).toEqual({ counter, keyId, length: header.length })
+          ])), { counter, keyId, length: header.length })
         }
       }
 
-      expect(sframeHeader(7n, 7n)).toHaveLength(1)
-      expect(sframeHeader(2n ** 64n - 1n, 2n ** 64n - 1n)).toHaveLength(17)
+      assert.equal(sframeHeader(7n, 7n).length, 1)
+      assert.equal(sframeHeader(2n ** 64n - 1n, 2n ** 64n - 1n).length, 17)
     })
 
   it('opens what the sealer seals under the module\'s own opener and the suite\'s own opener alike, each frame in a buffer of its own', () => {
@@ -361,16 +362,16 @@ describe('sframe', () => {
         const ciphertext = sealer.seal(frame)
         const frameOpened = opened(keys, ciphertext)
 
-        expect(readSFrameHeader(ciphertext)?.counter).toBe(BigInt(count))
-        expect(frameOpened?.equals(frame)).toBe(true)
-        expect(frameOpened?.buffer).not.toBe(ciphertext.buffer)
-        expect(openSFrameReference({
+        assert.equal(readSFrameHeader(ciphertext)?.counter, BigInt(count))
+        assert.equal(frameOpened?.equals(frame), true)
+        assert.notEqual(frameOpened?.buffer, ciphertext.buffer)
+        assert.equal(openSFrameReference({
           ciphertext,
           sessionKey,
           ssrc: 0x05060708,
           suite: suite.identifier,
           tagLength: suite.tagLength,
-        })?.equals(frame)).toBe(true)
+        })?.equals(frame), true)
       }
     }
   })

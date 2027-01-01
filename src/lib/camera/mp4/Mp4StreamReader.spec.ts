@@ -2,10 +2,10 @@ import type { SampleFixture, SampleRunFixture, TrackFixture } from '../../../tes
 import type { StreamTierMedium, TierFrame } from '../StreamingOptions.js'
 import type { Mp4StreamAudioTrack, Mp4StreamConsumer, Mp4StreamSample, Mp4StreamTracks, Mp4StreamVideoTrack } from './Mp4StreamReader.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { describe, it } from 'node:test'
-
-import { expect, vi } from 'vitest'
+import { describe, it, mock } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
 import {
   avcC,
@@ -464,9 +464,9 @@ describe('mp4StreamReader', () => {
   it('hands each sample of both tracks in the order the mdat places them, with its decode time, stated duration, composition offset and sync flag, beside '
     + 'each track\'s description and each fragment\'s end, from the bytes written whole, an octet at a time, at every box boundary and cut at every offset '
     + 'of a fragment', () => {
-    expect(handedOf([before], [after])).toEqual(expected)
-    expect(handedOf(boxesOf(before), boxesOf(after))).toEqual(expected)
-    expect(handedOf(octetsOf(before), octetsOf(after))).toEqual(expected)
+    assert.deepEqual(handedOf([before], [after]), expected)
+    assert.deepEqual(handedOf(boxesOf(before), boxesOf(after)), expected)
+    assert.deepEqual(handedOf(octetsOf(before), octetsOf(after)), expected)
 
     for (const fragment of [soundFirst, interleaved]) {
       for (let cut = 1; cut < fragment.length; cut++) {
@@ -477,7 +477,7 @@ describe('mp4StreamReader', () => {
             ]
           : [part])
 
-        expect(handedOf(chunks, [after])).toEqual(expected)
+        assert.deepEqual(handedOf(chunks, [after]), expected)
       }
     }
   })
@@ -509,7 +509,7 @@ describe('mp4StreamReader', () => {
     const pictureAlone = read(initializationSegment(VIDEO, mp4a), fragment)
     const soundAlone = read(initializationSegment(OPUS), fragment)
 
-    expect(pictureAlone.handed).toEqual([
+    assert.deepEqual(pictureAlone.handed, [
       {
         tracks: { video: VIDEO_TRACK },
       },
@@ -521,7 +521,7 @@ describe('mp4StreamReader', () => {
       }),
       'end',
     ])
-    expect(soundAlone.handed).toEqual([
+    assert.deepEqual(soundAlone.handed, [
       {
         tracks: { audio: AUDIO_TRACK },
       },
@@ -533,8 +533,8 @@ describe('mp4StreamReader', () => {
       }),
       'end',
     ])
-    expect(Object.keys((pictureAlone.handed[0] as { tracks: Mp4StreamTracks }).tracks)).toEqual(['video'])
-    expect(Object.keys((soundAlone.handed[0] as { tracks: Mp4StreamTracks }).tracks)).toEqual(['audio'])
+    assert.deepEqual(Object.keys((pictureAlone.handed[0] as { tracks: Mp4StreamTracks }).tracks), ['video'])
+    assert.deepEqual(Object.keys((soundAlone.handed[0] as { tracks: Mp4StreamTracks }).tracks), ['audio'])
   })
 
   it('makes each sample\'s frame form as the live path sends it: its time in microseconds from its decode time and composition offset, a keyframe\'s '
@@ -625,7 +625,7 @@ describe('mp4StreamReader', () => {
       trackId: 1,
     }))
 
-    expect(samples.map(sample => frameOf(sample))).toEqual([
+    assert.deepEqual(samples.map(sample => frameOf(sample)), [
       {
         data: Buffer.from([0xFC, 1]),
         time: 1000000,
@@ -692,13 +692,13 @@ describe('mp4StreamReader', () => {
       ...slice,
     ], true)))
 
-    expect(frameOf(inBand).data).toBe(inBand.data)
-    expect(frameOf(fewerInBand).data).toBe(fewerInBand.data)
-    expect(frameOf(inBand)).toEqual(frame(HEVC[0], 0, true))
-    expect(frameOf(described).data).not.toBe(described.data)
-    expect(frameOf(described)).toEqual(frame(HEVC[0], 0, true))
-    expect(keyframes(holding).map(sample => frameOf(sample).data === sample.data)).toEqual([true, true])
-    expect(keyframes(lacking).map(sample => frameOf(sample))).toEqual([
+    assert.equal(frameOf(inBand).data, inBand.data)
+    assert.equal(frameOf(fewerInBand).data, fewerInBand.data)
+    assert.deepEqual(frameOf(inBand), frame(HEVC[0], 0, true))
+    assert.notEqual(frameOf(described).data, described.data)
+    assert.deepEqual(frameOf(described), frame(HEVC[0], 0, true))
+    assert.deepEqual(keyframes(holding).map(sample => frameOf(sample).data === sample.data), [true, true])
+    assert.deepEqual(keyframes(lacking).map(sample => frameOf(sample)), [
       frame([
         ...HEVC_SETS,
         ...fewer,
@@ -764,7 +764,7 @@ describe('mp4StreamReader', () => {
     const passed = read(initializationSegment(VIDEO, untimed, later), fragment)
     const alone = read(initializationSegment(VIDEO, untimed), fragment)
 
-    expect(passed.handed).toEqual([
+    assert.deepEqual(passed.handed, [
       {
         tracks: {
           audio: {
@@ -783,7 +783,7 @@ describe('mp4StreamReader', () => {
       }),
       'end',
     ])
-    expect(alone.handed).toEqual([
+    assert.deepEqual(alone.handed, [
       {
         tracks: { video: VIDEO_TRACK },
       },
@@ -816,7 +816,7 @@ describe('mp4StreamReader', () => {
 
       reader.write(pictureBeside())
 
-      expect(handed).toEqual([
+      assert.deepEqual(handed, [
         {
           tracks: { audio: AUDIO_TRACK, video: VIDEO_TRACK },
         },
@@ -853,12 +853,12 @@ describe('mp4StreamReader', () => {
       ),
     )
 
-    expect(samples.filter(({ track }) => track.medium === 'audio').map(({ data, decodeTime }) => [data[1], decodeTime])).toEqual([
+    assert.deepEqual(samples.filter(({ track }) => track.medium === 'audio').map(({ data, decodeTime }) => [data[1], decodeTime]), [
       [1, 48000n],
       [2, 48960n],
       [3, 49920n],
     ])
-    expect(handed.filter(entry => (typeof entry === 'object') && ('fail' in entry))).toEqual([])
+    assert.deepEqual(handed.filter(entry => (typeof entry === 'object') && ('fail' in entry)), [])
   })
 
   it('fails the stream once in the reader\'s sentence, handing on no sample of the fragment, for a picture or a sound repeating a decode time inside a '
@@ -909,10 +909,10 @@ describe('mp4StreamReader', () => {
 
         reader.write(run(medium, 100n, 10))
 
-        expect([
+        assert.deepEqual([
           failures(handed),
           samples.length,
-        ]).toEqual([
+        ], [
           [
             { fail: `The stream's ${medium} track's decode times do not rise: a sample is timed at or before the one before it.` },
           ],
@@ -928,10 +928,10 @@ describe('mp4StreamReader', () => {
       marked.reader.write(run(medium, 5n, 10))
 
       for (const { handed, samples } of [renewed, marked]) {
-        expect([
+        assert.deepEqual([
           failures(handed),
           samples.map(({ decodeTime }) => decodeTime),
-        ]).toEqual([
+        ], [
           [],
           [0n, 10n, 5n],
         ])
@@ -954,8 +954,8 @@ describe('mp4StreamReader', () => {
     const failures = (handed: Handed[]): Handed[] => handed.filter(entry => (typeof entry === 'object') && ('fail' in entry))
     const wrapped = read(INITIALIZATION, at(range - 12000n, 0), at(range - 6000n, 0), at(0n, 0), at(6000n, 0))
 
-    expect(failures(wrapped.handed)).toEqual([])
-    expect(wrapped.samples.map(({ decodeTime }) => decodeTime)).toEqual([
+    assert.deepEqual(failures(wrapped.handed), [])
+    assert.deepEqual(wrapped.samples.map(({ decodeTime }) => decodeTime), [
       range - 12000n,
       range - 6000n,
       range,
@@ -979,10 +979,10 @@ describe('mp4StreamReader', () => {
     ]) {
       const { handed, samples } = read(INITIALIZATION, ...chunks)
 
-      expect([
+      assert.deepEqual([
         failures(handed),
         samples.length,
-      ]).toEqual([
+      ], [
         [
           { fail: 'The stream\'s video track\'s decode times do not rise: a sample is timed at or before the one before it.' },
         ],
@@ -1030,7 +1030,7 @@ describe('mp4StreamReader', () => {
       },
     ))
 
-    expect(handed).toEqual([
+    assert.deepEqual(handed, [
       {
         tracks: { audio: AUDIO_TRACK, video: VIDEO_TRACK },
       },
@@ -1100,7 +1100,7 @@ describe('mp4StreamReader', () => {
       // The box states its time at the keyframe's presentation time, 102000 ticks at 90 kHz.
       const { samples } = read(INITIALIZATION, prft({ mediaTime: 102000n, ntpTime: STATED_NTP }), fragment, videoFragment(102000n, picture(HEVC[2])))
 
-      expect(statedOf(samples)).toEqual([
+      assert.deepEqual(statedOf(samples), [
         ['video', '2026-11-12T00:00:00.000Z'],
         ['video', '2026-11-11T23:59:59.933Z'],
         ['audio', '2026-11-11T23:59:59.867Z'],
@@ -1133,7 +1133,7 @@ describe('mp4StreamReader', () => {
       // ticks at 90 kHz are.
       const { samples } = read(INITIALIZATION, prft({ mediaTime: 48000n, ntpTime: STATED_NTP, trackId: 2 }), fragment)
 
-      expect(statedOf(samples)).toEqual([
+      assert.deepEqual(statedOf(samples), [
         ['video', '2026-11-12T00:00:00.000Z'],
         ['video', '2026-11-12T00:00:00.067Z'],
         ['audio', '2026-11-12T00:00:00.000Z'],
@@ -1154,14 +1154,14 @@ describe('mp4StreamReader', () => {
         videoFragment(18000n, { data, flags }),
       )
 
-      expect(samples.map(sample => [
+      assert.deepEqual(samples.map(sample => [
         Object.hasOwn(sample, 'duration')
           ? sample.duration
           : 'none',
         Object.hasOwn(sample, 'wallClock')
           ? new Date(sample.wallClock!).toISOString()
           : 'none',
-      ])).toEqual([
+      ]), [
         [6000, '2026-11-12T00:00:00.000Z'],
         [6000, '2026-11-12T00:00:00.067Z'],
         ['none', '2026-11-12T00:01:00.000Z'],
@@ -1172,7 +1172,7 @@ describe('mp4StreamReader', () => {
     it('reads a version 0 box\'s 32-bit media time true against a track whose decode times have passed 2^32 ticks', () => {
       const { samples } = read(INITIALIZATION, prft({ mediaTime: 90000n, ntpTime: STATED_NTP, version: 0 }), pictures(2n ** 32n + 90000n))
 
-      expect(statedOf(samples)).toEqual([
+      assert.deepEqual(statedOf(samples), [
         ['video', '2026-11-12T00:00:00.000Z'],
         ['video', '2026-11-12T00:00:00.067Z'],
       ])
@@ -1182,16 +1182,16 @@ describe('mp4StreamReader', () => {
       // 2040-01-01T00:00:00.000Z, past the wrap on 2036-02-07, and its NTP time, which a 64-bit field holds as its seconds since the wrap.
       const pastWrap = Date.parse('2040-01-01T00:00:00.000Z')
       const pastWrapNtp = 0x0754FD0000000000n
-      const clock = vi.spyOn(Date, 'now').mockReturnValue(pastWrap)
+      const clock = mock.method(Date, 'now', () => pastWrap)
       let samples: Mp4StreamSample[]
 
       try {
         ({ samples } = read(INITIALIZATION, prft({ mediaTime: 0n, ntpTime: pastWrapNtp }), pictures(0n)))
       } finally {
-        clock.mockRestore()
+        clock.mock.restore()
       }
 
-      expect(statedOf(samples)).toEqual([
+      assert.deepEqual(statedOf(samples), [
         ['video', '2040-01-01T00:00:00.000Z'],
         ['video', '2040-01-01T00:00:00.067Z'],
       ])
@@ -1229,12 +1229,12 @@ describe('mp4StreamReader', () => {
         ),
       ]))
 
-      expect(statedOf(unread.samples)).toEqual([
+      assert.deepEqual(statedOf(unread.samples), [
         ['video', 'none'],
         ['video', 'none'],
         ['video', 'none'],
       ])
-      expect(statedOf(samples)).toEqual([
+      assert.deepEqual(statedOf(samples), [
         ['video', 'none'],
       ])
     })
@@ -1251,7 +1251,7 @@ describe('mp4StreamReader', () => {
         videoFragment(12000n, picture(HEVC[2])),
       )
 
-      expect(statedOf(samples)).toEqual([
+      assert.deepEqual(statedOf(samples), [
         ['video', '2026-11-12T00:00:00.000Z'],
         ['video', '2026-11-12T00:00:00.067Z'],
         ['video', 'none'],
@@ -1269,12 +1269,12 @@ describe('mp4StreamReader', () => {
       restarted.reader.discontinuity()
       restarted.reader.write(pictures(0n))
 
-      expect([
+      assert.deepEqual([
         replaced,
         restated,
         described,
         restarted,
-      ].map(({ samples }) => statedOf(samples))).toEqual([
+      ].map(({ samples }) => statedOf(samples)), [
         [
           ['video', 'none'],
           ['video', 'none'],
@@ -1306,13 +1306,13 @@ describe('mp4StreamReader', () => {
 
       const { handed, samples } = read(INITIALIZATION, moof, between, mdat, videoFragment(12000n, picture(HEVC[2])))
 
-      expect(handed.filter(step => (typeof step === 'object') && ('fail' in step))).toEqual([])
-      expect(samples.map(({ data }) => data)).toEqual([
+      assert.deepEqual(handed.filter(step => (typeof step === 'object') && ('fail' in step)), [])
+      assert.deepEqual(samples.map(({ data }) => data), [
         tierFrameData(HEVC[0].slice(3)),
         tierFrameData(HEVC[1]),
         tierFrameData(HEVC[2]),
       ])
-      expect(statedOf(samples)).toEqual([
+      assert.deepEqual(statedOf(samples), [
         ['video', 'none'],
         ['video', 'none'],
         ['video', '2026-11-12T00:00:00.000Z'],
@@ -1335,8 +1335,8 @@ describe('the live path\'s frames', () => {
       ], true)),
     )
 
-    expect(hevc.reasons).toEqual([])
-    expect(hevc.frames).toEqual([
+    assert.deepEqual(hevc.reasons, [])
+    assert.deepEqual(hevc.frames, [
       frame(HEVC[0], 0, true),
       frame(HEVC[1], 66666),
       frame(HEVC[2], 133333),
@@ -1366,15 +1366,15 @@ describe('the live path\'s frames', () => {
     const whole = readFrames('video', INITIALIZATION, ...fragments).frames
     const octets = readFrames('video', ...Array.from(bytes, octet => Buffer.from([octet])))
 
-    expect(whole).toHaveLength(4)
-    expect(octets.reasons).toEqual([])
-    expect(octets.frames).toEqual(whole)
+    assert.equal(whole.length, 4)
+    assert.deepEqual(octets.reasons, [])
+    assert.deepEqual(octets.frames, whole)
 
     for (let cut = 1; cut < fragments[0].length; cut++) {
       const { frames, reasons } = readFrames('video', INITIALIZATION, fragments[0].subarray(0, cut), fragments[0].subarray(cut), fragments[1], fragments[2])
 
-      expect(reasons).toEqual([])
-      expect(frames).toEqual(whole)
+      assert.deepEqual(reasons, [])
+      assert.deepEqual(frames, whole)
     }
   })
 
@@ -1401,12 +1401,12 @@ describe('the live path\'s frames', () => {
       },
     )
 
-    expect(readFrames('video', INITIALIZATION, fragment).frames).toEqual([
+    assert.deepEqual(readFrames('video', INITIALIZATION, fragment).frames, [
       frame(HEVC[0], 0, true),
       frame(HEVC[1], 66666),
       frame(HEVC[2], 133333),
     ])
-    expect(readFrames('audio', INITIALIZATION, fragment).frames).toEqual([
+    assert.deepEqual(readFrames('audio', INITIALIZATION, fragment).frames, [
       { data: opus[0], time: 1000000 },
       { data: opus[1], time: 1020000 },
       { data: opus[2], time: 1040000 },
@@ -1435,10 +1435,10 @@ describe('the live path\'s frames', () => {
       ),
     ])
 
-    expect(readFrames('audio', bytes).frames).toEqual([
+    assert.deepEqual(readFrames('audio', bytes).frames, [
       { data: opus, time: 0 },
     ])
-    expect(readFrames('video', bytes).frames).toEqual([
+    assert.deepEqual(readFrames('video', bytes).frames, [
       frame(HEVC[0], 0, true),
     ])
   })
@@ -1487,8 +1487,8 @@ describe('the live path\'s frames', () => {
     )
     const { frames, reasons } = readFrames('audio', initialization, fragment)
 
-    expect(reasons).toEqual([])
-    expect(frames).toEqual([
+    assert.deepEqual(reasons, [])
+    assert.deepEqual(frames, [
       { data: opus[0], time: 1000000 },
       { data: opus[1], time: 1020000 },
     ])
@@ -1532,10 +1532,10 @@ describe('the live path\'s frames', () => {
       },
     ]))))
 
-    expect(largest.reasons).toEqual([])
-    expect(largest.frames.map(({ data }) => data.length)).toEqual([16384 + tierFrameData(HEVC[0].slice(3)).length])
-    expect(larger.reasons).toEqual(['An MP4 hvcC box holds parameter sets that take more than the 16384 octets its reader puts in a keyframe.'])
-    expect(short.reasons).toEqual(['The stream\'s video track holds a parameter set shorter than the 2 octets of HEVC\'s NAL unit header.'])
+    assert.deepEqual(largest.reasons, [])
+    assert.deepEqual(largest.frames.map(({ data }) => data.length), [16384 + tierFrameData(HEVC[0].slice(3)).length])
+    assert.deepEqual(larger.reasons, ['An MP4 hvcC box holds parameter sets that take more than the 16384 octets its reader puts in a keyframe.'])
+    assert.deepEqual(short.reasons, ['The stream\'s video track holds a parameter set shorter than the 2 octets of HEVC\'s NAL unit header.'])
   })
 
   it('opens a new run at the first frame after a second initialization segment, its parameter sets replacing the first\'s, and drops a fragment the '
@@ -1572,8 +1572,8 @@ describe('the live path\'s frames', () => {
       ...HEVC[3].slice(3),
     ]
 
-    expect(reasons).toEqual([])
-    expect(frames).toEqual([
+    assert.deepEqual(reasons, [])
+    assert.deepEqual(frames, [
       frame(HEVC[0], 0, true),
       frame(HEVC[1], 66666),
       frame(keyframe, 0, true),
@@ -1598,8 +1598,8 @@ describe('the live path\'s frames', () => {
       reader.write(mdat)
       reader.write(next)
 
-      expect(reasons).toEqual([])
-      expect(frames).toEqual([
+      assert.deepEqual(reasons, [])
+      assert.deepEqual(frames, [
         frame(HEVC[0], 0, true),
         frame(HEVC[2], 1000000),
         frame([
@@ -1635,10 +1635,10 @@ describe('the live path\'s frames', () => {
       handed.push(frames.length)
     }
 
-    expect(reasons).toEqual([])
-    expect(handed).toEqual([0, 1, 2, 3])
-    expect(whole).toHaveLength(3)
-    expect(frames).toEqual(whole)
+    assert.deepEqual(reasons, [])
+    assert.deepEqual(handed, [0, 1, 2, 3])
+    assert.equal(whole.length, 3)
+    assert.deepEqual(frames, whole)
   })
 
   it('hands a frame cut across two writes at the second, its bytes whole, and a frame wholly inside one write at that write as a view of it', () => {
@@ -1655,15 +1655,14 @@ describe('the live path\'s frames', () => {
     reader.write(moof)
     reader.write(mdat.subarray(0, cut))
 
-    expect(kept).toEqual([])
+    assert.equal(kept.length, 0)
 
     reader.write(rest)
 
     const second = kept[1].data
 
-    expect(kept).toEqual(whole)
-    expect(second.buffer === rest.buffer && (second.byteOffset >= rest.byteOffset) && (second.byteOffset + second.length <= rest.byteOffset + rest.length))
-      .toBe(true)
+    assert.deepEqual(kept, whole)
+    assert.equal(second.buffer === rest.buffer && (second.byteOffset >= rest.byteOffset) && (second.byteOffset + second.length <= rest.byteOffset + rest.length), true)
   })
 
   it('hands each frame that is no keyframe, its sample written whole in a write of its own, as a view of that write\'s chunk from its first octet', () => {
@@ -1690,9 +1689,11 @@ describe('the live path\'s frames', () => {
       at += chunk.length
     }
 
-    expect(kept.map(({ keyframe }) => keyframe)).toEqual([true, false, false])
-    expect([1, 2].map(index => [kept[index].data.buffer === chunks[index].buffer, kept[index].data.byteOffset, kept[index].data.length]))
-      .toEqual([1, 2].map(index => [true, chunks[index].byteOffset, chunks[index].length]))
+    assert.deepEqual(kept.map(({ keyframe }) => keyframe), [true, false, false])
+    assert.deepEqual(
+      [1, 2].map(index => [kept[index].data.buffer === chunks[index].buffer, kept[index].data.byteOffset, kept[index].data.length]),
+      [1, 2].map(index => [true, chunks[index].byteOffset, chunks[index].length]),
+    )
   })
 
   it('fails the stream at the mdat\'s header for a fragment whose second sample lies past the mdat\'s end, written a frame at a time, handing nothing', () => {
@@ -1705,13 +1706,13 @@ describe('the live path\'s frames', () => {
 
     const { frames, reader, reasons } = readFrames('video', INITIALIZATION, moof, mdat.subarray(0, 8))
 
-    expect(reasons).toEqual(['The stream holds a sample outside its fragment\'s mdat box.'])
+    assert.deepEqual(reasons, ['The stream holds a sample outside its fragment\'s mdat box.'])
 
     reader.write(mdat.subarray(8, 8 + first))
     reader.write(mdat.subarray(8 + first))
 
-    expect(frames).toEqual([])
-    expect(reasons).toHaveLength(1)
+    assert.deepEqual(frames, [])
+    assert.equal(reasons.length, 1)
   })
 
   it('keeps the frames a fragment handed on before a discontinuity inside its mdat, drops the rest, and reads the next fragment from its own first octet',
@@ -1720,15 +1721,15 @@ describe('the live path\'s frames', () => {
       const [moof, mdat] = walkBoxes(fragment).boxes.map(({ end, start }) => fragment.subarray(start, end))
       const { frames, reader, reasons } = readFrames('video', INITIALIZATION, moof, mdat.subarray(0, 8 + tierFrameData(HEVC[0].slice(3)).length))
 
-      expect(frames).toEqual([
+      assert.deepEqual(frames, [
         frame(HEVC[0], 0, true),
       ])
 
       reader.discontinuity()
       reader.write(videoFragment(90000n, picture(HEVC[2])))
 
-      expect(reasons).toEqual([])
-      expect(frames).toEqual([
+      assert.deepEqual(reasons, [])
+      assert.deepEqual(frames, [
         frame(HEVC[0], 0, true),
         frame(HEVC[2], 1000000),
       ])
@@ -1741,8 +1742,10 @@ describe('the live path\'s frames', () => {
 
     reader.write(INITIALIZATION)
 
-    expect(() => reader.write(videoFragment(0n, picture(HEVC[1])))).toThrow(new RangeError('The consumer refused the frame.'))
-    expect(reasons).toEqual([])
+    assert.throws(() => reader.write(videoFragment(0n, picture(HEVC[1]))), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(
+      'The consumer refused the frame.',
+    )))
+    assert.deepEqual(reasons, [])
   })
 
   it('hands a consumer that throws at a step\'s second frame the first frame and the second once each, and the step\'s rest at the next write', () => {
@@ -1762,19 +1765,19 @@ describe('the live path\'s frames', () => {
     reader.write(INITIALIZATION)
 
     // The whole fragment is one write, whose media completes every frame of the fragment in one step.
-    expect(() => reader.write(first)).toThrow(new Error('The consumer refused the frame.'))
-    expect(frames).toEqual(whole.slice(0, 2))
+    assert.throws(() => reader.write(first), (thrown: unknown) => isDeepStrictEqual(thrown, new Error('The consumer refused the frame.')))
+    assert.deepEqual(frames, whole.slice(0, 2))
 
     // The next write, a moof that completes no frame of its own, hands the step's third frame alone.
     reader.write(moof)
 
-    expect(frames).toEqual(whole.slice(0, 3))
+    assert.deepEqual(frames, whole.slice(0, 3))
 
     reader.write(mdat)
 
-    expect(whole).toHaveLength(4)
-    expect(frames).toEqual(whole)
-    expect(reasons).toEqual([])
+    assert.equal(whole.length, 4)
+    assert.deepEqual(frames, whole)
+    assert.deepEqual(reasons, [])
   })
 
   it('reads the whole chunk when a consumer throws on its first frame, the throw reaching the caller after, and hands every later frame in order at the '
@@ -1796,14 +1799,14 @@ describe('the live path\'s frames', () => {
 
     // One chunk holds the first fragment and the second: the frame the consumer throws on is the first of the chunk's first step, and the second
     // fragment is a later step.
-    expect(() => reader.write(Buffer.concat([first, second]))).toThrow(new Error('The consumer refused the frame.'))
-    expect(frames).toEqual(whole.slice(0, 1))
+    assert.throws(() => reader.write(Buffer.concat([first, second])), (thrown: unknown) => isDeepStrictEqual(thrown, new Error('The consumer refused the frame.')))
+    assert.deepEqual(frames, whole.slice(0, 1))
 
     reader.write(third)
 
-    expect(whole).toHaveLength(5)
-    expect(frames).toEqual(whole)
-    expect(reasons).toEqual([])
+    assert.equal(whole.length, 5)
+    assert.deepEqual(frames, whole)
+    assert.deepEqual(reasons, [])
   })
 
   it('reads a fragment whose runs count their data past a box between its moof and its mdat, and fails the stream for a sample past its mdat\'s end', () => {
@@ -1828,15 +1831,15 @@ describe('the live path\'s frames', () => {
     const last = readFrames('video', INITIALIZATION, placing(media), box('mdat', Buffer.alloc(4)))
     const past = readFrames('video', INITIALIZATION, placing(media + 1), box('mdat', Buffer.alloc(4)))
 
-    expect(moved.reasons).toEqual([])
-    expect(moved.frames).toEqual([
+    assert.deepEqual(moved.reasons, [])
+    assert.deepEqual(moved.frames, [
       frame(HEVC[0], 0, true),
       frame(HEVC[1], 66666),
     ])
-    expect(last.reasons).toEqual([])
-    expect(last.frames).toHaveLength(1)
-    expect(past.reasons).toEqual(['The stream holds a sample outside its fragment\'s mdat box.'])
-    expect(past.frames).toEqual([])
+    assert.deepEqual(last.reasons, [])
+    assert.equal(last.frames.length, 1)
+    assert.deepEqual(past.reasons, ['The stream holds a sample outside its fragment\'s mdat box.'])
+    assert.deepEqual(past.frames, [])
   })
 
   it('holds and reads through a box of the largest size the reader holds, and fails the stream for a box one octet larger', () => {
@@ -1849,18 +1852,18 @@ describe('the live path\'s frames', () => {
     const held = readFrames('video', INITIALIZATION, header(largest), Buffer.alloc(largest - 8), videoFragment(0n, picture(HEVC[0].slice(3), true)))
     const larger = readFrames('video', INITIALIZATION, header(largest + 1))
 
-    expect(held.reasons).toEqual([])
-    expect(held.frames).toEqual([
+    assert.deepEqual(held.reasons, [])
+    assert.deepEqual(held.frames, [
       frame(HEVC[0], 0, true),
     ])
-    expect(larger.reasons).toEqual(['The stream\'s mdat box of 16777217 octets is larger than the 16777216 octets the reader holds.'])
+    assert.deepEqual(larger.reasons, ['The stream\'s mdat box of 16777217 octets is larger than the 16777216 octets the reader holds.'])
   })
 
   it('writes every frame of a fragment holding as many samples of its track as the reader takes from one fragment', () => {
     const { frames, reasons } = readFrames('audio', INITIALIZATION, opusFragment(4096))
 
-    expect(reasons).toEqual([])
-    expect(frames).toEqual(Array.from({ length: 4096 }, (_, index) => ({
+    assert.deepEqual(reasons, [])
+    assert.deepEqual(frames, Array.from({ length: 4096 }, (_, index) => ({
       data: Buffer.from([0xFC]),
       time: index * 20000,
     })))
@@ -2016,14 +2019,14 @@ describe('the live path\'s frames', () => {
     it(`fails the stream once for ${what}, throwing nothing and ignoring every later chunk`, () => {
       const { frames, reader, reasons } = readFrames(medium, ...chunks)
 
-      expect(() => {
+      assert.doesNotThrow(() => {
         reader.write(INITIALIZATION)
         reader.write(videoFragment(0n, picture(HEVC[0].slice(3), true)))
         reader.discontinuity()
         reader.write(videoFragment(0n, picture(HEVC[0].slice(3), true)))
-      }).not.toThrow()
-      expect(reasons).toEqual([reason])
-      expect(frames).toEqual([])
+      })
+      assert.deepEqual(reasons, [reason])
+      assert.deepEqual(frames, [])
     })
   }
 
@@ -2063,8 +2066,8 @@ describe('the live path\'s frames', () => {
     reader.discontinuity()
     reader.write(videoFragment(undefined, picture(HEVC[2]), picture(HEVC[1])))
 
-    expect(reasons).toEqual([])
-    expect(frames.map(({ time }) => ({ time }))).toEqual([
+    assert.deepEqual(reasons, [])
+    assert.deepEqual(frames.map(({ time }) => ({ time })), [
       { time: 1066666 },
       { time: 1066666 },
       {

@@ -7,10 +7,9 @@ import type {
   CameraKeyPayload,
 } from './provisioning.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import {
   decodeCameraClientCertificateRequest,
@@ -64,69 +63,67 @@ describe('provisioning', () => {
   it('encodes and decodes a camera key', () => {
     const value = Buffer.from(CAMERA_KEY_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeCameraKey(CAMERA_KEY), 'base64').toString('hex')).toBe(CAMERA_KEY_HEX)
-    expect(decodeCameraKey(value)).toEqual(CAMERA_KEY)
+    assert.equal(Buffer.from(encodeCameraKey(CAMERA_KEY), 'base64').toString('hex'), CAMERA_KEY_HEX)
+    assert.deepEqual(decodeCameraKey(value), CAMERA_KEY)
   })
 
   it('encodes and decodes a camera key id', () => {
     const value = Buffer.from(CAMERA_KEY_ID_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeCameraKeyID(CAMERA_KEY_ID), 'base64').toString('hex')).toBe(CAMERA_KEY_ID_HEX)
-    expect(decodeCameraKeyID(value)).toEqual(CAMERA_KEY_ID)
+    assert.equal(Buffer.from(encodeCameraKeyID(CAMERA_KEY_ID), 'base64').toString('hex'), CAMERA_KEY_ID_HEX)
+    assert.deepEqual(decodeCameraKeyID(value), CAMERA_KEY_ID)
   })
 
   it('encodes and decodes a camera client csr request', () => {
     const value = Buffer.from(CAMERA_CLIENT_CSR_REQUEST_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeCameraClientCSRRequest(CAMERA_CLIENT_CSR_REQUEST), 'base64').toString('hex')).toBe(CAMERA_CLIENT_CSR_REQUEST_HEX)
-    expect(decodeCameraClientCSRRequest(value)).toEqual(CAMERA_CLIENT_CSR_REQUEST)
+    assert.equal(Buffer.from(encodeCameraClientCSRRequest(CAMERA_CLIENT_CSR_REQUEST), 'base64').toString('hex'), CAMERA_CLIENT_CSR_REQUEST_HEX)
+    assert.deepEqual(decodeCameraClientCSRRequest(value), CAMERA_CLIENT_CSR_REQUEST)
   })
 
   it('encodes and decodes a camera client csr response', () => {
     const value = Buffer.from(CAMERA_CLIENT_CSR_RESPONSE_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeCameraClientCSRResponse(CAMERA_CLIENT_CSR_RESPONSE), 'base64').toString('hex')).toBe(CAMERA_CLIENT_CSR_RESPONSE_HEX)
-    expect(decodeCameraClientCSRResponse(value)).toEqual(CAMERA_CLIENT_CSR_RESPONSE)
+    assert.equal(Buffer.from(encodeCameraClientCSRResponse(CAMERA_CLIENT_CSR_RESPONSE), 'base64').toString('hex'), CAMERA_CLIENT_CSR_RESPONSE_HEX)
+    assert.deepEqual(decodeCameraClientCSRResponse(value), CAMERA_CLIENT_CSR_RESPONSE)
   })
 
   it('encodes and decodes a camera client certificate request', () => {
     const value = Buffer.from(CAMERA_CLIENT_CERTIFICATE_REQUEST_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeCameraClientCertificateRequest(CAMERA_CLIENT_CERTIFICATE_REQUEST), 'base64').toString('hex'))
-      .toBe(CAMERA_CLIENT_CERTIFICATE_REQUEST_HEX)
-    expect(decodeCameraClientCertificateRequest(value)).toEqual(CAMERA_CLIENT_CERTIFICATE_REQUEST)
+    assert.equal(Buffer.from(encodeCameraClientCertificateRequest(CAMERA_CLIENT_CERTIFICATE_REQUEST), 'base64').toString('hex'), CAMERA_CLIENT_CERTIFICATE_REQUEST_HEX)
+    assert.deepEqual(decodeCameraClientCertificateRequest(value), CAMERA_CLIENT_CERTIFICATE_REQUEST)
   })
 
   it('encodes and decodes a camera client certificate status', () => {
     const value = Buffer.from(CAMERA_CLIENT_CERTIFICATE_STATUS_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeCameraClientCertificateStatus(CAMERA_CLIENT_CERTIFICATE_STATUS), 'base64').toString('hex'))
-      .toBe(CAMERA_CLIENT_CERTIFICATE_STATUS_HEX)
-    expect(decodeCameraClientCertificateStatus(value)).toEqual(CAMERA_CLIENT_CERTIFICATE_STATUS)
+    assert.equal(Buffer.from(encodeCameraClientCertificateStatus(CAMERA_CLIENT_CERTIFICATE_STATUS), 'base64').toString('hex'), CAMERA_CLIENT_CERTIFICATE_STATUS_HEX)
+    assert.deepEqual(decodeCameraClientCertificateStatus(value), CAMERA_CLIENT_CERTIFICATE_STATUS)
   })
 
   it('ignores an unknown tag', () => {
     const value = Buffer.from(`${CAMERA_KEY_HEX}ff0100`, 'hex').toString('base64')
 
-    expect(decodeCameraKey(value)).toEqual(CAMERA_KEY)
+    assert.deepEqual(decodeCameraKey(value), CAMERA_KEY)
   })
 
   it('refuses a camera key without its key, naming the field', () => {
     const value = Buffer.from(CAMERA_KEY_HEX.replace(/^0120[0-9a-f]{64}/, ''), 'hex').toString('base64')
 
-    expect(() => decodeCameraKey(value)).toThrow('The Key field is missing.')
+    assert.throws(() => decodeCameraKey(value), (error: Error) => error.message.includes('The Key field is missing.'))
   })
 
   it('decodes a camera key whose key number is seven bytes long', () => {
     const value = Buffer.from(SEVEN_BYTE_KEY_NUMBER_CAMERA_KEY_HEX, 'hex').toString('base64')
 
-    expect(decodeCameraKey(value)).toEqual(CAMERA_KEY)
+    assert.deepEqual(decodeCameraKey(value), CAMERA_KEY)
   })
 
   it('refuses a key number nine bytes long, naming the field', () => {
     const value = Buffer.from(CAMERA_KEY_HEX.replace(/02080100000000002000$/, '0209010000000000200000'), 'hex').toString('base64')
 
-    expect(() => decodeCameraKey(value)).toThrow(RangeError)
-    expect(() => decodeCameraKey(value)).toThrow('The Key Number field is 9 bytes long, but its format takes at most 8 bytes.')
+    assert.throws(() => decodeCameraKey(value), RangeError)
+    assert.throws(() => decodeCameraKey(value), (error: Error) => error.message.includes('The Key Number field is 9 bytes long, but its format takes at most 8 bytes.'))
   })
 })

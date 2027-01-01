@@ -1,9 +1,9 @@
 import type * as loader from './werift.js'
 
-import { afterEach, describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { afterEach, describe, it, mock } from 'node:test'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../../test-utils/callArguments.js'
 import { afterRow } from '../../../test-utils/runner/afterRow.js'
 import { settle } from '../../../test-utils/settle.js'
 import { readSettingAgain } from '../../../test-utils/shims/debug.js'
@@ -47,7 +47,7 @@ async function nameEnabled(): Promise<boolean> {
 }
 
 afterEach(async () => {
-  vi.restoreAllMocks()
+  mock.reset()
 
   // werift's log state is one global that every copy of the loader sets, which is why each row leaves werift's own output off, as a process without DEBUG starts.
   const { debug } = await import('werift')
@@ -60,8 +60,8 @@ describe('loadWerift', () => {
     const { loadWerift } = await freshLoader()
     const first = loadWerift()
 
-    expect(loadWerift()).toBe(first)
-    expect(await first).toEqual({
+    assert.equal(loadWerift(), first)
+    assert.deepEqual(await first, {
       RTCPeerConnection: actual.RTCPeerConnection,
       RTCRtpCodecParameters: actual.RTCRtpCodecParameters,
       RtpHeader: actual.RtpHeader,
@@ -69,31 +69,31 @@ describe('loadWerift', () => {
       useSdesMid: actual.useSdesMid,
       useSdesRTPStreamId: actual.useSdesRTPStreamId,
     })
-    expect(await loadWerift()).toBe(await first)
+    assert.equal(await loadWerift(), await first)
   })
 
   it('turns werift\'s own output off as it loads while the library\'s werift debug name is off, though werift\'s own setting turned it on', async () => {
     const { debug } = await import('werift')
     debug.enable('werift*')
 
-    expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([true, true])
+    assert.deepEqual(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace)), [true, true])
 
     const { loadWerift } = await freshLoader()
     await loadWerift()
 
-    expect(await nameEnabled()).toBe(false)
-    expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([false, false])
+    assert.equal(await nameEnabled(), false)
+    assert.deepEqual(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace)), [false, false])
   })
 
   it('turns every werift namespace on as it loads while the library\'s werift debug name is on', async () => {
     const { debug } = await import('werift')
 
-    expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([false, false])
+    assert.deepEqual(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace)), [false, false])
 
     const { loadWerift } = await freshLoader(WERIFT_DEBUG_NAME)
     await loadWerift()
 
-    expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([true, true])
+    assert.deepEqual(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace)), [true, true])
   })
 
   it('leaves werift\'s own output off as it loads while the debug setting is *, which covers the library\'s werift debug name', async () => {
@@ -105,8 +105,8 @@ describe('loadWerift', () => {
     const { loadWerift } = await freshLoader('*')
     await loadWerift()
 
-    expect(await nameEnabled()).toBe(true)
-    expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([false, false])
+    assert.equal(await nameEnabled(), true)
+    assert.deepEqual(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace)), [false, false])
   })
 
   it('leaves werift\'s own output off as it loads while the debug setting is HAP-NodeJS:* or HAP-NodeJS:Camera:WebRTC*, each covering the library\'s werift '
@@ -117,11 +117,11 @@ describe('loadWerift', () => {
       const { loadWerift } = await freshLoader(pattern)
       await loadWerift()
 
-      expect(await nameEnabled()).toBe(true)
-      expect({
+      assert.equal(await nameEnabled(), true)
+      assert.deepEqual({
         enabled: WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace)),
         pattern,
-      }).toEqual({
+      }, {
         enabled: [false, false],
         pattern,
       })
@@ -133,7 +133,7 @@ describe('loadWerift', () => {
     const { loadWerift } = await freshLoader(`HAP-NodeJS:Camera:MultiTier,${WERIFT_DEBUG_NAME}`)
     await loadWerift()
 
-    expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([true, true])
+    assert.deepEqual(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace)), [true, true])
   })
 
   it('leaves werift\'s own output off as it loads while the library\'s werift debug name is listed and skipped', async () => {
@@ -143,7 +143,7 @@ describe('loadWerift', () => {
     const { loadWerift } = await freshLoader(`${WERIFT_DEBUG_NAME},-${WERIFT_DEBUG_NAME}`)
     await loadWerift()
 
-    expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([false, false])
+    assert.deepEqual(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace)), [false, false])
   })
 
   it('reads werift\'s named exports alone, never a default export', async () => {
@@ -161,14 +161,14 @@ describe('loadWerift', () => {
 
     const { loadWerift } = await freshLoader(undefined, 'werift=recorded')
 
-    expect(await loadWerift()).toMatchObject({ RTCPeerConnection: actual.RTCPeerConnection })
-    expect(reads).toContain('RTCPeerConnection')
-    expect(reads).not.toContain('default')
+    assert.partialDeepStrictEqual(await loadWerift(), { RTCPeerConnection: actual.RTCPeerConnection })
+    assert.ok(reads.includes('RTCPeerConnection'))
+    assert.ok(!reads.includes('default'))
   })
 
   it('logs a load that fails once as an error, rejects every awaiter of it and leaves no rejection unhandled', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    const unhandled = vi.fn()
+    const error = mock.method(console, 'error', () => undefined)
+    const unhandled = mock.fn()
 
     process.on('unhandledRejection', unhandled)
 
@@ -184,13 +184,15 @@ describe('loadWerift', () => {
       ]
 
       for (const awaiter of awaiters) {
-        await expect(awaiter).rejects.toThrow()
+        await assert.rejects(awaiter)
       }
 
       await settle()
 
-      expect(error).toHaveBeenCalledExactlyOnceWith('The WebRTC engine could not load werift, and every WebRTC offer fails.', expect.anything())
-      expect(unhandled).not.toHaveBeenCalled()
+      assert.deepEqual(callArguments(error).map(([line, thrown, ...rest]) => [line, thrown !== null && thrown !== undefined, ...rest]), [
+        ['The WebRTC engine could not load werift, and every WebRTC offer fails.', true],
+      ])
+      assert.equal(unhandled.mock.callCount(), 0)
     } finally {
       process.off('unhandledRejection', unhandled)
     }

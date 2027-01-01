@@ -1,4 +1,4 @@
-import type { MockInstance } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { BufferCamera, ScriptedTierDelegate } from '../../test-utils/cameraFixtures.js'
 import type { CharacteristicValue, Nullable, WithUUID } from '../../types.js'
@@ -23,13 +23,14 @@ import type {
   CameraSnapshotRefusal,
 } from './index.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { generateKeyPairSync } from 'node:crypto'
 import { getEventListeners } from 'node:events'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import {
   bufferCamera,
   buildEmitterConnection,
@@ -60,6 +61,7 @@ import {
   snapshotFunction,
   streamsOf,
   twoSensorCameraOptions,
+  unscriptedStart,
   videoSensor,
 } from '../../test-utils/cameraFixtures.js'
 import { CertificateAuthority } from '../../test-utils/certificateAuthority.js'
@@ -112,31 +114,23 @@ describe('CameraController', () => {
   })
 
   it('init', () => {
-    expect(controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value)
-      .toBe(Characteristic.HomeKitCameraActive.ON)
-    expect(controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).value)
-      .toBe(1)
-    expect(controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value)
-      .toBe(1)
+    assert.equal(controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value, Characteristic.HomeKitCameraActive.ON)
+    assert.equal(controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).value, 1)
+    assert.equal(controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value, 1)
 
-    expect(controller.recordingManagement?.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value)
-      .toBe(0)
+    assert.equal(controller.recordingManagement?.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value, 0)
 
-    expect(controller.recordingManagement?.recordingManagementService.getCharacteristic(Characteristic.Active).value)
-      .toBe(Characteristic.Active.INACTIVE)
+    assert.equal(controller.recordingManagement?.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
 
     for (const streamManagement of controller.streamManagements) {
-      expect(streamManagement.getService().getCharacteristic(Characteristic.Active).value)
-        .toBe(Characteristic.Active.ACTIVE)
+      assert.equal(streamManagement.getService().getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
     }
 
-    expect(controller.motionService?.testCharacteristic(Characteristic.StatusActive)).toBeTruthy()
-    expect(controller.motionService!.getCharacteristic(Characteristic.StatusActive).value)
-      .toEqual(true)
+    assert.ok(controller.motionService?.testCharacteristic(Characteristic.StatusActive))
+    assert.deepEqual(controller.motionService!.getCharacteristic(Characteristic.StatusActive).value, true)
 
-    expect(controller.occupancyService?.testCharacteristic(Characteristic.StatusActive)).toBeTruthy()
-    expect(controller.occupancyService!.getCharacteristic(Characteristic.StatusActive).value)
-      .toEqual(true)
+    assert.ok(controller.occupancyService?.testCharacteristic(Characteristic.StatusActive))
+    assert.deepEqual(controller.occupancyService!.getCharacteristic(Characteristic.StatusActive).value, true)
   })
 
   describe('initWithServices', () => {
@@ -144,22 +138,22 @@ describe('CameraController', () => {
       const withoutSensors = createCameraControllerOptions()
       withoutSensors.sensors = undefined
       const savedServices = new CameraController(withoutSensors).constructServices()
-      expect(savedServices.motionService).toBeUndefined()
-      expect(savedServices.occupancyService).toBeUndefined()
+      assert.equal(savedServices.motionService, undefined)
+      assert.equal(savedServices.occupancyService, undefined)
 
       const restored = new CameraController(createCameraControllerOptions())
       const updated = restored.initWithServices(savedServices)
 
-      expect(updated?.motionService).toBe(restored.motionService)
-      expect(updated?.occupancyService).toBe(restored.occupancyService)
-      expect(updated?.motionService).toBeInstanceOf(Service.MotionSensor)
-      expect(updated?.occupancyService).toBeInstanceOf(Service.OccupancySensor)
+      assert.equal(updated?.motionService, restored.motionService)
+      assert.equal(updated?.occupancyService, restored.occupancyService)
+      assert.ok(updated?.motionService instanceof Service.MotionSensor)
+      assert.ok(updated?.occupancyService instanceof Service.OccupancySensor)
     })
 
     it('should not report a change when the saved camera already has its sensors', () => {
       const savedServices = new CameraController(createCameraControllerOptions()).constructServices()
 
-      expect(new CameraController(createCameraControllerOptions()).initWithServices(savedServices)).toBeUndefined()
+      assert.equal(new CameraController(createCameraControllerOptions()).initWithServices(savedServices), undefined)
     })
 
     it('should unlink a manually supplied sensor which was replaced or dropped from the recording management', () => {
@@ -169,16 +163,16 @@ describe('CameraController', () => {
       savedOptions.sensors = { motion: suppliedMotion, occupancy: suppliedOccupancy }
       const savedServices = new CameraController(savedOptions).constructServices()
       const recordingManagement = savedServices.cameraEventRecordingManagement!
-      expect(recordingManagement.linkedServices).toEqual(expect.arrayContaining([suppliedMotion, suppliedOccupancy]))
+      assert.ok([suppliedMotion, suppliedOccupancy].every(sensor => recordingManagement.linkedServices.includes(sensor)))
 
       const replacement = new Service.MotionSensor('Replacement Motion', 'replacement-motion')
       const options = createCameraControllerOptions()
       options.sensors = { motion: replacement }
       new CameraController(options).initWithServices(savedServices)
 
-      expect(recordingManagement.linkedServices).toContain(replacement)
-      expect(recordingManagement.linkedServices).not.toContain(suppliedMotion)
-      expect(recordingManagement.linkedServices).not.toContain(suppliedOccupancy)
+      assert.ok(recordingManagement.linkedServices.includes(replacement))
+      assert.ok(!recordingManagement.linkedServices.includes(suppliedMotion))
+      assert.ok(!recordingManagement.linkedServices.includes(suppliedOccupancy))
     })
 
     it('should keep the links of the sensors the plugin supplies again and of the sensors the controller made', () => {
@@ -193,7 +187,7 @@ describe('CameraController', () => {
       options.sensors = { motion: suppliedMotion, occupancy: true }
       new CameraController(options).initWithServices(savedServices)
 
-      expect(recordingManagement.linkedServices).toEqual(expect.arrayContaining([suppliedMotion, madeOccupancy]))
+      assert.ok([suppliedMotion, madeOccupancy].every(sensor => recordingManagement.linkedServices.includes(sensor)))
     })
   })
 
@@ -241,7 +235,7 @@ describe('CameraController', () => {
           standing.configureServices()
         }
 
-        expect(listenersOf(map)).toEqual(afterFirst)
+        assert.deepEqual(listenersOf(map), afterFirst)
         standing.handleControllerRemoved()
       })
     }
@@ -263,20 +257,20 @@ describe('CameraController', () => {
     it('answers no key for a camera with the block, whose map holds its Camera Capabilities service', () => {
       const { camera, map } = modernMap()
 
-      expect(map['cameraCapabilities:cameraCapabilities']).toBeInstanceOf(Service.CameraCapabilities)
-      expect(camera.keptCapabilityKeys(map)).toEqual([])
+      assert.ok(map['cameraCapabilities:cameraCapabilities'] instanceof Service.CameraCapabilities)
+      assert.deepEqual(camera.keptCapabilityKeys(map), [])
     })
 
     it('answers the Camera Capabilities key for a camera without the block whose map holds the service', () => {
       const { map } = modernMap()
 
-      expect(new CameraController(createCameraControllerOptions()).keptCapabilityKeys(map)).toEqual(['cameraCapabilities:cameraCapabilities'])
+      assert.deepEqual(new CameraController(createCameraControllerOptions()).keptCapabilityKeys(map), ['cameraCapabilities:cameraCapabilities'])
     })
 
     it('answers no key for a camera without the block whose map holds no Camera Capabilities service', () => {
       const legacy = new CameraController(createCameraControllerOptions())
 
-      expect(legacy.keptCapabilityKeys(savedMapOf(legacy))).toEqual([])
+      assert.deepEqual(legacy.keptCapabilityKeys(savedMapOf(legacy)), [])
     })
   })
 
@@ -288,14 +282,16 @@ describe('CameraController', () => {
       const keys = Object.keys(map)
       const service = legacy.buildKeptCapabilities(map)
 
-      expect(service).toBeInstanceOf(Service.CameraCapabilities)
-      expect(map['cameraCapabilities:cameraCapabilities']).toBe(service)
-      expect(Object.keys(map)).toEqual(['cameraCapabilities:cameraCapabilities', ...keys])
-      expect(service!.getCharacteristic(Characteristic.Version).value).toBe('17.99')
-      expect(service!.getCharacteristic(Characteristic.CameraCapabilitiesData).value).toBe(Buffer.from('0101010200', 'hex').toString('base64'))
-      expect(service!.characteristics.map(characteristic => characteristic.UUID))
-        .toEqual(new Service.CameraCapabilities('', '').characteristics.map(characteristic => characteristic.UUID))
-      expect(legacy.keptCapabilityKeys(map)).toEqual(['cameraCapabilities:cameraCapabilities'])
+      assert.ok(service instanceof Service.CameraCapabilities)
+      assert.equal(map['cameraCapabilities:cameraCapabilities'], service)
+      assert.deepEqual(Object.keys(map), ['cameraCapabilities:cameraCapabilities', ...keys])
+      assert.equal(service!.getCharacteristic(Characteristic.Version).value, '17.99')
+      assert.equal(service!.getCharacteristic(Characteristic.CameraCapabilitiesData).value, Buffer.from('0101010200', 'hex').toString('base64'))
+      assert.deepEqual(
+        service!.characteristics.map(characteristic => characteristic.UUID),
+        new Service.CameraCapabilities('', '').characteristics.map(characteristic => characteristic.UUID),
+      )
+      assert.deepEqual(legacy.keptCapabilityKeys(map), ['cameraCapabilities:cameraCapabilities'])
     })
 
     it('builds nothing for a camera with the block, and leaves the map as it was handed', () => {
@@ -304,23 +300,23 @@ describe('CameraController', () => {
       const map = savedMapOf(legacy)
       const entries = Object.entries(map)
 
-      expect(camera.buildKeptCapabilities(map)).toBeUndefined()
-      expect(Object.entries(map)).toEqual(entries)
+      assert.equal(camera.buildKeptCapabilities(map), undefined)
+      assert.deepEqual(Object.entries(map), entries)
     })
 
     it('builds nothing for a camera without the block whose map holds a Camera Capabilities service, and leaves the map as it was handed', () => {
       const { map } = modernMap()
       const entries = Object.entries(map)
 
-      expect(new CameraController(createCameraControllerOptions()).buildKeptCapabilities(map)).toBeUndefined()
-      expect(Object.entries(map)).toEqual(entries)
+      assert.equal(new CameraController(createCameraControllerOptions()).buildKeptCapabilities(map), undefined)
+      assert.deepEqual(Object.entries(map), entries)
     })
   })
 
   describe('retrieveEventTriggerOptions', () => {
     it('with motion service', () => {
       // @ts-expect-error (private access)
-      expect(controller.recordingManagement?.eventTriggerOptions).toBe(EventTriggerOption.MOTION)
+      assert.equal(controller.recordingManagement?.eventTriggerOptions, EventTriggerOption.MOTION)
     })
 
     it('with motion service and doorbell', () => {
@@ -329,7 +325,7 @@ describe('CameraController', () => {
       doorbell.configureServices()
 
       // @ts-expect-error (private access)
-      expect(doorbell.recordingManagement?.eventTriggerOptions).toBe(EventTriggerOption.MOTION | EventTriggerOption.DOORBELL)
+      assert.equal(doorbell.recordingManagement?.eventTriggerOptions, EventTriggerOption.MOTION | EventTriggerOption.DOORBELL)
     })
 
     it('with motion service and doorbell and override', () => {
@@ -342,7 +338,7 @@ describe('CameraController', () => {
       doorbell.configureServices()
 
       // @ts-expect-error (private access)
-      expect(doorbell.recordingManagement?.eventTriggerOptions).toBe(EventTriggerOption.MOTION | EventTriggerOption.DOORBELL)
+      assert.equal(doorbell.recordingManagement?.eventTriggerOptions, EventTriggerOption.MOTION | EventTriggerOption.DOORBELL)
     })
 
     it('with motion service and doorbell specified as override', () => {
@@ -355,7 +351,7 @@ describe('CameraController', () => {
       camera.configureServices()
 
       // @ts-expect-error (private access)
-      expect(camera.recordingManagement?.eventTriggerOptions).toBe(EventTriggerOption.MOTION | EventTriggerOption.DOORBELL)
+      assert.equal(camera.recordingManagement?.eventTriggerOptions, EventTriggerOption.MOTION | EventTriggerOption.DOORBELL)
     })
   })
 
@@ -396,47 +392,54 @@ describe('CameraController', () => {
       const legacyMode = new TypeError('A camera with the camera capabilities block takes no legacyMode, since it always publishes its Microphone.')
 
       // @ts-expect-error The types refuse the legacy streaming delegate beside the block.
-      expect(() => new CameraController({ ...block, delegate })).toThrow(beside('delegate'))
-      // @ts-expect-error The types refuse the legacy streaming options beside the block.
-      expect(() => new CameraController({ ...block, streamingOptions: mockStreamingOptions })).toThrow(beside('streamingOptions'))
+      assert.throws(() => new CameraController({ ...block, delegate }), (thrown: unknown) => isDeepStrictEqual(thrown, beside('delegate')))
+      assert.throws(
+        // @ts-expect-error The types refuse the legacy streaming options beside the block.
+        () => new CameraController({ ...block, streamingOptions: mockStreamingOptions }),
+        (thrown: unknown) => isDeepStrictEqual(thrown, beside('streamingOptions')),
+      )
       // @ts-expect-error The types refuse a legacy stream count beside the block.
-      expect(() => new CameraController({ ...block, cameraStreamCount: 2 })).toThrow(beside('cameraStreamCount'))
+      assert.throws(() => new CameraController({ ...block, cameraStreamCount: 2 }), (thrown: unknown) => isDeepStrictEqual(thrown, beside('cameraStreamCount')))
       // @ts-expect-error The types refuse the top-level recording option beside the block.
-      expect(() => new CameraController({ ...block, recording })).toThrow(new TypeError(
+      assert.throws(() => new CameraController({ ...block, recording }), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
         'A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.',
-      ))
-      expect(() => new CameraController(block, true)).toThrow(legacyMode)
+      )))
+      assert.throws(() => new CameraController(block, true), (thrown: unknown) => isDeepStrictEqual(thrown, legacyMode))
 
       for (const sensors of [
         undefined,
         { occupancy: true },
         { motion: false },
       ]) {
-        expect(() => new CameraController({ ...block, sensors })).toThrow(motion)
+        assert.throws(() => new CameraController({ ...block, sensors }), (thrown: unknown) => isDeepStrictEqual(thrown, motion))
       }
 
       // @ts-expect-error The types refuse options of neither form.
-      expect(() => new CameraController({})).toThrow(needs('delegate'))
+      assert.throws(() => new CameraController({}), (thrown: unknown) => isDeepStrictEqual(thrown, needs('delegate')))
       // @ts-expect-error The types refuse a legacy streaming delegate without its options.
-      expect(() => new CameraController({ delegate })).toThrow(needs('streamingOptions'))
+      assert.throws(() => new CameraController({ delegate }), (thrown: unknown) => isDeepStrictEqual(thrown, needs('streamingOptions')))
       // @ts-expect-error The types refuse legacy streaming options without their delegate.
-      expect(() => new CameraController({ streamingOptions: mockStreamingOptions })).toThrow(needs('delegate'))
-      expect(() => new CameraController({
+      assert.throws(() => new CameraController({ streamingOptions: mockStreamingOptions }), (thrown: unknown) => isDeepStrictEqual(thrown, needs('delegate')))
+      assert.throws(() => new CameraController({
         ...block,
         // @ts-expect-error The types refuse a block whose snapshot is no function.
         cameraCapabilities: { ...block.cameraCapabilities, snapshot: 'picture' },
-      })).toThrow(new TypeError('The camera capabilities block has no snapshot function, which answers every snapshot a hub asks for.'))
+      }), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
+        'The camera capabilities block has no snapshot function, which answers every snapshot a hub asks for.',
+      )))
 
       // The block's own members are read before the members beside it, those before the legacyMode, and the legacyMode before the motion sensor.
-      expect(() => new CameraController({
+      assert.throws(() => new CameraController({
         ...block,
         // @ts-expect-error The types refuse a block whose snapshot is no function.
         cameraCapabilities: { ...block.cameraCapabilities, snapshot: undefined },
         delegate,
-      })).toThrow(new TypeError('The camera capabilities block has no snapshot function, which answers every snapshot a hub asks for.'))
+      }), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
+        'The camera capabilities block has no snapshot function, which answers every snapshot a hub asks for.',
+      )))
       // @ts-expect-error The types refuse the legacy streaming delegate beside the block.
-      expect(() => new CameraController({ ...block, delegate, sensors: {} }, true)).toThrow(beside('delegate'))
-      expect(() => new CameraController({ ...block, sensors: {} }, true)).toThrow(legacyMode)
+      assert.throws(() => new CameraController({ ...block, delegate, sensors: {} }, true), (thrown: unknown) => isDeepStrictEqual(thrown, beside('delegate')))
+      assert.throws(() => new CameraController({ ...block, sensors: {} }, true), (thrown: unknown) => isDeepStrictEqual(thrown, legacyMode))
 
       // A doorbell needs no motion sensor, and a plugin's own subclass of the camera controller is refused as the base is.
       class PluginCamera extends CameraController {}
@@ -445,8 +448,8 @@ describe('CameraController', () => {
 
       cameras.push(doorbell)
 
-      expect(doorbell.motionService).toBeUndefined()
-      expect(() => new PluginCamera({ ...block, sensors: {} })).toThrow(motion)
+      assert.equal(doorbell.motionService, undefined)
+      assert.throws(() => new PluginCamera({ ...block, sensors: {} }), (thrown: unknown) => isDeepStrictEqual(thrown, motion))
     })
 
     it('builds a camera with the block with no legacy stream, its Microphone always and its Speaker exactly where its delegate has talkbackStarted, '
@@ -483,7 +486,7 @@ describe('CameraController', () => {
 
         const saved = savedMapOf(legacy)
 
-        expect(Object.keys(saved)).toEqual(expect.arrayContaining(['speaker', 'streamManagement0', 'streamManagement1']))
+        assert.ok(['speaker', 'streamManagement0', 'streamManagement1'].every(key => Object.keys(saved).includes(key)))
 
         const restoredCamera = blockCamera(streamingDelegate)
         const restored = restoredCamera.initWithServices(saved)!
@@ -494,11 +497,11 @@ describe('CameraController', () => {
           [fresh, built],
           [restoredCamera, restored],
         ] as const) {
-          expect(Object.keys(map).filter(key => key.startsWith('streamManagement'))).toEqual([])
-          expect(camera.streamManagements).toEqual([])
-          expect(map.microphone?.UUID).toBe(Service.Microphone.UUID)
-          expect(map.speaker?.UUID).toBe(speaker ? Service.Speaker.UUID : undefined)
-          expect(camera.serialize()!.streamManagements).toEqual([])
+          assert.deepEqual(Object.keys(map).filter(key => key.startsWith('streamManagement')), [])
+          assert.deepEqual(camera.streamManagements, [])
+          assert.equal(map.microphone?.UUID, Service.Microphone.UUID)
+          assert.equal(map.speaker?.UUID, speaker ? Service.Speaker.UUID : undefined)
+          assert.deepEqual(camera.serialize()!.streamManagements, [])
         }
       }
     })
@@ -511,7 +514,7 @@ describe('CameraController', () => {
 
       cameras.push(constructed, restored)
 
-      expect(Object.keys(constructed.constructServices())).toEqual([
+      assert.deepEqual(Object.keys(constructed.constructServices()), [
         'microphone',
         'speaker',
         'motionService',
@@ -525,7 +528,7 @@ describe('CameraController', () => {
 
       restored.initWithServices(restoredMap)
 
-      expect(Object.keys(restoredMap)).toEqual([
+      assert.deepEqual(Object.keys(restoredMap), [
         'streamManagement0',
         'streamManagement1',
         'microphone',
@@ -538,9 +541,9 @@ describe('CameraController', () => {
       ])
 
       for (const camera of [constructed, restored]) {
-        expect(JSON.stringify(camera.serialize())).toBe('{"streamManagements":[{"id":0,"active":true},{"id":1,"active":true}],"recordingManagement":'
-          + '{"configurationHash":{"algorithm":"sha256","hash":"d1ccc6e88cfbb142ff81d235b3c9af110bca0a65c6b318d090d067c3d602f5eb"}},"operatingMode":'
-          + '{"recordingActive":false,"recordingAudioActive":false,"eventSnapshotsActive":true,"homeKitCameraActive":true,"periodicSnapshotsActive":true}}')
+        assert.equal(JSON.stringify(camera.serialize()), '{"streamManagements":[{"id":0,"active":true},{"id":1,"active":true}],"recordingManagement":'
+        + '{"configurationHash":{"algorithm":"sha256","hash":"d1ccc6e88cfbb142ff81d235b3c9af110bca0a65c6b318d090d067c3d602f5eb"}},"operatingMode":'
+        + '{"recordingActive":false,"recordingAudioActive":false,"eventSnapshotsActive":true,"homeKitCameraActive":true,"periodicSnapshotsActive":true}}')
       }
     })
   })
@@ -658,34 +661,44 @@ describe('CameraController', () => {
           legacy.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.EventSnapshotsActive, false)
         })
         const held = numbersOf(first.accessory)
+        const stored = legacy.serialize()!
 
-        expect(legacy.serialize()).toMatchObject({
+        assert.partialDeepStrictEqual(stored, {
           streamManagements: [
             { id: 0, active: true },
             { id: 1, active: true },
           ],
           recordingManagement: { selectedConfiguration: SELECTED_CONFIGURATION },
         })
+        assert.equal(stored.streamManagements.length, 2)
 
         const block = blockCamera()
-        const restore = vi.spyOn(block, 'deserialize')
-        const warn = vi.spyOn(console, 'warn')
+        const restore = mock.method(block, 'deserialize')
+        const warn = mock.method(console, 'warn')
+
+        afterRow(() => {
+          warn.mock.restore()
+        })
+
         const second = await harness.run(block, configure)
         const numbers = numbersOf(second.accessory)
         const kept = Object.fromEntries(Object.entries(held).filter(([id]) => !id.startsWith(Service.CameraRTPStreamManagement.UUID)
           && !CONFIGURATION_IDS.includes(id)))
 
-        expect(savedKeysOf(second.accessory).filter(key => key.startsWith('streamManagement'))).toEqual([])
-        expect(Object.keys(numbers).filter(id => id.startsWith(Service.CameraRTPStreamManagement.UUID) || CONFIGURATION_IDS.includes(id))).toEqual([])
-        expect(savedKeysOf(second.accessory).filter(key => key.startsWith('cameraCapabilities:')).length).toBeGreaterThan(0)
-        expect(numbers).toMatchObject(kept)
-        expect(addedAbove(held, numbers)).toBe(true)
-        expect(Object.keys(kept)).toContain(second.accessory.getService(Service.Speaker)!.getServiceId())
-        expect(second.accessory.services).toContain(block.occupancyService)
-        expect(block.occupancyService!.iid).toBeGreaterThan(Math.max(...Object.values(held)))
-        expect(motionCharacteristicsOf(first.accessory)).toEqual([false, false])
-        expect(motionCharacteristicsOf(second.accessory)).toEqual([true, true])
-        expect(restore.mock.calls.map(([state]) => state)).toMatchObject([
+        assert.deepEqual(savedKeysOf(second.accessory).filter(key => key.startsWith('streamManagement')), [])
+        assert.deepEqual(Object.keys(numbers).filter(id => id.startsWith(Service.CameraRTPStreamManagement.UUID) || CONFIGURATION_IDS.includes(id)), [])
+        assert.ok(savedKeysOf(second.accessory).some(key => key.startsWith('cameraCapabilities:')))
+        assert.partialDeepStrictEqual(numbers, kept)
+        assert.equal(addedAbove(held, numbers), true)
+        assert.ok(Object.keys(kept).includes(second.accessory.getService(Service.Speaker)!.getServiceId()))
+        assert.ok(second.accessory.services.includes(block.occupancyService!))
+        assert.ok(block.occupancyService!.iid! > Math.max(...Object.values(held)))
+        assert.deepEqual(motionCharacteristicsOf(first.accessory), [false, false])
+        assert.deepEqual(motionCharacteristicsOf(second.accessory), [true, true])
+
+        const restored = callArguments(restore).map(([state]) => state)
+
+        assert.partialDeepStrictEqual(restored, [
           {
             streamManagements: [
               { id: 0, active: true },
@@ -694,11 +707,12 @@ describe('CameraController', () => {
             recordingManagement: { selectedConfiguration: SELECTED_CONFIGURATION },
           },
         ])
-        expect(warn.mock.calls.filter(([line]) => String(line).startsWith('Could not initialize controller'))).toEqual([])
+        assert.deepEqual(restored.map(({ streamManagements }) => streamManagements.length), [2])
+        assert.deepEqual(callArguments(warn).filter(([line]) => String(line).startsWith('Could not initialize controller')), [])
         // @ts-expect-error: private access
-        expect(block.recordingManagement!.selectedConfiguration).toBeUndefined()
-        expect(block.serialize()!.operatingMode).toMatchObject({ eventSnapshotsActive: false })
-        expect([second.atPublish, second.afterPass]).toEqual(configure === 'before'
+        assert.equal(block.recordingManagement!.selectedConfiguration, undefined)
+        assert.partialDeepStrictEqual(block.serialize()!.operatingMode, { eventSnapshotsActive: false })
+        assert.deepEqual([second.atPublish, second.afterPass], configure === 'before'
           ? [first.afterPass + 1, first.afterPass + 1]
           : [first.afterPass, first.afterPass + 1])
       })
@@ -731,23 +745,23 @@ describe('CameraController', () => {
         const kept = Object.fromEntries(Object.entries(held).filter(([id]) => id in numbers))
         const recording = second.accessory.getService(Service.CameraRecordingManagement)!
 
-        expect(slices.multiTierStreamManagements).toMatchObject({
+        assert.partialDeepStrictEqual(slices.multiTierStreamManagements, {
           [FIRST_VIDEO_SENSOR.uuid.toLowerCase()]: { streamingEnabled: false },
         })
-        expect(blockIds.length).toBeGreaterThan(1)
-        expect(savedKeysOf(second.accessory).filter(key => key.startsWith('cameraCapabilities:'))).toEqual([CAMERA_CAPABILITIES])
-        expect(blockIds.filter(id => second.accessory.services.some(service => service.getServiceId() === id))).toEqual([savedServices[CAMERA_CAPABILITIES]])
-        expect(legacy.streamManagements.map(stream => stream.getService().iid! > Math.max(...Object.values(held)))).toEqual([true, true])
-        expect(second.accessory.services).toContain(legacy.occupancyService)
-        expect(legacy.occupancyService!.iid).toBeGreaterThan(Math.max(...Object.values(held)))
-        expect(numbers).toMatchObject(kept)
-        expect(addedAbove(held, numbers)).toBe(true)
-        expect(CONFIGURATION_TYPES.map(type => recording.testCharacteristic(type))).toEqual([true, true, true, true])
-        expect(motionCharacteristicsOf(first.accessory)).toEqual([true, true])
-        expect(motionCharacteristicsOf(second.accessory)).toEqual([false, false])
-        expect(legacy.serialize()).toMatchObject(slices)
-        expect(RecordingProvisioning.load(harness.username, first.accessory.UUID)).toEqual({ clipMark: 9n, sequenceMark: 5n })
-        expect([second.atPublish, second.afterPass]).toEqual(configure === 'before'
+        assert.ok(blockIds.length > 1)
+        assert.deepEqual(savedKeysOf(second.accessory).filter(key => key.startsWith('cameraCapabilities:')), [CAMERA_CAPABILITIES])
+        assert.deepEqual(blockIds.filter(id => second.accessory.services.some(service => service.getServiceId() === id)), [savedServices[CAMERA_CAPABILITIES]])
+        assert.deepEqual(legacy.streamManagements.map(stream => stream.getService().iid! > Math.max(...Object.values(held))), [true, true])
+        assert.ok(second.accessory.services.includes(legacy.occupancyService!))
+        assert.ok(legacy.occupancyService!.iid! > Math.max(...Object.values(held)))
+        assert.partialDeepStrictEqual(numbers, kept)
+        assert.equal(addedAbove(held, numbers), true)
+        assert.deepEqual(CONFIGURATION_TYPES.map(type => recording.testCharacteristic(type)), [true, true, true, true])
+        assert.deepEqual(motionCharacteristicsOf(first.accessory), [true, true])
+        assert.deepEqual(motionCharacteristicsOf(second.accessory), [false, false])
+        assert.partialDeepStrictEqual(legacy.serialize(), slices)
+        assert.deepEqual(RecordingProvisioning.load(harness.username, first.accessory.UUID), { clipMark: 9n, sequenceMark: 5n })
+        assert.deepEqual([second.atPublish, second.afterPass], configure === 'before'
           ? [first.afterPass + 1, first.afterPass + 1]
           : [first.afterPass, first.afterPass + 1])
       })
@@ -766,13 +780,13 @@ describe('CameraController', () => {
         const second = await harness.run(legacyCamera(false), configure)
         const kept = second.accessory.getService(Service.CameraCapabilities)
 
-        expect(Object.keys(held)).toContain(manuallyDisabled)
-        expect(capabilityNumbersOf(second.accessory)).toEqual(Object.fromEntries(Object.entries(held).filter(([id]) => id !== manuallyDisabled)))
-        expect(kept?.getCharacteristic(Characteristic.CameraCapabilitiesData).value).toBe(NO_SENSORS)
-        expect(kept?.getCharacteristic(Characteristic.Version).value).toBe('17.99')
-        expect(kept?.testCharacteristic(Characteristic.ManuallyDisabled)).toBe(false)
-        expect(savedKeysOf(second.accessory)[0]).toBe(CAMERA_CAPABILITIES)
-        expect(savedKeysOf(second.accessory).filter(key => key.startsWith('cameraCapabilities:'))).toEqual([CAMERA_CAPABILITIES])
+        assert.ok(Object.keys(held).includes(manuallyDisabled))
+        assert.deepEqual(capabilityNumbersOf(second.accessory), Object.fromEntries(Object.entries(held).filter(([id]) => id !== manuallyDisabled)))
+        assert.equal(kept?.getCharacteristic(Characteristic.CameraCapabilitiesData).value, NO_SENSORS)
+        assert.equal(kept?.getCharacteristic(Characteristic.Version).value, '17.99')
+        assert.equal(kept?.testCharacteristic(Characteristic.ManuallyDisabled), false)
+        assert.equal(savedKeysOf(second.accessory)[0], CAMERA_CAPABILITIES)
+        assert.deepEqual(savedKeysOf(second.accessory).filter(key => key.startsWith('cameraCapabilities:')), [CAMERA_CAPABILITIES])
       })
     }
 
@@ -788,11 +802,11 @@ describe('CameraController', () => {
         })
         const again = await harness.run(legacyCamera(false), configure)
 
-        expect(savedKeysOf(returned.accessory).filter(key => key.startsWith('cameraCapabilities:'))).toEqual([CAMERA_CAPABILITIES])
-        expect(savedKeysOf(again.accessory)).toEqual(savedKeysOf(returned.accessory))
-        expect(numbersOf(again.accessory)).toEqual(numbersOf(returned.accessory))
-        expect(motionCharacteristicsOf(again.accessory)).toEqual([false, true])
-        expect([again.atPublish, again.afterPass]).toEqual([returned.afterPass, returned.afterPass])
+        assert.deepEqual(savedKeysOf(returned.accessory).filter(key => key.startsWith('cameraCapabilities:')), [CAMERA_CAPABILITIES])
+        assert.deepEqual(savedKeysOf(again.accessory), savedKeysOf(returned.accessory))
+        assert.deepEqual(numbersOf(again.accessory), numbersOf(returned.accessory))
+        assert.deepEqual(motionCharacteristicsOf(again.accessory), [false, true])
+        assert.deepEqual([again.atPublish, again.afterPass], [returned.afterPass, returned.afterPass])
       })
     }
 
@@ -807,9 +821,11 @@ describe('CameraController', () => {
 
         const back = await harness.run(blockCamera(false), configure)
 
-        expect(capabilityNumbersOf(back.accessory)).toEqual(capabilityNumbersOf(first.accessory))
-        expect(back.accessory.getService(Service.CameraCapabilities)!.getCharacteristic(Characteristic.CameraCapabilitiesData).value)
-          .toBe(advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value)
+        assert.deepEqual(capabilityNumbersOf(back.accessory), capabilityNumbersOf(first.accessory))
+        assert.equal(
+          back.accessory.getService(Service.CameraCapabilities)!.getCharacteristic(Characteristic.CameraCapabilitiesData).value,
+          advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value,
+        )
       })
     }
 
@@ -820,8 +836,8 @@ describe('CameraController', () => {
         const first = await harness.run(legacyCamera(false), configure)
         const second = await harness.run(legacyCamera(false), configure)
 
-        expect([first, second].map(({ accessory }) => accessory.getService(Service.CameraCapabilities))).toEqual([undefined, undefined])
-        expect(savedKeysOf(first.accessory)).toEqual([
+        assert.deepEqual([first, second].map(({ accessory }) => accessory.getService(Service.CameraCapabilities)), [undefined, undefined])
+        assert.deepEqual(savedKeysOf(first.accessory), [
           'microphone',
           'speaker',
           'motionService',
@@ -831,9 +847,9 @@ describe('CameraController', () => {
           'streamManagement0',
           'streamManagement1',
         ])
-        expect(savedKeysOf(second.accessory)).toEqual(savedKeysOf(first.accessory))
-        expect(numbersOf(second.accessory)).toEqual(numbersOf(first.accessory))
-        expect([second.atPublish, second.afterPass]).toEqual([first.afterPass, first.afterPass])
+        assert.deepEqual(savedKeysOf(second.accessory), savedKeysOf(first.accessory))
+        assert.deepEqual(numbersOf(second.accessory), numbersOf(first.accessory))
+        assert.deepEqual([second.atPublish, second.afterPass], [first.afterPass, first.afterPass])
       })
     }
 
@@ -842,22 +858,22 @@ describe('CameraController', () => {
         const harness = restartHarness()
         const storage = HAPStorage.storage()
         const key = RecordingProvisioning.persistKey(harness.username)
-        const setItem = vi.spyOn(storage, 'setItem')
-        const removeItem = vi.spyOn(storage, 'removeItem')
+        const setItem = mock.method(storage, 'setItem')
+        const removeItem = mock.method(storage, 'removeItem')
 
         // The storage is the suite's one store, which is why its spies go with the row.
         afterRow(() => {
-          setItem.mockRestore()
-          removeItem.mockRestore()
+          setItem.mock.restore()
+          removeItem.mock.restore()
         })
 
         await harness.run(legacyCamera(false), configure)
         await harness.run(legacyCamera(false), configure)
 
-        expect([
-          ...setItem.mock.calls,
-          ...removeItem.mock.calls,
-        ].filter(([written]) => written === key)).toEqual([])
+        assert.deepEqual([
+          ...callArguments(setItem),
+          ...callArguments(removeItem),
+        ].filter(([written]) => written === key), [])
       })
     }
 
@@ -873,7 +889,7 @@ describe('CameraController', () => {
         const back = await harness.run(blockCamera(false), configure)
         const status = back.accessory.getService(Service.CameraClientCertificateManagement)!.getCharacteristic(Characteristic.CameraClientCertificateStatus)
 
-        expect(decodeCameraClientCertificateStatus(status.value as string)).toEqual({ needsUpdate: true })
+        assert.deepEqual(decodeCameraClientCertificateStatus(status.value as string), { needsUpdate: true })
       })
     }
 
@@ -890,7 +906,7 @@ describe('CameraController', () => {
 
         await harness.run(legacyCamera(false), configure)
 
-        expect(storedEntries(harness.username)).toEqual({
+        assert.deepEqual(storedEntries(harness.username), {
           [NUMBERED_ACCESSORY_UUID]: { clipMark: '9', sequenceMark: '5' },
           [other]: before[other],
         })
@@ -900,14 +916,14 @@ describe('CameraController', () => {
     for (const [when, configure] of ORDERS) {
       it('warns once where the clear of a start without the block fails in the background, and completes the restore, its recording delegate '
         + `told as where the clear lands, the camera configured ${when}`, async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const failing = restartHarness()
         const steady = restartHarness()
         const failingKey = RecordingProvisioning.persistKey(failing.username)
 
         // The console is every row's, which is why its spy goes with the row.
         afterRow(() => {
-          warn.mockRestore()
+          warn.mock.restore()
         })
 
         // A first run of each camera turns recording on, which means the next run's restore has a recording state to report to the delegate once it completes. The
@@ -943,20 +959,22 @@ describe('CameraController', () => {
           await HAPStorage.storage().idle()
           afterRun = storedText(failingKey)
 
-          expect(warn.mock.calls.filter(([line]) => String(line).includes('HAP-NodeJS WARNING: The storage file'))).toEqual([
-            [
-              expect.stringContaining(`${failedWriteWarning(failingKey)}ENOSPC: `),
-            ],
+          const failures = callArguments(warn).filter(([line]) => String(line).includes('HAP-NodeJS WARNING: The storage file'))
+          const failure = failures[0]?.[0]
+
+          assert.deepEqual(failures, [
+            [failure],
           ])
-          expect(storedText(failingKey)).toBe(stored)
+          assert.ok(failure.includes(`${failedWriteWarning(failingKey)}ENOSPC: `))
+          assert.equal(storedText(failingKey), stored)
         } finally {
           writes?.restore()
           await HAPStorage.storage().settled(failingKey)
         }
 
-        expect(runs[0].heard).toContain('active true')
-        expect(runs[0].heard).toEqual(runs[1].heard)
-        expect(Object.keys(JSON.parse(afterRun!).accessories[NUMBERED_ACCESSORY_UUID] as object)).toContain('certificate')
+        assert.ok(runs[0].heard.includes('active true'))
+        assert.deepEqual(runs[0].heard, runs[1].heard)
+        assert.ok(Object.keys(JSON.parse(afterRun!).accessories[NUMBERED_ACCESSORY_UUID] as object).includes('certificate'))
       })
     }
 
@@ -998,12 +1016,12 @@ describe('CameraController', () => {
         const silent = silentCamera()
         const second = await harness.run(silent, configure)
 
-        expect(removed).toHaveLength(RECORDING_SERVICES.length)
-        expect(recordingIdsOf(second.accessory)).toEqual([])
-        expect(numbersOf(second.accessory)).toEqual(Object.fromEntries(Object.entries(held).filter(([id]) => !removed.some(service => id.startsWith(service)))))
-        expect(silent.recordingAllowed).toBe(false)
-        expect(silent.serialize()!.operatingMode).toMatchObject({ recordingActive: false })
-        expect([second.atPublish, second.afterPass]).toEqual(configure === 'before'
+        assert.equal(removed.length, RECORDING_SERVICES.length)
+        assert.deepEqual(recordingIdsOf(second.accessory), [])
+        assert.deepEqual(numbersOf(second.accessory), Object.fromEntries(Object.entries(held).filter(([id]) => !removed.some(service => id.startsWith(service)))))
+        assert.equal(silent.recordingAllowed, false)
+        assert.partialDeepStrictEqual(silent.serialize()!.operatingMode, { recordingActive: false })
+        assert.deepEqual([second.atPublish, second.afterPass], configure === 'before'
           ? [first.afterPass + 1, first.afterPass + 1]
           : [first.afterPass, first.afterPass + 1])
       })
@@ -1019,12 +1037,12 @@ describe('CameraController', () => {
         const second = await harness.run(recorder, configure)
         const numbers = numbersOf(second.accessory)
 
-        expect(recordingIdsOf(first.accessory)).toEqual([])
-        expect(recordingIdsOf(second.accessory)).toHaveLength(RECORDING_SERVICES.length)
-        expect(numbers).toMatchObject(held)
-        expect(addedAbove(held, numbers)).toBe(true)
-        expect(recorder.recordingAllowed).toBe(false)
-        expect([second.atPublish, second.afterPass]).toEqual(configure === 'before'
+        assert.deepEqual(recordingIdsOf(first.accessory), [])
+        assert.equal(recordingIdsOf(second.accessory).length, RECORDING_SERVICES.length)
+        assert.partialDeepStrictEqual(numbers, held)
+        assert.equal(addedAbove(held, numbers), true)
+        assert.equal(recorder.recordingAllowed, false)
+        assert.deepEqual([second.atPublish, second.afterPass], configure === 'before'
           ? [first.afterPass + 1, first.afterPass + 1]
           : [first.afterPass, first.afterPass + 1])
       })
@@ -1043,8 +1061,8 @@ describe('CameraController', () => {
         const back = await harness.run(blockCamera(), configure)
         const status = back.accessory.getService(Service.CameraClientCertificateManagement)!.getCharacteristic(Characteristic.CameraClientCertificateStatus)
 
-        expect(cleared).toEqual({ clipMark: '9', sequenceMark: '5' })
-        expect(decodeCameraClientCertificateStatus(status.value as string)).toEqual({ needsUpdate: true })
+        assert.deepEqual(cleared, { clipMark: '9', sequenceMark: '5' })
+        assert.deepEqual(decodeCameraClientCertificateStatus(status.value as string), { needsUpdate: true })
       })
     }
 
@@ -1055,12 +1073,14 @@ describe('CameraController', () => {
         RecordingProvisioning.save(harness.username, NUMBERED_ACCESSORY_UUID, wholeEntry())
 
         // The entry's provisioned parts as stored, its marks left out, since the camera's clips may move them.
-        const provisioned = Object.fromEntries(Object.entries(storedEntries(harness.username)[NUMBERED_ACCESSORY_UUID] as object)
-          .filter(([field]) => !['clipMark', 'sequenceMark'].includes(field)))
+        const provisioned = (): Record<string, unknown> => Object.fromEntries(
+          Object.entries(storedEntries(harness.username)[NUMBERED_ACCESSORY_UUID] as object).filter(([field]) => !['clipMark', 'sequenceMark'].includes(field)),
+        )
+        const before = provisioned()
 
         await harness.run(blockCamera(false), configure)
 
-        expect(storedEntries(harness.username)[NUMBERED_ACCESSORY_UUID]).toMatchObject(provisioned)
+        assert.deepEqual(provisioned(), before)
       })
     }
 
@@ -1081,11 +1101,11 @@ describe('CameraController', () => {
         const again = to()
         const third = await harness.run(again, 'before')
 
-        expect(third.accessory.services).toEqual(expect.arrayContaining([again.motionService, again.occupancyService]))
-        expect(numbersOf(third.accessory)).toEqual(numbersOf(second.accessory))
-        expect(savedKeysOf(third.accessory)).toEqual(savedKeysOf(second.accessory))
-        expect(again.serialize()).toEqual(switched.serialize())
-        expect([third.atPublish, third.afterPass]).toEqual([second.afterPass, second.afterPass])
+        assert.ok([again.motionService!, again.occupancyService!].every(sensor => third.accessory.services.includes(sensor)))
+        assert.deepEqual(numbersOf(third.accessory), numbersOf(second.accessory))
+        assert.deepEqual(savedKeysOf(third.accessory), savedKeysOf(second.accessory))
+        assert.deepEqual(again.serialize(), switched.serialize())
+        assert.deepEqual([third.atPublish, third.afterPass], [second.afterPass, second.afterPass])
       })
     }
   })
@@ -1149,11 +1169,11 @@ describe('CameraController', () => {
       const block = hashedValuesOf(new CameraController(twoSensorCameraOptions()))
       const listed = block.filter(({ UUID }) => VALUE_TYPES.includes(UUID))
 
-      expect(new Set(listed.map(({ UUID }) => UUID))).toEqual(new Set(VALUE_TYPES))
-      expect(listed.every(({ hashed, held }) => (typeof held === 'string') && (hashed === held))).toBe(true)
-      expect(block.filter(({ UUID }) => !VALUE_TYPES.includes(UUID)).map(({ hashed }) => hashed)).toEqual(block.filter(({ UUID }) => !VALUE_TYPES.includes(UUID))
+      assert.deepEqual(new Set(listed.map(({ UUID }) => UUID)), new Set(VALUE_TYPES))
+      assert.equal(listed.every(({ hashed, held }) => (typeof held === 'string') && (hashed === held)), true)
+      assert.deepEqual(block.filter(({ UUID }) => !VALUE_TYPES.includes(UUID)).map(({ hashed }) => hashed), block.filter(({ UUID }) => !VALUE_TYPES.includes(UUID))
         .map(() => null))
-      expect(hashedValuesOf(new CameraController(createCameraControllerOptions())).every(({ hashed }) => hashed === null)).toBe(true)
+      assert.equal(hashedValuesOf(new CameraController(createCameraControllerOptions())).every(({ hashed }) => hashed === null), true)
     })
 
     for (const [when, configure] of [
@@ -1169,11 +1189,11 @@ describe('CameraController', () => {
         const again = await harness.run(cameraAt(900), configure)
         const raised = first.afterPass + 1
 
-        expect([same.atPublish, same.afterPass]).toEqual([first.afterPass, first.afterPass])
-        expect([changed.atPublish, changed.afterPass]).toEqual(configure === 'before'
+        assert.deepEqual([same.atPublish, same.afterPass], [first.afterPass, first.afterPass])
+        assert.deepEqual([changed.atPublish, changed.afterPass], configure === 'before'
           ? [raised, raised]
           : [first.afterPass, raised])
-        expect([again.atPublish, again.afterPass]).toEqual([raised, raised])
+        assert.deepEqual([again.atPublish, again.afterPass], [raised, raised])
       })
     }
 
@@ -1200,7 +1220,7 @@ describe('CameraController', () => {
             username,
           })
           await passRun()
-          expect(passQueued(accessory)).toBe(false)
+          assert.equal(passQueued(accessory), false)
 
           const atPublish = accessory._accessoryInfo!.getConfigVersion()
 
@@ -1218,8 +1238,8 @@ describe('CameraController', () => {
           return { asked, raised }
         }
 
-        expect(await restartAt(768)).toEqual({ asked: false, raised: 0 })
-        expect(await restartAt(900)).toEqual({ asked: true, raised: 1 })
+        assert.deepEqual(await restartAt(768), { asked: false, raised: 0 })
+        assert.deepEqual(await restartAt(900), { asked: true, raised: 1 })
       })
     }
 
@@ -1254,12 +1274,12 @@ describe('CameraController', () => {
       ]), 'before')
       const raised = first.afterPass + 1
 
-      expect([
+      assert.deepEqual([
         added.atPublish,
         added.afterPass,
         moved.atPublish,
         moved.afterPass,
-      ]).toEqual([
+      ], [
         first.afterPass,
         first.afterPass,
         raised,
@@ -1381,15 +1401,18 @@ describe('CameraController', () => {
         ]) {
           const marked = adminWritten(accessory)
 
-          expect(marked.map(({ name }) => name)).toEqual(names)
-          expect(await userWrites(accessory, marked.map(({ characteristic }) => characteristic)))
-            .toEqual(names.map(() => HAPStatus.INSUFFICIENT_PRIVILEGES))
+          assert.deepEqual(marked.map(({ name }) => name), names)
+          assert.deepEqual(await userWrites(accessory, marked.map(({ characteristic }) => characteristic)), names.map(() => HAPStatus.INSUFFICIENT_PRIVILEGES))
         }
       })
     }
   })
 
   describe('a legacy camera\'s video lists past the part a device reads', () => {
+    afterEach(() => {
+      mock.reset()
+    })
+
     // The issue's list of 26 sizes: a 4:3 ladder at 30 and 15 fps, its 320x240 at 30 alone and its 320x240 at 15 at the 24th place.
     const ISSUE_26: Resolution[] = [
       1440,
@@ -1456,8 +1479,8 @@ describe('CameraController', () => {
     }
 
     // Every warning of a list no device reads whole the console has printed in the row.
-    function listWarnings(warn: MockInstance): string[] {
-      return warn.mock.calls.map(([line]) => String(line)).filter(line => line.includes('Apple\'s devices read only the first part'))
+    function listWarnings(warn: Mock<(...args: any[]) => any>): string[] {
+      return callArguments(warn).map(([line]) => String(line)).filter(line => line.includes('Apple\'s devices read only the first part'))
     }
 
     // Publishes an accessory through the advertiser the suite mocks, and destroys it as the row ends.
@@ -1476,7 +1499,7 @@ describe('CameraController', () => {
 
     it('warns once of a camera of two streams at its first context, naming the camera and every size no device reads, alone and through a bridge, a '
       + 'publish\'s context warning no more', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const alone = new Accessory('Camera', uuid.generate('long-list-alone'))
       const bridge = new Bridge('Bridge', uuid.generate('long-list-bridge'))
       const bridged = new Accessory('Camera', uuid.generate('long-list-bridged'))
@@ -1485,16 +1508,16 @@ describe('CameraController', () => {
       bridge.addBridgedAccessory(bridged)
       bridged.configureController(longLists())
 
-      expect(listWarnings(warn)).toEqual([STREAMING_WARNING, STREAMING_WARNING])
+      assert.deepEqual(listWarnings(warn), [STREAMING_WARNING, STREAMING_WARNING])
 
       await published(alone, 'AA:BB:CC:00:00:01')
       await published(bridge, 'AA:BB:CC:00:00:02')
 
-      expect(listWarnings(warn)).toEqual([STREAMING_WARNING, STREAMING_WARNING])
+      assert.deepEqual(listWarnings(warn), [STREAMING_WARNING, STREAMING_WARNING])
     })
 
     it('warns of a long recording list once beside the streaming list, again at a replacement as a restart does, and for a camera never published', () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const accessory = new Accessory('Camera', uuid.generate('long-list-replaced'))
       const camera = longLists(true)
 
@@ -1502,13 +1525,13 @@ describe('CameraController', () => {
 
       const [streaming, recording] = listWarnings(warn)
 
-      expect(streaming).toBe(STREAMING_WARNING)
-      expect(recording).toBe('[Camera] Apple\'s devices read only the first part of the camera\'s list of recording video resolutions, and no device reads '
-        + `${UNREAD_RECORDING}.`)
+      assert.equal(streaming, STREAMING_WARNING)
+      assert.equal(recording, '[Camera] Apple\'s devices read only the first part of the camera\'s list of recording video resolutions, and no device reads '
+      + `${UNREAD_RECORDING}.`)
 
       accessory.replaceController(camera, longLists(true))
 
-      expect(listWarnings(warn)).toEqual([
+      assert.deepEqual(listWarnings(warn), [
         streaming,
         recording,
         streaming,
@@ -1517,13 +1540,13 @@ describe('CameraController', () => {
     })
 
     it('warns of nothing where a device reads every size of both lists', () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const camera = new CameraController(createCameraControllerOptions())
 
       afterRow(() => camera.handleControllerRemoved())
       new Accessory('Camera', uuid.generate('short-lists')).configureController(camera)
 
-      expect(listWarnings(warn)).toEqual([])
+      assert.deepEqual(listWarnings(warn), [])
     })
   })
 
@@ -1535,48 +1558,48 @@ describe('CameraController', () => {
 
     it('should not throw when the streams are gone after the controller was removed', async () => {
       controller.handleControllerRemoved()
-      expect(controller.streamManagements).toHaveLength(0)
+      assert.equal(controller.streamManagements.length, 0)
 
       let result: Promise<Buffer> | undefined
-      expect(() => result = controller.handleSnapshotRequest(100, 100, 'Camera')).not.toThrow()
-      await expect(result).resolves.toEqual(MOCK_IMAGE)
+      assert.doesNotThrow(() => result = controller.handleSnapshotRequest(100, 100, 'Camera'))
+      assert.deepEqual(await result, MOCK_IMAGE)
     })
 
     it('simple handleSnapshotRequest', async () => {
       const result = controller.handleSnapshotRequest(100, 100, 'SomeAccessory', undefined)
-      await expect(result).resolves.toEqual(MOCK_IMAGE)
+      assert.deepEqual(await result, MOCK_IMAGE)
     })
 
     it('handleSnapshot considering PeriodicSnapshotsActive state', async () => {
       controller.recordingManagement?.operatingModeService.setCharacteristic(Characteristic.PeriodicSnapshotsActive, false)
 
-      await expect(
+      await assert.rejects(
         controller.handleSnapshotRequest(100, 100, 'SomeAccessory', undefined),
-      ).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE),
+      )
 
-      await expect(
+      await assert.rejects(
         controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.PERIODIC),
-      ).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE),
+      )
 
-      await expect(
-        controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.EVENT),
-      ).resolves.toEqual(MOCK_IMAGE)
+      assert.deepEqual(await controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.EVENT), MOCK_IMAGE)
     })
 
     it('handleSnapshot considering EventSnapshotsActive state', async () => {
       controller.recordingManagement?.operatingModeService.setCharacteristic(Characteristic.EventSnapshotsActive, false)
 
-      await expect(
+      await assert.rejects(
         controller.handleSnapshotRequest(100, 100, 'SomeAccessory', undefined),
-      ).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE),
+      )
 
-      await expect(
-        controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.PERIODIC),
-      ).resolves.toEqual(MOCK_IMAGE)
+      assert.deepEqual(await controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.PERIODIC), MOCK_IMAGE)
 
-      await expect(
+      await assert.rejects(
         controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.EVENT),
-      ).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE),
+      )
     })
 
     for (const [name, kind] of [
@@ -1587,11 +1610,14 @@ describe('CameraController', () => {
         // A reason outside the kinds a hub names reads as no reason at all.
         const unknown = 2 as ResourceRequestReason
 
-        await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', unknown)).resolves.toEqual(MOCK_IMAGE)
+        assert.deepEqual(await controller.handleSnapshotRequest(100, 100, 'SomeAccessory', unknown), MOCK_IMAGE)
 
         controller.recordingManagement?.operatingModeService.setCharacteristic(kind, false)
 
-        await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', unknown)).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        await assert.rejects(
+          controller.handleSnapshotRequest(100, 100, 'SomeAccessory', unknown),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE),
+        )
       })
     }
 
@@ -1599,9 +1625,10 @@ describe('CameraController', () => {
       controller.recordingManagement?.operatingModeService.setCharacteristic(Characteristic.HomeKitCameraActive, false)
 
       for (const reason of [undefined, ResourceRequestReason.PERIODIC, ResourceRequestReason.EVENT]) {
-        await expect(
+        await assert.rejects(
           controller.handleSnapshotRequest(100, 100, 'SomeAccessory', reason),
-        ).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE),
+        )
       }
     })
 
@@ -1611,30 +1638,43 @@ describe('CameraController', () => {
       }
 
       for (const reason of [undefined, ResourceRequestReason.PERIODIC, ResourceRequestReason.EVENT]) {
-        await expect(
+        await assert.rejects(
           controller.handleSnapshotRequest(100, 100, 'SomeAccessory', reason),
-        ).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE),
+        )
       }
     })
 
     it('should answer each snapshot the legacy gate refuses as it does with no listener, and tell a listener of the snapshot-refused event nothing', async () => {
-      const listener = vi.fn()
+      const listener = mock.fn()
       controller.on(CameraControllerEvents.SNAPSHOT_REFUSED, listener)
       controller.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.EventSnapshotsActive, false)
 
-      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', undefined)).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.EVENT)).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      await assert.rejects(
+        controller.handleSnapshotRequest(100, 100, 'SomeAccessory', undefined),
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE),
+      )
+      await assert.rejects(
+        controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.EVENT),
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE),
+      )
 
       controller.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.HomeKitCameraActive, false)
 
-      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.PERIODIC)).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      await assert.rejects(
+        controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.PERIODIC),
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE),
+      )
 
       for (const management of controller.streamManagements) {
         management.service.setCharacteristic(Characteristic.Active, false)
       }
 
-      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.PERIODIC)).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      expect(listener).not.toHaveBeenCalled()
+      await assert.rejects(
+        controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.PERIODIC),
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE),
+      )
+      assert.equal(listener.mock.callCount(), 0)
     })
   })
 
@@ -1644,7 +1684,7 @@ describe('CameraController', () => {
       controller.deserialize(serialized0)
       const serialized1 = controller.serialize()
 
-      expect(serialized0).toEqual(serialized1)
+      assert.deepEqual(serialized0, serialized1)
     })
 
     it('should restore existing configuration', () => {
@@ -1676,26 +1716,24 @@ describe('CameraController', () => {
 
       controller.deserialize(data.controllerData.data)
 
-      expect(controller.streamManagements[0].service.getCharacteristic(Characteristic.Active).value)
-        .toBe(Characteristic.Active.ACTIVE)
-      expect(controller.streamManagements[1].service.getCharacteristic(Characteristic.Active).value)
-        .toBe(Characteristic.Active.INACTIVE)
+      assert.equal(controller.streamManagements[0].service.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
+      assert.equal(controller.streamManagements[1].service.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
 
       // @ts-expect-error (private access)
-      expect(controller.recordingManagement!.selectedConfiguration)
-        .toBeUndefined() // the hash is from a different configuration, we expect to drop selected config when the supported configuration changes!
+      const { selectedConfiguration: restored } = controller.recordingManagement!
 
-      expect(controller.recordingManagement?.recordingManagementService.getCharacteristic(Characteristic.Active).value)
-        .toBe(Characteristic.Active.ACTIVE)
-      expect(controller.recordingManagement?.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value)
-        .toBe(1)
+      // The hash is from a different configuration, we expect to drop selected config when the supported configuration changes!
+      assert.equal(restored, undefined)
 
-      expect(controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value)
-        .toBe(Characteristic.HomeKitCameraActive.OFF)
-      expect(controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).value)
-        .toBe(0)
-      expect(controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value)
-        .toBe(0)
+      assert.equal(controller.recordingManagement?.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
+      assert.equal(controller.recordingManagement?.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value, 1)
+
+      assert.equal(
+        controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value,
+        Characteristic.HomeKitCameraActive.OFF,
+      )
+      assert.equal(controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).value, 0)
+      assert.equal(controller.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value, 0)
     })
   })
 
@@ -1705,25 +1743,25 @@ describe('CameraController', () => {
       controller.handleFactoryReset()
       const serialized1 = controller.serialize()
 
-      expect(serialized0).toEqual(serialized1)
+      assert.deepEqual(serialized0, serialized1)
     })
 
     it('runs once at an accessory\'s removal of a recording camera, its delegate told recording off and no configuration once each', () => {
       const delegate = new MockDelegate()
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
+      const active = mock.method(delegate, 'updateRecordingActive')
+      const configuration = mock.method(delegate, 'updateRecordingConfiguration')
       const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const accessory = new Accessory('Camera', uuid.generate('camera removal reset'))
 
       accessory.configureController(camera)
-      active.mockClear()
-      configuration.mockClear()
+      active.mock.resetCalls()
+      configuration.mock.resetCalls()
       accessory.removeController(camera)
 
-      expect(active.mock.calls).toEqual([
+      assert.deepEqual(callArguments(active), [
         [false],
       ])
-      expect(configuration.mock.calls).toEqual([
+      assert.deepEqual(callArguments(configuration), [
         [undefined],
       ])
     })
@@ -1821,8 +1859,8 @@ describe('CameraController', () => {
           dropped.recordingAllowed(),
         ])
 
-        expect(policyOf(made)).not.toBe(dropped)
-        expect(read).toEqual([
+        assert.notEqual(policyOf(made), dropped)
+        assert.deepEqual(read, [
           [true, false],
           [true, true],
           [false, false],
@@ -1850,7 +1888,7 @@ describe('CameraController', () => {
       made.updateSourceState('away')
       read.push(reading())
 
-      expect(read).toEqual([
+      assert.deepEqual(read, [
         [true, true, false, false],
         [true, true, false, false],
       ])
@@ -1879,7 +1917,7 @@ describe('CameraController', () => {
         made.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.ManuallyDisabled).updateValue(1)
         read.push(allowed(made))
 
-        expect(read).toEqual([
+        assert.deepEqual(read, [
           [true, true],
           disabled,
         ])
@@ -1976,13 +2014,13 @@ describe('CameraController', () => {
     // Opens a recording the camera lets through and acknowledges its end as the hub does. The stream frees the camera.
     async function recordAndAcknowledge(camera: CameraController): Promise<void> {
       const connection = {
-        addProtocolHandler: vi.fn().mockReturnValue(true),
-        on: vi.fn(),
+        addProtocolHandler: mock.fn<(...args: any[]) => any>(() => true),
+        on: mock.fn<(...args: any[]) => any>(),
         remoteAddress: 'test',
-        removeListener: vi.fn(),
-        removeProtocolHandler: vi.fn(),
-        sendEvent: vi.fn(() => true),
-        sendResponse: vi.fn(),
+        removeListener: mock.fn<(...args: any[]) => any>(),
+        removeProtocolHandler: mock.fn<(...args: any[]) => any>(),
+        sendEvent: mock.fn<(...args: any[]) => any>(() => true),
+        sendResponse: mock.fn<(...args: any[]) => any>(),
       }
 
       // @ts-expect-error: private access
@@ -1993,7 +2031,7 @@ describe('CameraController', () => {
         type: 'ipcamera.recording',
       })
       await settle()
-      connection.addProtocolHandler.mock.calls[0][1].eventHandler[Topics.ACK]({ endOfStream: true, streamId: 1 })
+      connection.addProtocolHandler.mock.calls[0].arguments[1].eventHandler[Topics.ACK]({ endOfStream: true, streamId: 1 })
     }
 
     it('tells the delegate a cached recording Active once its published accessory\'s restore completes, after a configuration the restore replays', async () => {
@@ -2001,11 +2039,11 @@ describe('CameraController', () => {
       const withoutRecord = cachedAccessory()
       withoutRecord.configureController(bare.camera)
 
-      expect(bare.heard).toEqual([])
+      assert.deepEqual(bare.heard, [])
 
       await publish(withoutRecord, USERNAME)
 
-      expect(bare.heard).toEqual(['active true'])
+      assert.deepEqual(bare.heard, ['active true'])
 
       await withoutRecord.unpublish()
       await withoutRecord.destroy()
@@ -2016,7 +2054,7 @@ describe('CameraController', () => {
 
       await publish(withRecord, USERNAME)
 
-      expect(replayed.heard).toEqual(['configuration', 'active true'])
+      assert.deepEqual(replayed.heard, ['configuration', 'active true'])
     })
 
     it('reports nothing more at the first recording once the restore reported the recording state', async () => {
@@ -2028,7 +2066,7 @@ describe('CameraController', () => {
 
       await recordAndAcknowledge(camera)
 
-      expect(heard).toEqual(['configuration', 'active true'])
+      assert.deepEqual(heard, ['configuration', 'active true'])
     })
 
     it('reports nothing at the context once a stored record restored and reported the recording state', async () => {
@@ -2039,7 +2077,7 @@ describe('CameraController', () => {
 
       await publish(target, USERNAME)
 
-      expect(heard).toEqual(['configuration', 'active true'])
+      assert.deepEqual(heard, ['configuration', 'active true'])
     })
 
     it('reports a cached recording Active again at the first context of a controller removed and configured again on its accessory', async () => {
@@ -2055,7 +2093,7 @@ describe('CameraController', () => {
 
       bridge.addBridgedAccessory(target)
 
-      expect(heard).toEqual(['active true'])
+      assert.deepEqual(heard, ['active true'])
 
       target.removeController(camera)
       bridge.removeBridgedAccessory(target)
@@ -2065,7 +2103,7 @@ describe('CameraController', () => {
 
       bridge.addBridgedAccessory(target)
 
-      expect(heard).toEqual(['active true'])
+      assert.deepEqual(heard, ['active true'])
     })
   })
 
@@ -2085,7 +2123,7 @@ describe('CameraController', () => {
         camera.handleControllerRemoved()
       }
 
-      vi.restoreAllMocks()
+      mock.reset()
     })
 
     // A camera built from the options given, its services constructed or adopted from a saved map and configured.
@@ -2118,11 +2156,11 @@ describe('CameraController', () => {
 
       camera.configureServices()
 
-      expect(map.cameraEventRecordingManagement).toBe(camera.recordingManagement!.recordingManagementService)
-      expect(map.cameraOperatingMode).toBe(camera.recordingManagement!.operatingModeService)
-      expect(map.dataStreamTransportManagement).toBe(camera.recordingManagement!.dataStreamManagement.getService())
-      expect(camera.recordingManagement!.options).toBeUndefined()
-      expect(camera.recordingManagement!.recordingManagementService.characteristics.map(({ UUID }) => UUID)).toEqual([
+      assert.equal(map.cameraEventRecordingManagement, camera.recordingManagement!.recordingManagementService)
+      assert.equal(map.cameraOperatingMode, camera.recordingManagement!.operatingModeService)
+      assert.equal(map.dataStreamTransportManagement, camera.recordingManagement!.dataStreamManagement.getService())
+      assert.equal(camera.recordingManagement!.options, undefined)
+      assert.deepEqual(camera.recordingManagement!.recordingManagementService.characteristics.map(({ UUID }) => UUID), [
         Characteristic.Active.UUID,
         Characteristic.RecordingAudioActive.UUID,
       ])
@@ -2131,8 +2169,8 @@ describe('CameraController', () => {
     it('reports recording Active to its recorder and never a configuration, and saves no recording state, the factory reset\'s report included', async () => {
       const camera = configured(twoSensorCameraOptions())
       const recorder = camera.recordingManagement!.delegate
-      const updateRecordingActive = vi.spyOn(recorder, 'updateRecordingActive')
-      const updateRecordingConfiguration = vi.spyOn(recorder, 'updateRecordingConfiguration')
+      const updateRecordingActive = mock.method(recorder, 'updateRecordingActive')
+      const updateRecordingConfiguration = mock.method(recorder, 'updateRecordingConfiguration')
 
       camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
       await settle()
@@ -2141,13 +2179,13 @@ describe('CameraController', () => {
 
       camera.handleFactoryReset()
 
-      expect(state.recordingManagement).toBeUndefined()
-      expect(state.operatingMode?.recordingActive).toBe(true)
-      expect(updateRecordingActive.mock.calls).toEqual([
+      assert.equal(state.recordingManagement, undefined)
+      assert.equal(state.operatingMode?.recordingActive, true)
+      assert.deepEqual(callArguments(updateRecordingActive), [
         [true],
         [false],
       ])
-      expect(updateRecordingConfiguration).not.toHaveBeenCalled()
+      assert.equal(updateRecordingConfiguration.mock.callCount(), 0)
     })
 
     it('adopts the services a camera with the options saved, removing the configuration characteristics, ignoring the selection and forcing no stream on', async () => {
@@ -2165,26 +2203,26 @@ describe('CameraController', () => {
 
       // The camera that saved the services leaves them, as a restart does, before the camera with the block adopts them.
       const state = dual.serialize()!
-      const configurationChanges = vi.fn()
+      const configurationChanges = mock.fn()
 
       dual.handleControllerRemoved()
 
-      expect(state.recordingManagement?.selectedConfiguration).toBe(SELECTED_CONFIGURATION)
+      assert.equal(state.recordingManagement?.selectedConfiguration, SELECTED_CONFIGURATION)
       saved.cameraEventRecordingManagement!.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, configurationChanges)
 
       const camera = configured(twoSensorCameraOptions(), saved)
-      const updateRecordingConfiguration = vi.spyOn(camera.recordingManagement!.delegate, 'updateRecordingConfiguration')
+      const updateRecordingConfiguration = mock.method(camera.recordingManagement!.delegate, 'updateRecordingConfiguration')
 
       camera.deserialize(state)
 
-      expect(camera.recordingManagement!.recordingManagementService).toBe(saved.cameraEventRecordingManagement)
-      expect(heldConfigurationCharacteristics(camera)).toEqual([false, false, false, false])
-      expect(configurationChanges).toHaveBeenCalled()
-      expect(updateRecordingConfiguration).not.toHaveBeenCalled()
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+      assert.equal(camera.recordingManagement!.recordingManagementService, saved.cameraEventRecordingManagement)
+      assert.deepEqual(heldConfigurationCharacteristics(camera), [false, false, false, false])
+      assert.ok(configurationChanges.mock.callCount() > 0)
+      assert.equal(updateRecordingConfiguration.mock.callCount(), 0)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
 
       for (const stream of camera.streamManagements) {
-        expect(stream.service.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+        assert.equal(stream.service.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
       }
     })
 
@@ -2195,14 +2233,14 @@ describe('CameraController', () => {
       await settle()
 
       const camera = configured(createCameraControllerOptions())
-      const handleFactoryReset = vi.spyOn(camera, 'handleFactoryReset')
+      const handleFactoryReset = mock.method(camera, 'handleFactoryReset')
 
-      expect(() => camera.deserialize(buffered.serialize()!)).not.toThrow()
-      expect(handleFactoryReset).not.toHaveBeenCalled()
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
-      expect(heldConfigurationCharacteristics(camera)).toEqual([true, true, true, true])
+      assert.doesNotThrow(() => camera.deserialize(buffered.serialize()!))
+      assert.equal(handleFactoryReset.mock.callCount(), 0)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
+      assert.deepEqual(heldConfigurationCharacteristics(camera), [true, true, true, true])
       // @ts-expect-error: private access
-      expect(camera.recordingManagement!.selectedConfiguration).toBeUndefined()
+      assert.equal(camera.recordingManagement!.selectedConfiguration, undefined)
     })
 
     it('forces every stream on when its stored state meets a camera without recording', () => {
@@ -2211,7 +2249,7 @@ describe('CameraController', () => {
         ...createCameraControllerOptions(),
         recording: undefined,
       })
-      const stateChange = vi.fn()
+      const stateChange = mock.fn()
 
       for (const stream of buffered.streamManagements) {
         stream.service.updateCharacteristic(Characteristic.Active, false)
@@ -2221,10 +2259,10 @@ describe('CameraController', () => {
       camera.deserialize(buffered.serialize()!)
 
       for (const stream of camera.streamManagements) {
-        expect(stream.service.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+        assert.equal(stream.service.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
       }
 
-      expect(stateChange).toHaveBeenCalled()
+      assert.ok(stateChange.mock.callCount() > 0)
     })
 
     it('leaves its streams as they stand on a camera that gives the legacy recording options restoring a state saved with the capabilities block, which '
@@ -2238,25 +2276,25 @@ describe('CameraController', () => {
 
       camera.deserialize(state)
 
-      expect(state.recordingManagement).toBeUndefined()
-      expect(state.streamManagements).toEqual([])
-      expect(camera.streamManagements).toHaveLength(2)
+      assert.equal(state.recordingManagement, undefined)
+      assert.deepEqual(state.streamManagements, [])
+      assert.equal(camera.streamManagements.length, 2)
 
       for (const stream of camera.streamManagements) {
-        expect(stream.service.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+        assert.equal(stream.service.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
       }
     })
 
     it('throws a TypeError naming the rule for a camera without the capabilities block whose recording option gives no recording options', () => {
       const delegate = new MockDelegate()
 
-      expect(() => new CameraController({
+      assert.throws(() => new CameraController({
         ...createCameraControllerOptions(),
         // @ts-expect-error The types refuse a recording option without its options, which an untyped caller can still give.
         recording: { delegate },
-      })).toThrow(new TypeError(
+      }), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
         'A camera without the camera capabilities block needs the recording option\'s options, because it records through them alone.',
-      ))
+      )))
     })
   })
 
@@ -2269,7 +2307,7 @@ describe('CameraController', () => {
         camera.handleControllerRemoved()
       }
 
-      vi.restoreAllMocks()
+      mock.reset()
     })
 
     function camera(options: CameraControllerOptions): CameraController {
@@ -2315,22 +2353,22 @@ describe('CameraController', () => {
       const silent = camera(options(false))
       const keys = Object.keys(savedMapOf(silent))
 
-      expect(RECORDING_KEYS.filter(key => recorded.includes(key))).toEqual(RECORDING_KEYS)
-      expect(keys).toEqual(recorded.filter(key => !RECORDING_KEYS.includes(key)))
-      expect(keys).toEqual(expect.arrayContaining([
+      assert.deepEqual(RECORDING_KEYS.filter(key => recorded.includes(key)), RECORDING_KEYS)
+      assert.deepEqual(keys, recorded.filter(key => !RECORDING_KEYS.includes(key)))
+      assert.ok([
         'microphone',
         'speaker',
         'motionService',
         'occupancyService',
-      ]))
-      expect(silent.recordingManagement).toBeUndefined()
+      ].every(key => keys.includes(key)))
+      assert.equal(silent.recordingManagement, undefined)
     })
 
     it('publishes a sensor\'s motion zones service where the sensor states its motionZones function, as a camera that records does', () => {
       const keys = Object.keys(savedMapOf(camera(options(false))))
 
-      expect(keys).toContain(MotionZonesManagement.serviceKey(FIRST_VIDEO_SENSOR.uuid))
-      expect(keys).not.toContain(MotionZonesManagement.serviceKey(SECOND_VIDEO_SENSOR.uuid))
+      assert.ok(keys.includes(MotionZonesManagement.serviceKey(FIRST_VIDEO_SENSOR.uuid)))
+      assert.ok(!keys.includes(MotionZonesManagement.serviceKey(SECOND_VIDEO_SENSOR.uuid)))
     })
 
     it('builds without a motion sensor, publishing none, where the same camera that records is refused for its missing motion sensor', () => {
@@ -2342,14 +2380,14 @@ describe('CameraController', () => {
         { occupancy: true },
         { motion: false },
       ]) {
-        expect(Object.keys(savedMapOf(camera({
+        assert.ok(!Object.keys(savedMapOf(camera({
           ...options(false),
           sensors,
-        })))).not.toContain('motionService')
-        expect(() => new CameraController({
+        }))).includes('motionService'))
+        assert.throws(() => new CameraController({
           ...options(),
           sensors,
-        })).toThrow(motion)
+        }), (thrown: unknown) => isDeepStrictEqual(thrown, motion))
       }
     })
 
@@ -2378,12 +2416,12 @@ describe('CameraController', () => {
       // @ts-expect-error: private access
       const table: TierTable = silent.tierTables.get(FIRST_VIDEO_SENSOR.uuid.toLowerCase())
 
-      expect(delegate.tierDemandStarted.mock.calls.map(([stream]) => [
+      assert.deepEqual(callArguments(delegate.tierDemandStarted).map(([stream]) => [
         stream.tier.sensorUUID,
         stream.tier.id,
         stream.reason,
         stream.tier.use,
-      ])).toEqual([
+      ]), [
         [
           FIRST_VIDEO_SENSOR.uuid.toLowerCase(),
           2,
@@ -2391,7 +2429,7 @@ describe('CameraController', () => {
           'view',
         ],
       ])
-      expect(Array.from(table.videoTiers.keys())).toEqual([1, 2, 3])
+      assert.deepEqual(Array.from(table.videoTiers.keys()), [1, 2, 3])
     })
 
     it('raises no recording event and no recording problem while motion comes and goes and the camera is switched off and on', () => {
@@ -2409,18 +2447,20 @@ describe('CameraController', () => {
       global.updateCharacteristic(Characteristic.HomeKitCameraActive, true)
       silent.updateMotionDetected(false)
 
-      expect(events).toEqual([])
-      expect(problems).toEqual([])
+      assert.deepEqual(events, [])
+      assert.deepEqual(problems, [])
       // @ts-expect-error: private access
-      expect([silent.bufferRecorders.size, silent.servedRecordings, silent.cmafRecordingManagement]).toEqual([0, undefined, undefined])
+      assert.deepEqual([silent.bufferRecorders.size, silent.servedRecordings, silent.cmafRecordingManagement], [0, undefined, undefined])
     })
 
     it('throws a TypeError for a top-level recording of false beside the block, as for any top-level recording', () => {
-      expect(() => new CameraController({
+      assert.throws(() => new CameraController({
         ...options(false),
         // @ts-expect-error The types refuse a top-level recording option beside the block, false among its values.
         recording: false,
-      })).toThrow(new TypeError('A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.'))
+      }), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
+        'A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.',
+      )))
     })
   })
 
@@ -2444,7 +2484,7 @@ describe('CameraController', () => {
       }
 
       Accessory.cleanupAccessoryData(USERNAME)
-      vi.restoreAllMocks()
+      mock.reset()
     })
 
     function camera(options: CameraControllerOptions): CameraController {
@@ -2769,11 +2809,13 @@ describe('CameraController', () => {
 
       for (const own of [{}, undefined]) {
         // @ts-expect-error The types refuse the top-level recording option beside the block.
-        expect(() => new CameraController({
+        assert.throws(() => new CameraController({
           ...twoSensorCameraOptions(),
           cameraCapabilities: { ...block, recording: own },
           recording,
-        })).toThrow(new TypeError('A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.'))
+        }), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
+          'A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.',
+        )))
       }
 
       // An untyped caller alone can state a prebuffer that is no boolean and no number.
@@ -2785,10 +2827,10 @@ describe('CameraController', () => {
         '5000',
         null,
       ] as unknown[]) {
-        expect(() => new CameraController(bufferCamera({ prebuffer: prebuffer as number }).options)).toThrow(new TypeError(
+        assert.throws(() => new CameraController(bufferCamera({ prebuffer: prebuffer as number }).options), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
           `The prebuffer of the camera capabilities block's recording option, ${String(prebuffer)}, is neither a boolean nor a whole number of milliseconds `
           + 'from 0 to 30000.',
-        ))
+        )))
       }
     })
 
@@ -2799,23 +2841,25 @@ describe('CameraController', () => {
       })
       const refusal = new TypeError('The recording option of the camera capabilities block has a shouldRecord that is not a function.')
 
-      expect(() => new CameraController(options)).toThrow(refusal)
+      assert.throws(() => new CameraController(options), (thrown: unknown) => isDeepStrictEqual(thrown, refusal))
       // @ts-expect-error The types refuse a member of the other form beside the block.
-      expect(() => new CameraController({
+      assert.throws(() => new CameraController({
         ...options,
         delegate: new MockDelegate(),
         recording: createCameraControllerOptions().recording,
-      })).toThrow(refusal)
+      }), (thrown: unknown) => isDeepStrictEqual(thrown, refusal))
     })
 
     it('throws the same TypeError for a top-level recording option beside the block that carries a delegate and no recording options', () => {
       const delegate = new MockDelegate()
 
-      expect(() => new CameraController({
+      assert.throws(() => new CameraController({
         ...bufferCamera().options,
         // @ts-expect-error The types refuse a top-level recording option without its options, which an untyped caller can still give beside the block.
         recording: { delegate },
-      })).toThrow(new TypeError('A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.'))
+      }), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
+        'A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.',
+      )))
     })
 
     it('records every tier of the block\'s first sensor in that sensor\'s order where the second is viewed alone, served from its best, and throws nothing for '
@@ -2836,12 +2880,12 @@ describe('CameraController', () => {
         },
       })
 
-      expect(() => camera({
+      assert.doesNotThrow(() => camera({
         ...options,
         cameraCapabilities: { ...block, recording: undefined },
-      })).not.toThrow()
+      }))
       // @ts-expect-error: private access
-      expect(reordered.bufferRecording.sensors).toEqual([
+      assert.deepEqual(reordered.bufferRecording.sensors, [
         {
           prebuffer: 5000,
           prebuffers: new Map([
@@ -2874,7 +2918,7 @@ describe('CameraController', () => {
       await settle()
 
       // @ts-expect-error: private access
-      expect(named.bufferRecording.sensors).toEqual([
+      assert.deepEqual(named.bufferRecording.sensors, [
         {
           prebuffer: 5000,
           prebuffers: new Map([
@@ -2885,7 +2929,7 @@ describe('CameraController', () => {
           tierIds: [2],
         },
       ])
-      expect(streamsOf(delegate).map(({ tier }) => [tier.sensorUUID, tier.id])).toEqual([
+      assert.deepEqual(streamsOf(delegate).map(({ tier }) => [tier.sensorUUID, tier.id]), [
         [
           second,
           2,
@@ -2894,7 +2938,7 @@ describe('CameraController', () => {
       // @ts-expect-error: private access
       const settled: TierStream['tier'][] = named.sensorStreamTiers().flatMap(({ tiers }) => Array.from(tiers.values()))
 
-      expect(settled.filter(({ use }) => use !== 'view').map(({ id, sensorUUID }) => [sensorUUID, id])).toEqual([
+      assert.deepEqual(settled.filter(({ use }) => use !== 'view').map(({ id, sensorUUID }) => [sensorUUID, id]), [
         [
           second,
           2,
@@ -2924,7 +2968,7 @@ describe('CameraController', () => {
       const named = camera(recordingCamera([3]).options)
 
       // @ts-expect-error: private access
-      expect(named.bufferRecording.sensors).toEqual([
+      assert.deepEqual(named.bufferRecording.sensors, [
         {
           prebuffer: 5000,
           prebuffers: new Map([
@@ -2936,7 +2980,7 @@ describe('CameraController', () => {
         },
       ])
       // @ts-expect-error: private access
-      expect(reordered.bufferRecording.sensors).toEqual([
+      assert.deepEqual(reordered.bufferRecording.sensors, [
         {
           prebuffer: 5000,
           prebuffers: new Map([
@@ -2976,7 +3020,7 @@ describe('CameraController', () => {
         tierIds: [1, 2, 3],
       })
 
-      expect([
+      assert.deepEqual([
         settled(undefined),
         settled({}),
         settled({ prebuffer: false }),
@@ -2984,7 +3028,7 @@ describe('CameraController', () => {
         settled({ prebuffer: true }),
         settled({ prebuffer: 1 }),
         settled({ prebuffer: 30000 }),
-      ]).toEqual([0, 0, 0, 0, 5000, 1, 30000].map(supply))
+      ], [0, 0, 0, 0, 5000, 1, 30000].map(supply))
     })
 
     it('settles each tier it records buffered at the camera\'s prebuffer unless it states recordOnDemand true, and on demand where it does or the camera '
@@ -3012,7 +3056,7 @@ describe('CameraController', () => {
         return [...prebuffers]
       }
 
-      expect([undefined, false, 0, true, 2000].map(prebuffersOf)).toEqual([
+      assert.deepEqual([undefined, false, 0, true, 2000].map(prebuffersOf), [
         [
           [1, 0],
           [2, 0],
@@ -3048,7 +3092,7 @@ describe('CameraController', () => {
         sensorUUID: SECOND_VIDEO_SENSOR.uuid,
       }
 
-      expect(Object.keys(recording)).toEqual(['prebuffer', 'sensorUUID'])
+      assert.deepEqual(Object.keys(recording), ['prebuffer', 'sensorUUID'])
     })
 
     it('throws a TypeError naming the rule for a recording option that is not an object, a camera that records whose every tier on every sensor has the use '
@@ -3092,7 +3136,10 @@ describe('CameraController', () => {
       ]
 
       for (const [recording, sentence] of refusals) {
-        expect(() => new CameraController(bufferCamera(recording as CameraBufferRecordingOptions).options)).toThrow(new TypeError(sentence))
+        assert.throws(
+          () => new CameraController(bufferCamera(recording as CameraBufferRecordingOptions).options),
+          (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(sentence)),
+        )
       }
 
       // The fixture's camera of its first sensor alone, every tier of it viewed alone.
@@ -3105,21 +3152,29 @@ describe('CameraController', () => {
         },
       ]
 
-      expect(() => new CameraController(alone)).toThrow(new TypeError(`The video sensor "${SENSOR_UUID}", which the camera records, gives every tier the use `
-        + '\'view\', but the camera records at least one: give a tier the use \'both\' or \'record\', or give the recording option as false.'))
-      expect(() => new CameraController(usedAs(recordingUses([])))).toThrow(new TypeError('Every tier of every video sensor has the use \'view\', but a camera '
-        + 'that records records at least one: give a tier the use \'both\' or \'record\', or give the recording option as false.'))
-      expect(() => new CameraController(twoHigh())).toThrow(new TypeError(`The video sensor "${SENSOR_UUID}" records the tiers 1 and 2, which share the quality `
-        + 'CameraVideoQuality.HIGH, but a camera records no two tiers of one quality: give the use \'view\' to a tier it need not record, or drop one.'))
-      expect(() => new CameraController(usedAs([
+      assert.throws(() => new CameraController(alone), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
+        `The video sensor "${SENSOR_UUID}", which the camera records, gives every tier the use `
+        + '\'view\', but the camera records at least one: give a tier the use \'both\' or \'record\', or give the recording option as false.',
+      )))
+      assert.throws(() => new CameraController(usedAs(recordingUses([]))), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
+        'Every tier of every video sensor has the use \'view\', but a camera '
+        + 'that records records at least one: give a tier the use \'both\' or \'record\', or give the recording option as false.',
+      )))
+      assert.throws(() => new CameraController(twoHigh()), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
+        `The video sensor "${SENSOR_UUID}" records the tiers 1 and 2, which share the quality `
+        + 'CameraVideoQuality.HIGH, but a camera records no two tiers of one quality: give the use \'view\' to a tier it need not record, or drop one.',
+      )))
+      assert.throws(() => new CameraController(usedAs([
         ...FIRST_VIDEO_SENSOR.tiers,
         recordedAlone(),
-      ]))).toThrow(new TypeError(`The video sensor "${SENSOR_UUID}" records the tiers 1 and 4, which share the quality CameraVideoQuality.HIGH, but a camera `
-        + 'records no two tiers of one quality: give the use \'view\' to a tier it need not record, or drop one.'))
-      expect(() => new CameraController(usedAs([
+      ])), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
+        `The video sensor "${SENSOR_UUID}" records the tiers 1 and 4, which share the quality CameraVideoQuality.HIGH, but a camera `
+        + 'records no two tiers of one quality: give the use \'view\' to a tier it need not record, or drop one.',
+      )))
+      assert.doesNotThrow(() => new CameraController(usedAs([
         ...recordingUses([2, 3]),
         recordedAlone(),
-      ]))).not.toThrow()
+      ])))
     })
 
     it('throws the first refusal of the block in its order: each tier\'s own in the sensor\'s order, its use among them, then its sensor\'s, then the '
@@ -3271,22 +3326,22 @@ describe('CameraController', () => {
       ]
 
       for (const [step, refusal] of steps) {
-        expect(step).toThrow(refusal)
+        assert.throws(step, (thrown: unknown) => isDeepStrictEqual(thrown, refusal))
       }
 
-      expect(construct({ prebuffer: true }, {
+      assert.doesNotThrow(construct({ prebuffer: true }, {
         first: [
           ...recordingUses([2, 3]),
           recordedAlone(),
         ],
-      })).not.toThrow()
+      }))
     })
 
     it('hands the snapshot function no keyframe of an on-demand camera before any open, and the keyframe of its recording\'s stream while it runs',
       async () => {
         const { delegate, options } = bufferCamera({ prebuffer: false })
         const made = camera(options)
-        const snapshot = vi.mocked(options.cameraCapabilities.snapshot)
+        const snapshot = options.cameraCapabilities.snapshot as Mock<typeof options.cameraCapabilities.snapshot>
 
         made.constructServices()
         made.configureServices()
@@ -3310,7 +3365,7 @@ describe('CameraController', () => {
         }))
         await made.handleSnapshotRequest(360, 640, 'Camera')
 
-        expect(snapshot.mock.calls.map(([request]) => request.keyframe !== undefined)).toEqual([false, true])
+        assert.deepEqual(callArguments(snapshot).map(([request]) => request.keyframe !== undefined), [false, true])
       })
 
     it('reaches nothing a configure advertises, holds or calls from a change to the plugin\'s entries after construction', async () => {
@@ -3349,10 +3404,10 @@ describe('CameraController', () => {
       built.handleFactoryReset()
       await settle()
 
-      expect(second).toEqual(first)
-      expect(delegate.tierDemandStarted).not.toHaveBeenCalled()
-      expect(zones).toHaveBeenCalled()
-      expect(later).not.toHaveBeenCalled()
+      assert.deepEqual(second, first)
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 0)
+      assert.ok(zones.mock.callCount() > 0)
+      assert.equal(later.mock.callCount(), 0)
     })
 
     it('raises its hold once published on a restored camera recording is allowed on, and raises and releases it with each move of recording allowed, a '
@@ -3366,7 +3421,7 @@ describe('CameraController', () => {
       const restored = camera(options)
       const active = (): Characteristic => restored.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
       const calls = (): number[] => [
-        delegate.tierDemandStarted.mock.calls.length,
+        delegate.tierDemandStarted.mock.callCount(),
         endsOf(delegate),
       ]
 
@@ -3375,27 +3430,27 @@ describe('CameraController', () => {
       handPublishedContext(restored)
       await settle()
 
-      expect(calls()).toEqual([1, 0])
-      expect([streamsOf(delegate)[0].tier.sensorUUID, streamsOf(delegate)[0].tier.id]).toEqual([SENSOR_UUID, 1])
+      assert.deepEqual(calls(), [1, 0])
+      assert.deepEqual([streamsOf(delegate)[0].tier.sensorUUID, streamsOf(delegate)[0].tier.id], [SENSOR_UUID, 1])
 
       active().updateValue(Characteristic.Active.INACTIVE)
       await settle()
 
-      expect(calls()).toEqual([1, 1])
+      assert.deepEqual(calls(), [1, 1])
 
       active().updateValue(Characteristic.Active.ACTIVE)
       await settle()
       restored.handleFactoryReset()
       await settle()
 
-      expect(calls()).toEqual([2, 2])
+      assert.deepEqual(calls(), [2, 2])
 
       active().updateValue(Characteristic.Active.ACTIVE)
       await settle()
       restored.handleControllerRemoved()
       await settle()
 
-      expect(calls()).toEqual([3, 3])
+      assert.deepEqual(calls(), [3, 3])
     })
 
     it('keeps its services and its state and gains each sensor\'s webrtc service, raising its configuration number once, when it moves from its '
@@ -3414,12 +3469,15 @@ describe('CameraController', () => {
 
       // A camera with the block answers views from away, which is why the restore adds each sensor's WebRTC stream service after every service the accessory
       // held, with that service's streaming enabled in the camera's state, and the configuration number rises once for them.
-      expect(restored._accessoryInfo!.getConfigVersion()).toBe(SAVED_RECORD.configVersion + 1)
-      expect(shapeOf(restored).slice(0, shape.length)).toEqual(shape)
-      expect(restored.services.slice(shape.length).map(({ subtype, UUID }) => [UUID, subtype]))
-        .toEqual(sensorUUIDs.map(sensorUUID => [Service.CameraWebRTCStreamManagement.UUID, sensorUUID]))
-      expect(buffered.serialize()).toEqual({
+      assert.equal(restored._accessoryInfo!.getConfigVersion(), SAVED_RECORD.configVersion + 1)
+      assert.deepEqual(shapeOf(restored).slice(0, shape.length), shape)
+      assert.deepEqual(
+        restored.services.slice(shape.length).map(({ subtype, UUID }) => [UUID, subtype]),
+        sensorUUIDs.map(sensorUUID => [Service.CameraWebRTCStreamManagement.UUID, sensorUUID]),
+      )
+      assert.deepEqual(buffered.serialize(), {
         ...SAVED_STATE,
+        recordingManagement: undefined,
         webRTCStreamManagements: Object.fromEntries(sensorUUIDs.map(sensorUUID => [
           sensorUUID,
           { streamingEnabled: true },
@@ -3442,7 +3500,7 @@ describe('CameraController', () => {
 
       recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
 
-      const stream = delegate.tierDemandStarted.mock.calls[0][0]
+      const stream = delegate.tierDemandStarted.mock.calls[0].arguments[0]
 
       stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
 
@@ -3457,7 +3515,7 @@ describe('CameraController', () => {
 
       // @ts-expect-error: private access
       const feed: ServedRecordings = buffered.servedRecordings
-      const begin = vi.spyOn(feed, 'begin')
+      const begin = mock.method(feed, 'begin')
       const client = await DataStreamClient.connect(dataStreamManagement)
 
       client.request(Protocols.DATA_SEND, Topics.OPEN, {
@@ -3468,14 +3526,14 @@ describe('CameraController', () => {
       })
       await settle()
 
-      const recording = begin.mock.results[0].value as ServedRecording
+      const recording = begin.mock.calls[0].result as ServedRecording
       const sent = client.events(Protocols.DATA_SEND, Topics.DATA).map(({ packets: [{ data }] }) => data as Buffer)
       const fragment = recording.fragment(0)!
 
       // The camera's default prebuffer of 5 seconds opens the recording at the keyframe of 3 seconds: one segment of 4 seconds stands whole at the open.
-      expect(recording.run?.initialization).toEqual(sent[0])
-      expect([sent.length, recording.length, fragment.timescaleDuration]).toEqual([2, 1, 120n * 3000n])
-      expect(feed.fragmentAt(fragment.place, 'start')).toEqual({ fragment, recording })
+      assert.deepEqual(recording.run?.initialization, sent[0])
+      assert.deepEqual([sent.length, recording.length, fragment.timescaleDuration], [2, 1, 120n * 3000n])
+      assert.deepEqual(feed.fragmentAt(fragment.place, 'start'), { fragment, recording })
     })
 
     describe('its service, while its accessory is published', () => {
@@ -3567,11 +3625,11 @@ describe('CameraController', () => {
           restored.configureController(zonedCamera(records))
           await settle()
 
-          expect(moves).toEqual([])
-          expect([
+          assert.deepEqual(moves, [])
+          assert.deepEqual([
             ...statusActiveOf(sensors),
             zones.getCharacteristic(Characteristic.CameraZones).value,
-          ]).toEqual([false, false, DRAWN])
+          ], [false, false, DRAWN])
         })
       }
 
@@ -3600,8 +3658,8 @@ describe('CameraController', () => {
 
         const defaults = encodeCameraZones({ zoneData: [], zoneDataVersion: 2 })
 
-        expect(moves).toEqual([defaults])
-        expect(zones.value).toBe(defaults)
+        assert.deepEqual(moves, [defaults])
+        assert.equal(zones.value, defaults)
       })
 
       it('writes a plugin\'s own sensor\'s Status Active at the camera\'s first context and none at its configure', () => {
@@ -3619,7 +3677,7 @@ describe('CameraController', () => {
 
         handPublishedContext(made)
 
-        expect([configured, own.getCharacteristic(Characteristic.StatusActive).value]).toEqual([false, true])
+        assert.deepEqual([configured, own.getCharacteristic(Characteristic.StatusActive).value], [false, true])
       })
 
       it('raises no kept tier and no recorded tier while its accessory is not published, recording and streaming on, leaving each multi-tier status active '
@@ -3651,14 +3709,14 @@ describe('CameraController', () => {
         await publish(accessory)
         await settle()
 
-        expect(unpublished).toEqual([
+        assert.deepEqual(unpublished, [
           0,
           [true, true],
         ])
-        expect([
+        assert.deepEqual([
           streamsOf(delegate).map(({ tier }) => [tier.sensorUUID, tier.id]),
           statusActiveOf(multiTierOf(accessory)),
-        ]).toEqual([
+        ], [
           [
             [SENSOR_UUID, 2],
             [SENSOR_UUID, 1],
@@ -3712,11 +3770,11 @@ describe('CameraController', () => {
           restored.configureController(camera(bufferCamera().options))
           await settle()
 
-          expect([
+          assert.deepEqual([
             held,
             moves,
             statusActiveOf(services),
-          ]).toEqual([
+          ], [
             cached,
             moved,
             [true, true],
@@ -3757,11 +3815,11 @@ describe('CameraController', () => {
         cameraActive(restored).setValue(true)
         await settle()
 
-        expect([
+        assert.deepEqual([
           cached,
           stored,
           moves,
-        ]).toEqual([
+        ], [
           [true, true],
           [false, false],
           [true, true],
@@ -3816,13 +3874,13 @@ describe('CameraController', () => {
         made.updateSourceState('available')
         await settle()
 
-        expect([
+        assert.deepEqual([
           away,
           [
             starts(),
             statusActiveOf(multiTierOf(accessory)),
           ],
-        ]).toEqual([
+        ], [
           [
             [],
             [true, true],
@@ -3854,10 +3912,10 @@ describe('CameraController', () => {
         made.updateSourceState('available')
         await settle()
 
-        expect([
+        assert.deepEqual([
           held,
           starts().slice(held.length),
-        ]).toEqual([
+        ], [
           [2],
           [2],
         ])
@@ -3877,10 +3935,10 @@ describe('CameraController', () => {
         made.updateSourceState('recovering')
         await settle()
 
-        expect([
+        assert.deepEqual([
           starts().slice(away),
           statusActiveOf(multiTierOf(accessory)),
-        ]).toEqual([
+        ], [
           [2, 1],
           [true, true],
         ])
@@ -3893,28 +3951,31 @@ describe('CameraController', () => {
         recordingOn(made)
         await publish(accessory)
 
-        const recovering = vi.spyOn(TierKeeper.prototype, 'sourceRecovering')
-        const tablesRecovering = vi.spyOn(TierTable.prototype, 'sourceRecovering')
         // @ts-expect-error: private access
         const { every }: { every: readonly TierKeeper[] } = made.keepers
         // @ts-expect-error: private access
         const tables: TierTable[] = Array.from(made.tierTables.values())
+        const { sourceRecovering: tellKeeper } = TierKeeper.prototype
+        const { sourceRecovering: tellTable } = TierTable.prototype
+        const told: string[] = []
 
+        // Each keeper and each table is listed by its place as its call begins.
+        mock.method(TierKeeper.prototype, 'sourceRecovering', function (this: TierKeeper): void {
+          told.push(`keeper ${every.indexOf(this)}`)
+          tellKeeper.call(this)
+        })
+        mock.method(TierTable.prototype, 'sourceRecovering', function (this: TierTable): void {
+          told.push(`table ${tables.indexOf(this)}`)
+          tellTable.call(this)
+        })
         made.updateSourceState('recovering')
 
         // Every keeper is told before any table, which keeps each keeper's gap ahead of its demand's end.
-        expect([
-          recovering.mock.contexts.length,
-          every.map(keeper => recovering.mock.contexts.includes(keeper)),
-          tablesRecovering.mock.contexts.length,
-          tables.map(table => tablesRecovering.mock.contexts.includes(table)),
-          Math.max(...recovering.mock.invocationCallOrder) < Math.min(...tablesRecovering.mock.invocationCallOrder),
-        ]).toEqual([
-          2,
-          [true, true],
-          2,
-          [true, true],
-          true,
+        assert.deepEqual(told, [
+          'keeper 0',
+          'keeper 1',
+          'table 0',
+          'table 1',
         ])
       })
 
@@ -3939,10 +4000,10 @@ describe('CameraController', () => {
 
         legacy.updateSourceState('available')
 
-        expect([
+        assert.deepEqual([
           away,
           await reading(),
-        ]).toEqual([
+        ], [
           before,
           before,
         ])
@@ -3954,8 +4015,8 @@ describe('CameraController', () => {
           // @ts-expect-error The types refuse a value that is none of the source's states.
           const statement = (): void => made.updateSourceState('gone')
 
-          expect(statement).toThrow(TypeError)
-          expect(statement).toThrow('The source state gone is none of \'available\', \'recovering\' and \'away\'.')
+          assert.throws(statement, TypeError)
+          assert.throws(statement, (error: Error) => error.message.includes('The source state gone is none of \'available\', \'recovering\' and \'away\'.'))
         }
       })
 
@@ -3987,13 +4048,13 @@ describe('CameraController', () => {
 
         made.updateSourceState('available')
 
-        expect([
+        assert.deepEqual([
           held,
           away,
           statusActiveOf(multiTierOf(accessory)),
           written,
           sensors.map(sensor => sensor.getCharacteristic(Characteristic.StatusActive).value),
-        ]).toEqual([
+        ], [
           [
             sensors,
             [true, true],
@@ -4019,15 +4080,14 @@ describe('CameraController', () => {
           },
         })
         const accessory = new Accessory('Camera', ACCESSORY_UUID)
-        const start = delegate.tierDemandStarted.getMockImplementation()!
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const { problems: alerts } = problemsOf(ACCESSORY_UUID)
         const starts = (): number[] => streamsOf(delegate).map(({ tier }) => tier.id)
 
         // The plugin's first start finds its source unreachable and states it away before it answers.
-        delegate.tierDemandStarted.mockImplementationOnce(async (stream, signal) => {
+        delegate.tierDemandStarted.mock.mockImplementationOnce(async (stream, signal) => {
           made.updateSourceState('away')
-          await start(stream, signal)
+          unscriptedStart(delegate, stream, signal)
         })
         accessory.configureController(made)
         await publish(accessory)
@@ -4037,24 +4097,24 @@ describe('CameraController', () => {
           starts(),
           endsOf(delegate, 2),
           alerts,
-          warn.mock.calls,
           statusActiveOf(multiTierOf(accessory)),
         ]
 
         made.updateSourceState('available')
         await settle()
 
-        expect([
+        assert.deepEqual([
           away,
+          callArguments(warn),
           starts().slice(1),
-        ]).toEqual([
+        ], [
           [
             [2],
             1,
             [],
-            [],
             [true, true],
           ],
+          [],
           [2, 3],
         ])
       })
@@ -4137,10 +4197,10 @@ describe('CameraController', () => {
 
         await settle()
 
-        expect([
+        assert.deepEqual([
           starts(),
           ends(),
-        ]).toEqual([
+        ], [
           [
             ['first', 2],
             ['second', 3],
@@ -4151,10 +4211,10 @@ describe('CameraController', () => {
         streaming(false)
         await settle()
 
-        expect([
+        assert.deepEqual([
           starts().length,
           ends(),
-        ]).toEqual([
+        ], [
           2,
           [
             ['first', 2],
@@ -4165,10 +4225,10 @@ describe('CameraController', () => {
         streaming(true)
         await settle()
 
-        expect([
+        assert.deepEqual([
           starts().slice(2),
           ends().length,
-        ]).toEqual([
+        ], [
           [
             ['first', 2],
             ['second', 3],
@@ -4211,11 +4271,11 @@ describe('CameraController', () => {
         legacy.constructServices()
         legacy.configureServices()
 
-        expect(tail(kept.latestKeyframe()!.movie, first)).toEqual(first)
-        expect(tail(kept.latestKeyframe(SECOND_VIDEO_SENSOR.uuid.toUpperCase())!.movie, second)).toEqual(second)
-        expect(kept.latestKeyframe('C0000003-0000-4000-8000-000000000003')).toBeUndefined()
-        expect(camera(bufferCamera().options).latestKeyframe()).toBeUndefined()
-        expect(legacy.latestKeyframe()).toBeUndefined()
+        assert.deepEqual(tail(kept.latestKeyframe()!.movie, first), first)
+        assert.deepEqual(tail(kept.latestKeyframe(SECOND_VIDEO_SENSOR.uuid.toUpperCase())!.movie, second), second)
+        assert.equal(kept.latestKeyframe('C0000003-0000-4000-8000-000000000003'), undefined)
+        assert.equal(camera(bufferCamera().options).latestKeyframe(), undefined)
+        assert.equal(legacy.latestKeyframe(), undefined)
       })
 
       it('raises none of the tiers marked keepRunning at a configure while streaming is not allowed, and each once streaming is allowed', async () => {
@@ -4226,10 +4286,10 @@ describe('CameraController', () => {
 
         await settle()
 
-        expect([
+        assert.deepEqual([
           starts(),
           ends(),
-        ]).toEqual([
+        ], [
           [],
           [],
         ])
@@ -4237,10 +4297,10 @@ describe('CameraController', () => {
         streaming(true)
         await settle()
 
-        expect([
+        assert.deepEqual([
           starts(),
           ends(),
-        ]).toEqual([
+        ], [
           [
             ['first', 2],
             ['second', 3],
@@ -4251,7 +4311,7 @@ describe('CameraController', () => {
 
       it('takes one keeper for the recorded tier marked keepRunning too: one demand, one join and one set of alerts, its buffer spanning the prebuffer '
         + 'while recording is allowed and nothing while streaming alone holds it', async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const { alerts, delegate, ends, recording, span, starts } = keeping([
           [1],
         ])
@@ -4260,7 +4320,7 @@ describe('CameraController', () => {
           readings.push([
             starts().length,
             ends().length,
-            delegate.tierDemandStarted.mock.calls[0][0].statistics().consumers,
+            delegate.tierDemandStarted.mock.calls[0].arguments[0].statistics().consumers,
             span(1),
           ])
         }
@@ -4276,9 +4336,9 @@ describe('CameraController', () => {
         recording(true)
         await settle()
         read()
-        delegate.tierDemandStarted.mock.calls[0][0].fail('The camera went away.')
+        delegate.tierDemandStarted.mock.calls[0].arguments[0].fail('The camera went away.')
 
-        expect(readings).toEqual([
+        assert.deepEqual(readings, [
           [1, 0, 1, 0],
           [1, 0, 1, 5000],
           [1, 0, 1, 0],
@@ -4286,10 +4346,10 @@ describe('CameraController', () => {
         ])
         // The stream's failure is the tier table's problem and the keeper's one tier-failed follows it, each on the camera's channel: the console hears
         // neither.
-        expect([
+        assert.deepEqual([
           alerts.map(({ kind, tierId }: Partial<Record<string, unknown>>) => [kind, tierId]),
-          warn.mock.calls.length,
-        ]).toEqual([
+          warn.mock.callCount(),
+        ], [
           [
             ['stream-failed', 1],
             ['tier-failed', 1],
@@ -4308,7 +4368,7 @@ describe('CameraController', () => {
         recording(true)
         await settle()
 
-        expect(starts()).toEqual([
+        assert.deepEqual(starts(), [
           ['first', 2],
           ['second', 3],
           ['first', 1],
@@ -4319,10 +4379,10 @@ describe('CameraController', () => {
         kept.handleFactoryReset()
         await settle()
 
-        expect([
+        assert.deepEqual([
           starts().slice(3),
           ends(),
-        ]).toEqual([
+        ], [
           [
             ['first', 2],
             ['second', 3],
@@ -4340,10 +4400,10 @@ describe('CameraController', () => {
         kept.handleFactoryReset()
         await settle()
 
-        expect([
+        assert.deepEqual([
           starts().slice(5),
           ends().length,
-        ]).toEqual([
+        ], [
           [
             ['first', 2],
             ['second', 3],
@@ -4354,11 +4414,11 @@ describe('CameraController', () => {
         kept.handleControllerRemoved()
         await settle()
 
-        expect([
+        assert.deepEqual([
           starts().length,
           ends().length,
           alerts.filter(({ kind }) => kind === 'tier-failed'),
-        ]).toEqual([7, 7, []])
+        ], [7, 7, []])
       })
 
       it('calls both cleanups registered on a tier only its keeper holds before that tier\'s next tierDemandStarted, at a factory reset that ends the tier '
@@ -4372,24 +4432,26 @@ describe('CameraController', () => {
         // The start registered its disposable, and a second cleanup is registered on its stream once it has started, as at a reconnect. The release
         // calls the newer cleanup and then the older.
         const [stream] = streamsOf(delegate)
-        const newer = vi.fn<() => void>()
 
-        stream.defer(newer)
+        stream.defer(() => {
+          delegate.calls.push({ name: 'newer cleanup', stream })
+        })
         kept.handleFactoryReset()
 
-        const [, nextStart] = delegate.tierDemandStarted.mock.invocationCallOrder
-
-        expect([
+        assert.deepEqual([
           starts(),
-          newer.mock.invocationCallOrder[0] < nextStart,
-          delegate.disposals.get(stream)!.mock.invocationCallOrder[0] < nextStart,
-        ]).toEqual([
+          delegate.calls.map(({ name }) => name),
+        ], [
           [
             ['first', 2],
             ['first', 2],
           ],
-          true,
-          true,
+          [
+            'start',
+            'newer cleanup',
+            'end',
+            'start',
+          ],
         ])
       })
 
@@ -4402,19 +4464,29 @@ describe('CameraController', () => {
         await settle()
 
         const held = starts().length
-        const release = vi.spyOn(TierKeeper.prototype, 'release')
-        const withdraw = vi.spyOn(TierTable.prototype, 'withdraw')
+        const { release } = TierKeeper.prototype
+        const { withdraw } = TierTable.prototype
+        const calls: string[] = []
 
+        // Each release is listed by its reason, and each withdrawal, as its call begins.
+        mock.method(TierKeeper.prototype, 'release', function (this: TierKeeper, ...handed: Parameters<TierKeeper['release']>): void {
+          calls.push(`release ${handed[0]}`)
+          release.apply(this, handed)
+        })
+        mock.method(TierTable.prototype, 'withdraw', function (this: TierTable, ...handed: Parameters<TierTable['withdraw']>): void {
+          calls.push('withdraw')
+          withdraw.apply(this, handed)
+        })
         kept.handleFactoryReset()
 
-        const firstWithdrawal = Math.min(...withdraw.mock.invocationCallOrder)
-
-        expect([held, ends().length, withdraw.mock.calls.length]).toEqual([2, 2, 2])
-        expect(release.mock.calls.map(([reason], index) => [reason, release.mock.invocationCallOrder[index] < firstWithdrawal])).toEqual([
-          ['recording', true],
-          ['keepRunning', true],
-          ['keepRunning', true],
-          ['keepRunning', true],
+        assert.deepEqual([held, ends().length], [2, 2])
+        assert.deepEqual(calls, [
+          'release recording',
+          'release keepRunning',
+          'release keepRunning',
+          'release keepRunning',
+          'withdraw',
+          'withdraw',
         ])
       })
 
@@ -4434,7 +4506,7 @@ describe('CameraController', () => {
         afterRow(() => {
           fakeTime.uninstall()
         })
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        mock.method(console, 'warn', () => undefined)
 
         const { delegate, options } = bufferCamera(recording)
         const [recordedSensor] = options.cameraCapabilities.videoSensors
@@ -4474,7 +4546,7 @@ describe('CameraController', () => {
         held.camera.handleFactoryReset()
         await fakeTime.advanceAsync(0)
 
-        expect(held.reasons()).toEqual(['keepRunning', 'keepRunning', 'keepRunning'])
+        assert.deepEqual(held.reasons(), ['keepRunning', 'keepRunning', 'keepRunning'])
       })
 
       it('states keepRunning for a buffered camera\'s recorded tier left unmarked at the start allowing recording makes and at its join after a failure',
@@ -4487,7 +4559,7 @@ describe('CameraController', () => {
           held.stream().fail('The camera went away.')
           await fakeTime.advanceAsync(1000)
 
-          expect(held.reasons()).toEqual(['keepRunning', 'keepRunning'])
+          assert.deepEqual(held.reasons(), ['keepRunning', 'keepRunning'])
         })
     })
 
@@ -4501,7 +4573,7 @@ describe('CameraController', () => {
       })
 
       const lines = captureDebug('HAP-NodeJS:Camera:Tier')
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, options } = bufferCamera({ prebuffer: 1000 })
       const [recordedSensor] = options.cameraCapabilities.videoSensors
 
@@ -4544,13 +4616,13 @@ describe('CameraController', () => {
       frames(served, 45, 90, { octets: 50000 })
       await fakeTime.advanceAsync(1500)
 
-      expect([
+      assert.deepEqual([
         admission.admitted,
         packets.length > 0,
         problems.filter(({ kind }) => kind === 'stream-fault'),
-        warn.mock.calls,
+        callArguments(warn),
         lines.filter(line => line.includes('past twice the peak')),
-      ]).toEqual([true, true, [], [], []])
+      ], [true, true, [], [], []])
     })
 
     it('warns once of a stream past twice its tier\'s peak for a camera given strict, writing no debug line', async () => {
@@ -4562,7 +4634,7 @@ describe('CameraController', () => {
       })
 
       const lines = captureDebug('HAP-NodeJS:Camera:Tier')
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { options, stream } = bufferCamera()
       const strict = camera({
         ...options,
@@ -4602,10 +4674,10 @@ describe('CameraController', () => {
       opening.release()
       live.release()
 
-      expect([
-        warn.mock.calls,
+      assert.deepEqual([
+        callArguments(warn),
         lines,
-      ]).toEqual([
+      ], [
         [
           [`The stream of the video tier 1 of the video sensor "${SENSOR_UUID}" runs at 5000 kbps over the stretch a view opens on, read over a second at least, `
             + 'past twice the peak of 1800 kbps its tier advertises.'],
@@ -4615,6 +4687,12 @@ describe('CameraController', () => {
     })
 
     describe('the tiers it records', () => {
+      // The warnings and failures of the cameras a row makes stay off the console.
+      beforeEach(() => {
+        mock.method(console, 'error', () => undefined)
+        mock.method(console, 'warn', () => undefined)
+      })
+
       interface Recording {
         readonly alerts: CameraProblem[]
         readonly client: DataStreamClient
@@ -4666,9 +4744,6 @@ describe('CameraController', () => {
         streaming?: boolean
         tiers?: readonly CameraVideoTier[]
       } = {}): Promise<Recording> {
-        vi.spyOn(console, 'error').mockImplementation(() => undefined)
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-
         const { delegate, options } = bufferCamera(recording)
         const [recordedSensor] = options.cameraCapabilities.videoSensors
 
@@ -4679,15 +4754,14 @@ describe('CameraController', () => {
         const ends: CameraRecordingEnd[] = []
         const map = made.constructServices()
         const operatingMode = map['cameraCapabilities:globalOperatingMode']!
-        const start = delegate.tierDemandStarted.getMockImplementation()!
 
         if (inside !== undefined) {
-          delegate.tierDemandStarted.mockImplementation(async (stream, signal) => {
+          delegate.tierDemandStarted.mock.mockImplementation(async (stream, signal) => {
             if (stream.tier.id === inside.tierId) {
               inside.act(made)
             }
 
-            await start(stream, signal)
+            unscriptedStart(delegate, stream, signal)
           })
         }
 
@@ -4740,12 +4814,12 @@ describe('CameraController', () => {
           tiers: recordingUses([1, 3]),
         })
 
-        expect([
+        assert.deepEqual([
           held,
           spans,
           [1, 2, 3].map(tierId => endsOf(delegate, tierId)),
           startsOf(named.delegate),
-        ]).toEqual([
+        ], [
           [
             [1, 'keepRunning', 'both'],
             [2, 'keepRunning', 'both'],
@@ -4772,7 +4846,7 @@ describe('CameraController', () => {
         allow(true)
         await settle()
 
-        expect(startsOf(delegate).map(([tierId]) => tierId)).toEqual([1, 2])
+        assert.deepEqual(startsOf(delegate).map(([tierId]) => tierId), [1, 2])
       })
 
       it('holds a tier marked keepRunning that it does not record for streaming alone, its start reading keepRunning and the use \'view\' and its buffer '
@@ -4787,14 +4861,14 @@ describe('CameraController', () => {
         streaming(true)
         await settle()
 
-        expect([
+        assert.deepEqual([
           recorded,
           startsOf(delegate),
           [
             spanOf(made, 1),
             spanOf(made, 3),
           ],
-        ]).toEqual([
+        ], [
           [
             [1, 'keepRunning', 'both'],
           ],
@@ -4835,12 +4909,12 @@ describe('CameraController', () => {
         hubOpen(named.client, 1)
         await settle()
 
-        expect([
+        assert.deepEqual([
           declined,
           admitted,
           [1, 2, 3].map(tierId => endsOf(delegate, tierId)),
           startsOf(named.delegate),
-        ]).toEqual([
+        ], [
           [],
           [
             [1, 'recording', 'both'],
@@ -4868,7 +4942,7 @@ describe('CameraController', () => {
         hubOpen(client, 1)
         await settle()
 
-        expect(startsOf(delegate).map(([tierId]) => tierId)).toEqual([1, 2])
+        assert.deepEqual(startsOf(delegate).map(([tierId]) => tierId), [1, 2])
       })
 
       it('admits a buffered open on the served tier\'s ready buffer alone, every other tier it records empty, raising no recording-declined', async () => {
@@ -4876,10 +4950,10 @@ describe('CameraController', () => {
 
         begin(streamsOf(delegate, 1)[0])
 
-        expect([
+        assert.deepEqual([
           recorder.admit(1).admitted,
           alerts.filter(({ kind }) => kind === 'recording-declined'),
-        ]).toEqual([true, []])
+        ], [true, []])
       })
 
       it('leaves an open on demand waiting on the served tier alone, the pictures of every other tier it records opening nothing, until its failsafe ends '
@@ -4907,11 +4981,11 @@ describe('CameraController', () => {
         await fakeTime.advanceAsync(1)
         await settle()
 
-        expect([
+        assert.deepEqual([
           waiting,
           client.events(Protocols.DATA_SEND, Topics.DATA).length,
           ends.map(({ outcome, segments, tierIds }) => [outcome, segments, tierIds]),
-        ]).toEqual([
+        ], [
           0,
           0,
           [
@@ -4957,12 +5031,12 @@ describe('CameraController', () => {
         // @ts-expect-error: private access
         const open: unknown = recorder.recording
 
-        expect([
+        assert.deepEqual([
           ends,
           open !== undefined,
           packets.length > 1,
           packets.some(({ isLast }) => isLast),
-        ]).toEqual([[], true, true, false])
+        ], [[], true, true, false])
       })
 
       it('names the served tier on a declined open\'s and a TIMEOUT close\'s problem and the recorded tiers on a shouldRecord throw\'s', async () => {
@@ -4983,8 +5057,8 @@ describe('CameraController', () => {
         client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.TIMEOUT, streamId: 2 })
         await settle()
 
-        expect(alerts.filter(({ kind }) => ['plugin-failure', 'recording-declined', 'recording-timed-out'].includes(kind))
-          .map(({ kind, tierId, tierIds }: Partial<Record<string, unknown>>) => [kind, tierId, tierIds])).toEqual([
+        assert.deepEqual(alerts.filter(({ kind }) => ['plugin-failure', 'recording-declined', 'recording-timed-out'].includes(kind))
+          .map(({ kind, tierId, tierIds }: Partial<Record<string, unknown>>) => [kind, tierId, tierIds]), [
           ['recording-declined', 2, undefined],
           [
             'plugin-failure',
@@ -5004,11 +5078,9 @@ describe('CameraController', () => {
 
       // Each start the delegate hears from here on, as its tier and its reason, written to the moments given in the order the starts run.
       function heardStarts(delegate: ScriptedTierDelegate, moments: string[]): void {
-        const start = delegate.tierDemandStarted.getMockImplementation()!
-
-        delegate.tierDemandStarted.mockImplementation(async (stream, signal) => {
+        delegate.tierDemandStarted.mock.mockImplementation(async (stream, signal) => {
           moments.push(`start ${stream.tier.id} ${stream.reason}`)
-          await start(stream, signal)
+          unscriptedStart(delegate, stream, signal)
         })
       }
 
@@ -5046,13 +5118,13 @@ describe('CameraController', () => {
         removed.made.handleControllerRemoved()
         await settle()
 
-        expect([
+        assert.deepEqual([
           startsOf(configured.delegate),
           before,
           startsOf(turnedOn.delegate),
           ended.map(({ delegate }) => [1, 2, 3].map(tierId => endsOf(delegate, tierId))),
           atOff,
-        ]).toEqual([
+        ], [
           [
             [1, 'keepRunning', 'both'],
           ],
@@ -5078,10 +5150,10 @@ describe('CameraController', () => {
         hubOpen(client, 1)
         await settle()
 
-        expect([
+        assert.deepEqual([
           alerts.filter(({ kind }) => kind === 'recording-declined').map(({ tierId }: Partial<Record<string, unknown>>) => tierId),
           startsOf(delegate),
-        ]).toEqual([
+        ], [
           [1],
           [
             [1, 'keepRunning', 'both'],
@@ -5110,7 +5182,7 @@ describe('CameraController', () => {
         hubOpen(client, 2)
         await settle()
 
-        expect(moments).toEqual([
+        assert.deepEqual(moments, [
           'asked',
           'asked',
           'started 1 2 3',
@@ -5142,10 +5214,10 @@ describe('CameraController', () => {
         hubOpen(listened.client, 1)
         await settle()
 
-        expect([
+        assert.deepEqual([
           startsOf(inside.delegate).map(([tierId]) => tierId),
           startsOf(listened.delegate).map(([tierId]) => tierId),
-        ]).toEqual([
+        ], [
           [1, 2],
           [1],
         ])
@@ -5176,11 +5248,11 @@ describe('CameraController', () => {
         made.updateMotionDetected(false)
         await settle()
 
-        expect([
+        assert.deepEqual([
           afterEnd,
           whileRaised,
           ends(),
-        ]).toEqual([
+        ], [
           [0, 1, 1],
           [0, 1, 1],
           [0, 2, 2],
@@ -5214,10 +5286,10 @@ describe('CameraController', () => {
           await fakeTime.advanceAsync(1000)
         }
 
-        expect([
+        assert.deepEqual([
           held,
           ends,
-        ]).toEqual([
+        ], [
           [0, 0, 0],
           [],
         ])
@@ -5251,10 +5323,10 @@ describe('CameraController', () => {
         // @ts-expect-error: private access
         const open: unknown = recorder.recording
 
-        expect([
+        assert.deepEqual([
           ends,
           open !== undefined,
-        ]).toEqual([[], true])
+        ], [[], true])
       })
 
       it('states recording on each start of a tier it records on demand and keepRunning on its buffered tier\'s, each buffer spanning its own tier\'s '
@@ -5265,10 +5337,10 @@ describe('CameraController', () => {
         hubOpen(client, 1)
         await settle()
 
-        expect([
+        assert.deepEqual([
           startsOf(delegate),
           [1, 2, 3].map(tierId => spanOf(made, tierId)),
-        ]).toEqual([
+        ], [
           [
             [1, 'keepRunning', 'both'],
             [2, 'recording', 'both'],
@@ -5300,14 +5372,14 @@ describe('CameraController', () => {
         await fakeTime.advanceAsync(30000)
         await settle()
 
-        expect([
+        assert.deepEqual([
           configured,
           opened,
           alerts.filter(({ kind }) => kind === 'recording-declined'),
           ends.map(({ outcome, segments }) => [outcome, segments]),
           // @ts-expect-error: private access
           (made.cmafRecordingManagement as CMAFRecordingManagement).clipContext.recorded.get(SENSOR_UUID).targetDuration,
-        ]).toEqual([
+        ], [
           [],
           [
             [1, 'recording', 'both'],
@@ -5343,12 +5415,12 @@ describe('CameraController', () => {
         void admission.serve()
         await settle()
 
-        expect([
+        assert.deepEqual([
           held,
           admission.admitted,
           moments,
           spanOf(made, 4),
-        ]).toEqual([
+        ], [
           [
             [4, 'keepRunning', 'record'],
             [2, 'keepRunning', 'both'],
@@ -5391,7 +5463,7 @@ describe('CameraController', () => {
           ]
         })
         // Each configure's build of its keepers, a restore's among them.
-        const createKeepers = vi.spyOn(CameraController.prototype as unknown as { createKeepers: () => void }, 'createKeepers')
+        const createKeepers = mock.method(CameraController.prototype as unknown as { createKeepers: () => void }, 'createKeepers')
         const made = camera(kept)
         const saved = made.constructServices()
 
@@ -5419,14 +5491,14 @@ describe('CameraController', () => {
           ['second', 2],
         ]
 
-        expect([
+        assert.deepEqual([
           named(first),
           removed,
           named(again),
           again.some(keeper => first.includes(keeper)),
           named(keepersOf(restored)),
-          createKeepers.mock.calls.length,
-        ]).toEqual([held, [], held, false, held, 3])
+          createKeepers.mock.callCount(),
+        ], [held, [], held, false, held, 3])
       })
     })
 
@@ -5444,7 +5516,7 @@ describe('CameraController', () => {
 
       it('reports each problem on the channel of the accessory it is configured on through its publish, its unpublish and its destroy, prints its bare '
         + 'sentence before its configure and once removed, and reports on the channel of the accessory it is configured on next', async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const first = new Accessory('Camera', ACCESSORY_UUID)
         const second = new Accessory('Camera', uuid.generate('camera buffer recording, configured again'))
         const heard: string[] = []
@@ -5473,14 +5545,14 @@ describe('CameraController', () => {
         raise(reporterOf(made), 'second configure')
         await settle()
 
-        expect(heard).toEqual([
+        assert.deepEqual(heard, [
           'first true The synthetic value was refused at the configure.',
           'first true The synthetic value was refused at the publish.',
           'first true The synthetic value was refused at the unpublish.',
           'first true The synthetic value was refused at the destroy.',
           'second true The synthetic value was refused at the second configure.',
         ])
-        expect(warn.mock.calls.filter(([line]) => String(line).startsWith('The synthetic'))).toEqual([
+        assert.deepEqual(callArguments(warn).filter(([line]) => String(line).startsWith('The synthetic')), [
           ['The synthetic value was refused at the construction.'],
           ['The synthetic value was refused at the removal.'],
         ])
@@ -5502,7 +5574,7 @@ describe('CameraController', () => {
         second.configureController(made)
         raise(held, 'second configure')
 
-        expect(problems.map(({ accessoryUUID, sentence }) => [accessoryUUID, sentence])).toEqual([
+        assert.deepEqual(problems.map(({ accessoryUUID, sentence }) => [accessoryUUID, sentence]), [
           [first.UUID, 'The synthetic value was refused at the removal.'],
           [first.UUID, 'The synthetic value was refused at the second configure.'],
         ])
@@ -5555,7 +5627,7 @@ describe('CameraController', () => {
           ['no subscriber', false],
         ] as const) {
           it(`reports the problem of saved zones its restore refuses as its accessory hands it its first context, with ${who}`, async () => {
-            const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+            const warn = mock.method(console, 'warn', () => undefined)
             const heard = subscribing
               ? subscribed()
               : []
@@ -5570,15 +5642,15 @@ describe('CameraController', () => {
 
             // The camera's name, as its accessory's Accessory Information carries it once published.
             const name = accessory.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Name).value
-            const printed = warn.mock.calls.map(([line]) => String(line)).filter(line => line.includes(REFUSED_ZONES))
+            const printed = callArguments(warn).map(([line]) => String(line)).filter(line => line.includes(REFUSED_ZONES))
 
-            expect(heard.map(({ accessoryUUID, kind, level, sentence, ...fields }) => ({
+            assert.deepEqual(heard.map(({ accessoryUUID, kind, level, sentence, ...fields }) => ({
               accessoryUUID,
               fields,
               kind,
               level,
               refused: sentence.startsWith(REFUSED_ZONES),
-            }))).toEqual(subscribing
+            })), subscribing
               ? [
                   {
                     accessoryUUID: ACCESSORY_UUID,
@@ -5589,7 +5661,7 @@ describe('CameraController', () => {
                   },
                 ]
               : [])
-            expect(printed.map(line => line.startsWith(`[${String(name)}] ${REFUSED_ZONES}`))).toEqual(subscribing
+            assert.deepEqual(printed.map(line => line.startsWith(`[${String(name)}] ${REFUSED_ZONES}`)), subscribing
               ? []
               : [true])
           })
@@ -5598,8 +5670,11 @@ describe('CameraController', () => {
         it('reports the refusal of its saved zones and then the failure of its zones function at that restore, in that order', async () => {
           const heard = subscribed()
           const accessory = new Accessory('Camera', ACCESSORY_UUID)
-          const motionZones = motionZonesFunction().mockRejectedValue(new Error('The synthetic zones function failed.'))
+          const motionZones = motionZonesFunction()
 
+          motionZones.mock.mockImplementation(async () => {
+            throw new Error('The synthetic zones function failed.')
+          })
           storeRefusedZones()
           await publish(accessory)
           accessory.configureController(camera(twoSensorCameraOptions({
@@ -5607,11 +5682,11 @@ describe('CameraController', () => {
           })))
           await settle()
 
-          expect(motionZones.mock.calls.map(([, reason]) => reason)).toEqual(['restore'])
-          expect(heard.map(({ kind, sentence }) => ({
+          assert.deepEqual(callArguments(motionZones).map(([, reason]) => reason), ['restore'])
+          assert.deepEqual(heard.map(({ kind, sentence }) => ({
             kind,
             refused: sentence.startsWith(REFUSED_ZONES),
-          }))).toEqual([
+          })), [
             { kind: 'value-refused', refused: true },
             { kind: 'plugin-failure', refused: false },
           ])
@@ -5650,20 +5725,20 @@ describe('CameraController', () => {
 
           accessory.configureController(made)
 
-          const setting = (field === 'recordingActive')
+          const characteristic = (field === 'recordingActive')
             ? made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
             : accessory.getService(Service.CameraGlobalOperatingMode)!.getCharacteristic(Characteristic.HomeKitCameraActive)
 
-          setting.updateValue(before)
+          characteristic.updateValue(before)
 
           const events = captureDebugEvents('HAP-NodeJS:Camera:Controller')
 
           made.on(CameraControllerEvents.OPERATING_MODE_CHANGED, change => heard.push(change))
-          await setting.handleSetRequest(value, HUB)
+          await characteristic.handleSetRequest(value, HUB)
 
           const change = { field, reason: 'write', value: value === 1 }
 
-          expect(events.filter(({ kind }) => kind === 'operating-mode-change')).toEqual([
+          assert.deepEqual(events.filter(({ kind }) => kind === 'operating-mode-change'), [
             {
               ...change,
               accessoryUUID: ACCESSORY_UUID,
@@ -5671,7 +5746,7 @@ describe('CameraController', () => {
               sentence: `The camera's ${field} reads ${String(change.value)}, its reason write.`,
             },
           ])
-          expect(heard).toEqual([change])
+          assert.deepEqual(heard, [change])
         })
       }
 
@@ -5694,7 +5769,7 @@ describe('CameraController', () => {
           where: 'home',
         }
 
-        expect(events.filter(({ kind }) => kind === 'streaming-enabled-change')).toEqual([
+        assert.deepEqual(events.filter(({ kind }) => kind === 'streaming-enabled-change'), [
           {
             ...change,
             accessoryUUID: ACCESSORY_UUID,
@@ -5702,7 +5777,7 @@ describe('CameraController', () => {
             sentence: `Streaming Enabled for views at home of the video sensor ${SENSOR_UUID} reads false, its reason write.`,
           },
         ])
-        expect(heard).toEqual([change])
+        assert.deepEqual(heard, [change])
       })
 
       for (const { setting, own, place } of [
@@ -5763,30 +5838,30 @@ describe('CameraController', () => {
           const made = camera(bufferCamera().options)
           const accessory = new Accessory('Camera', ACCESSORY_UUID)
           const heard: unknown[] = []
-          const saves = vi.fn()
-          const handler = vi.fn()
+          const saves = mock.fn()
+          const handler = mock.fn()
 
           accessory.configureController(made)
           made.setupStateChangeDelegate(saves)
 
-          const setting = place(made, accessory)
-          const held = setting.value!
+          const characteristic = place(made, accessory)
+          const held = characteristic.value!
 
           // A plugin's own set handler on a setting the library sets none on runs at every write, the one that leaves the setting as it stands among them.
           if (own) {
-            setting.onSet(handler)
+            characteristic.onSet(handler)
           }
 
           const events = captureDebugEvents('HAP-NodeJS:Camera:Controller')
 
           made.on(CameraControllerEvents.OPERATING_MODE_CHANGED, change => heard.push(change))
           made.on(CameraControllerEvents.STREAMING_ENABLED_CHANGED, change => heard.push(change))
-          await setting.handleSetRequest(held, HUB)
+          await characteristic.handleSetRequest(held, HUB)
 
-          expect(events.filter(({ kind }) => ['operating-mode-change', 'streaming-enabled-change'].includes(kind))).toEqual([])
-          expect(heard).toEqual([])
-          expect(saves).not.toHaveBeenCalled()
-          expect(handler.mock.calls.map(([value]) => value)).toEqual(own
+          assert.deepEqual(events.filter(({ kind }) => ['operating-mode-change', 'streaming-enabled-change'].includes(kind)), [])
+          assert.deepEqual(heard, [])
+          assert.equal(saves.mock.callCount(), 0)
+          assert.deepEqual(callArguments(handler).map(([value]) => value), own
             ? [held]
             : [])
         })
@@ -5801,13 +5876,13 @@ describe('CameraController', () => {
         made.on(CameraControllerEvents.STREAMING_ENABLED_CHANGED, change => heard.push(change))
         made.handleFactoryReset()
 
-        expect(multiTierOf(accessory)[0].getCharacteristic(Characteristic.StreamingEnabled).value).toBe(true)
-        expect(heard).toContainEqual({
+        assert.equal(multiTierOf(accessory)[0].getCharacteristic(Characteristic.StreamingEnabled).value, true)
+        assert.ok(heard.some(item => isDeepStrictEqual(item, {
           reason: 'reset',
           sensorUUID: SENSOR_UUID,
           value: true,
           where: 'home',
-        })
+        })))
       })
     })
 
@@ -5843,7 +5918,7 @@ describe('CameraController', () => {
             accessory.getService(Service.CameraGlobalOperatingMode)!,
             made.recordingManagement!.operatingModeService,
           ].map(service => service.getCharacteristic(type))
-          const refuse = vi.fn((): void => {
+          const refuse = mock.fn((): void => {
             throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
           })
 
@@ -5857,22 +5932,22 @@ describe('CameraController', () => {
           made.on(CameraControllerEvents.OPERATING_MODE_CHANGED, change => heard.push(change))
 
           for (const place of places) {
-            await expect(place.handleSetRequest(written, HUB)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+            await assert.rejects(place.handleSetRequest(written, HUB), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
           }
 
-          expect(refuse).toHaveBeenCalledTimes(places.length)
-          expect(places.map(place => place.value)).toEqual(places.map(() => held))
-          expect(heard).toEqual([])
-          expect(events.filter(({ kind }) => kind === 'operating-mode-change')).toEqual([])
-          expect(made.serialize()).toEqual(saved)
+          assert.equal(refuse.mock.callCount(), places.length)
+          assert.deepEqual(places.map(place => place.value), places.map(() => held))
+          assert.deepEqual(heard, [])
+          assert.deepEqual(events.filter(({ kind }) => kind === 'operating-mode-change'), [])
+          assert.deepEqual(made.serialize(), saved)
 
           // A write the handler lets through is stored and told once, and the camera's copy to the other service calls no handler.
-          refuse.mockImplementation(() => {})
+          refuse.mock.mockImplementation(() => {})
           await places[0].handleSetRequest(written, HUB)
 
-          expect(refuse).toHaveBeenCalledTimes(places.length + 1)
-          expect(places.map(place => place.value)).toEqual(places.map(() => written))
-          expect(heard).toEqual([
+          assert.equal(refuse.mock.callCount(), places.length + 1)
+          assert.deepEqual(places.map(place => place.value), places.map(() => written))
+          assert.deepEqual(heard, [
             {
               field,
               reason: 'write',
@@ -5952,25 +6027,35 @@ describe('CameraController', () => {
           ],
         }))
 
-        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).resolves.toBe(MOCK_IMAGE)
+        assert.equal(await made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT), MOCK_IMAGE)
 
-        expect(snapshot).toHaveBeenCalledExactlyOnceWith({
-          height: 360,
-          keyframe: {
-            age: expect.any(Number),
-            height: 36,
-            movie: made.latestKeyframe()!.movie,
-            width: 64,
-          },
-          reason: ResourceRequestReason.EVENT,
-          sensorUUID: SENSOR_UUID,
-          width: 640,
-        }, expect.any(AbortSignal))
+        const [[request, signal]] = callArguments(snapshot)
+        const age = request.keyframe?.age
+
+        assert.deepEqual(callArguments(snapshot), [
+          [
+            {
+              height: 360,
+              keyframe: {
+                age,
+                height: 36,
+                movie: made.latestKeyframe()!.movie,
+                width: 64,
+              },
+              reason: ResourceRequestReason.EVENT,
+              sensorUUID: SENSOR_UUID,
+              width: 640,
+            },
+            signal,
+          ],
+        ])
+        assert.equal(typeof age, 'number')
+        assert.ok(signal instanceof AbortSignal)
 
         map['cameraCapabilities:globalOperatingMode']!.updateCharacteristic(Characteristic.StreamingEnabled, false)
 
         for (const reason of [undefined, ResourceRequestReason.PERIODIC, ResourceRequestReason.EVENT]) {
-          await expect(made.handleSnapshotRequest(360, 640, 'Front Door', reason)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+          await assert.rejects(made.handleSnapshotRequest(360, 640, 'Front Door', reason), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
         }
 
         map['cameraCapabilities:globalOperatingMode']!.updateCharacteristic(Characteristic.StreamingEnabled, true)
@@ -5978,10 +6063,10 @@ describe('CameraController', () => {
         made.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.PeriodicSnapshotsActive, false)
 
         for (const reason of [undefined, ResourceRequestReason.PERIODIC, ResourceRequestReason.EVENT]) {
-          await expect(made.handleSnapshotRequest(360, 640, 'Front Door', reason)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+          await assert.rejects(made.handleSnapshotRequest(360, 640, 'Front Door', reason), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
         }
 
-        expect(snapshot).toHaveBeenCalledTimes(1)
+        assert.equal(snapshot.mock.callCount(), 1)
 
         // A legacy camera never reads whether its policy allows streaming, and one whose policy reads false is served as its legacy gate lets it.
         const legacy = camera(createCameraControllerOptions())
@@ -5989,9 +6074,9 @@ describe('CameraController', () => {
         legacy.constructServices()
         legacy.configureServices()
         // @ts-expect-error: private access
-        vi.spyOn(legacy.operatingMode, 'streamingAllowed').mockReturnValue(false)
+        mock.method(legacy.operatingMode, 'streamingAllowed', () => false)
 
-        await expect(legacy.handleSnapshotRequest(360, 640, 'Front Door')).resolves.toBe(MOCK_IMAGE)
+        assert.equal(await legacy.handleSnapshotRequest(360, 640, 'Front Door'), MOCK_IMAGE)
       })
 
       it('refuses a snapshot with HAP status -70412 and over the data stream as not allowed while the global streaming enabled is off, with -70402 and '
@@ -6021,22 +6106,31 @@ describe('CameraController', () => {
 
         globalOperatingMode.updateCharacteristic(Characteristic.StreamingEnabled, false)
 
-        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-        expect(await opened(2)).toEqual({ reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+        await assert.rejects(
+          made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT),
+          (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+        )
+        assert.deepEqual(await opened(2), { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
 
         globalOperatingMode.updateCharacteristic(Characteristic.StreamingEnabled, true)
         made.updateSourceState('away')
 
-        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-        expect(await opened(3)).toEqual({ reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+        await assert.rejects(
+          made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT),
+          (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+        )
+        assert.deepEqual(await opened(3), { reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
 
         globalOperatingMode.updateCharacteristic(Characteristic.StreamingEnabled, false)
 
-        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-        expect(await opened(4)).toEqual({ reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
-        expect(client.events(Protocols.DATA_SEND, Topics.DATA)).toEqual([])
-        expect(snapshot).not.toHaveBeenCalled()
-        expect(events).toStrictEqual([
+        await assert.rejects(
+          made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT),
+          (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+        )
+        assert.deepEqual(await opened(4), { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+        assert.deepEqual(client.events(Protocols.DATA_SEND, Topics.DATA), [])
+        assert.equal(snapshot.mock.callCount(), 0)
+        assert.deepEqual(events, [
           [2, 'snapshot-open-not-allowed', 'as snapshots are not allowed.'],
           [3, 'snapshot-open-out-of-service', 'as the camera is out of service.'],
           [4, 'snapshot-open-not-allowed', 'as snapshots are not allowed.'],
@@ -6077,10 +6171,10 @@ describe('CameraController', () => {
 
           // A resource request's reason reaches the controller as the request carries it, and one naming neither kind is read as naming none.
           for (const reason of [refused, undefined, 2 as ResourceRequestReason]) {
-            await expect(made.handleSnapshotRequest(360, 640, 'Front Door', reason)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+            await assert.rejects(made.handleSnapshotRequest(360, 640, 'Front Door', reason), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
           }
 
-          await expect(made.handleSnapshotRequest(360, 640, 'Front Door', served)).resolves.toBe(MOCK_IMAGE)
+          assert.equal(await made.handleSnapshotRequest(360, 640, 'Front Door', served), MOCK_IMAGE)
 
           const client = await DataStreamClient.connect(made.recordingManagement!.dataStreamManagement)
           const size = { imageHeight: 360, imageWidth: 640 }
@@ -6100,14 +6194,14 @@ describe('CameraController', () => {
 
           await settle()
 
-          expect(opens.map(id => client.answerTo(id)).map(written => ({ reason: written?.message.status, status: written?.header.status }))).toEqual([
+          assert.deepEqual(opens.map(id => client.answerTo(id)).map(written => ({ reason: written?.message.status, status: written?.header.status })), [
             { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
             { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
             { reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS },
           ])
-          expect(snapshot.mock.calls.map(([{ reason }]) => reason)).toEqual([served, served])
+          assert.deepEqual(callArguments(snapshot).map(([{ reason }]) => reason), [served, served])
           // The resource requests name their accessory as the request hands it, and the data stream's opens by the Name the camera's context holds.
-          expect(events).toStrictEqual([
+          assert.deepEqual(events, [
             'Front Door',
             'Front Door',
             'Front Door',
@@ -6127,7 +6221,7 @@ describe('CameraController', () => {
         + 'hands the same request to its handler', async () => {
         const { camera: made, snapshot } = snapshotting()
         const delegate = new MockDelegate()
-        const legacyHandler = vi.spyOn(delegate, 'handleSnapshotRequest')
+        const legacyHandler = mock.method(delegate, 'handleSnapshotRequest')
         const legacy = camera(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
         const sizes = [0, -1, 1.5, Number.NaN].flatMap(size => [
           [size, 360],
@@ -6138,20 +6232,20 @@ describe('CameraController', () => {
         legacy.configureServices()
 
         for (const [width, height] of sizes) {
-          await expect(made.handleSnapshotRequest(height, width, 'Front Door')).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-          await expect(legacy.handleSnapshotRequest(height, width, 'Front Door')).resolves.toBe(MOCK_IMAGE)
+          await assert.rejects(made.handleSnapshotRequest(height, width, 'Front Door'), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
+          assert.equal(await legacy.handleSnapshotRequest(height, width, 'Front Door'), MOCK_IMAGE)
         }
 
-        expect(snapshot).not.toHaveBeenCalled()
-        expect(legacyHandler.mock.calls.map(([{ height, width }]) => [width, height])).toEqual(sizes)
+        assert.equal(snapshot.mock.callCount(), 0)
+        assert.deepEqual(callArguments(legacyHandler).map(([{ height, width }]) => [width, height]), sizes)
       })
 
       it('publishes its refusal of a size no picture has as a debug event carrying its accessory\'s UUID', async () => {
         const { camera: made } = snapshotting()
         const events = captureDebugEvents('HAP-NodeJS:Camera:Controller')
 
-        await expect(made.handleSnapshotRequest(360, 0, 'Front Door')).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        expect(events).toStrictEqual([
+        await assert.rejects(made.handleSnapshotRequest(360, 0, 'Front Door'), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
+        assert.deepEqual(events, [
           {
             accessoryName: 'Front Door',
             accessoryUUID: NUMBERED_ACCESSORY_UUID,
@@ -6163,33 +6257,36 @@ describe('CameraController', () => {
 
       it('fails a snapshot whose function throws or rejects with its HapStatusError\'s status or a communication failure, logging each once, and one whose '
         + 'function answers no picture with a communication failure, writing its sentence once and the answer nowhere', async () => {
-        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const error = mock.method(console, 'error', () => undefined)
         const { camera: made, snapshot } = snapshotting()
 
-        snapshot.mockRejectedValueOnce(new HapStatusError(HAPStatus.RESOURCE_BUSY))
-        snapshot.mockRejectedValueOnce(new Error('The camera has no picture.'))
-        snapshot.mockImplementationOnce(() => {
+        snapshot.mock.mockImplementationOnce(async () => {
+          throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
+        }, snapshot.mock.callCount())
+        snapshot.mock.mockImplementationOnce(async () => {
+          throw new Error('The camera has no picture.')
+        }, snapshot.mock.callCount() + 1)
+        snapshot.mock.mockImplementationOnce(() => {
           throw new Error('The camera is unreachable.')
-        })
+        }, snapshot.mock.callCount() + 2)
 
-        await expect(made.handleSnapshotRequest(360, 640, 'Front Door')).rejects.toBe(HAPStatus.RESOURCE_BUSY)
-        await expect(made.handleSnapshotRequest(360, 640, 'Front Door')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-        await expect(made.handleSnapshotRequest(360, 640, 'Front Door')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await assert.rejects(made.handleSnapshotRequest(360, 640, 'Front Door'), (reason: unknown) => reason === HAPStatus.RESOURCE_BUSY)
+        await assert.rejects(made.handleSnapshotRequest(360, 640, 'Front Door'), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await assert.rejects(made.handleSnapshotRequest(360, 640, 'Front Door'), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
         await settle()
 
-        expect(error.mock.calls).toEqual([
-          [
-            expect.stringMatching(/^\[Camera\] The snapshot function failed: HapStatusError: HAP Status Error: -70403/),
-          ],
-          [
-            expect.stringMatching(/^\[Camera\] The snapshot function failed: Error: The camera has no picture\./),
-          ],
-          [
-            expect.stringMatching(/^\[Camera\] The snapshot function failed: Error: The camera is unreachable\./),
-          ],
-        ])
+        const [busy, empty, unreachable] = callArguments(error).map(([line]) => line)
 
-        error.mockClear()
+        assert.deepEqual(callArguments(error), [
+          [busy],
+          [empty],
+          [unreachable],
+        ])
+        assert.match(busy, /^\[Camera\] The snapshot function failed: HapStatusError: HAP Status Error: -70403/)
+        assert.match(empty, /^\[Camera\] The snapshot function failed: Error: The camera has no picture\./)
+        assert.match(unreachable, /^\[Camera\] The snapshot function failed: Error: The camera is unreachable\./)
+
+        error.mock.resetCalls()
 
         const answers = [
           'a picture',
@@ -6198,14 +6295,14 @@ describe('CameraController', () => {
         ]
 
         for (const answer of answers) {
-          snapshot.mockResolvedValueOnce(answer as Buffer)
+          snapshot.mock.mockImplementationOnce(async () => answer as Buffer)
 
-          await expect(made.handleSnapshotRequest(360, 640, 'Front Door')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+          await assert.rejects(made.handleSnapshotRequest(360, 640, 'Front Door'), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
         }
 
         await settle()
 
-        expect(error.mock.calls).toEqual([
+        assert.deepEqual(callArguments(error), [
           [NO_PICTURE],
           [NO_PICTURE],
           [NO_PICTURE],
@@ -6218,8 +6315,8 @@ describe('CameraController', () => {
           fake: ['setTimeout'],
         })
 
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
+        const error = mock.method(console, 'error', () => undefined)
         const { camera: made, snapshot } = snapshotting()
         const answers = [
           deferred<Buffer>(),
@@ -6228,33 +6325,33 @@ describe('CameraController', () => {
         const settled: unknown[] = []
 
         for (const answer of answers) {
-          snapshot.mockImplementationOnce(async () => await answer.promise)
+          snapshot.mock.mockImplementationOnce(async () => await answer.promise)
           outcomes(made.handleSnapshotRequest(360, 640, 'Front Door'), settled)
         }
 
-        const signals = snapshot.mock.calls.map(([, signal]) => signal)
+        const signals = callArguments(snapshot).map(([, signal]) => signal)
 
         await fakeTime.advanceAsync(7999)
 
-        expect(warn).not.toHaveBeenCalled()
+        assert.equal(warn.mock.callCount(), 0)
 
         await fakeTime.advanceAsync(1)
 
-        expect(warn.mock.calls).toEqual([
+        assert.deepEqual(callArguments(warn), [
           [SLOW],
           [SLOW],
         ])
 
         await fakeTime.advanceAsync(16999)
 
-        expect(settled).toEqual([])
-        expect(signals.map(signal => signal.aborted)).toEqual([false, false])
+        assert.deepEqual(settled, [])
+        assert.deepEqual(signals.map(signal => signal.aborted), [false, false])
 
         await fakeTime.advanceAsync(1)
 
-        expect(settled).toEqual([HAPStatus.OPERATION_TIMED_OUT, HAPStatus.OPERATION_TIMED_OUT])
-        expect(signals.map(signal => signal.aborted)).toEqual([true, true])
-        expect(warn.mock.calls.slice(2)).toEqual([
+        assert.deepEqual(settled, [HAPStatus.OPERATION_TIMED_OUT, HAPStatus.OPERATION_TIMED_OUT])
+        assert.deepEqual(signals.map(signal => signal.aborted), [true, true])
+        assert.deepEqual(callArguments(warn).slice(2), [
           [SILENT],
           [SILENT],
         ])
@@ -6263,8 +6360,8 @@ describe('CameraController', () => {
         answers[1].resolve(MOCK_IMAGE)
         await settle()
 
-        expect(settled).toHaveLength(2)
-        expect(error).not.toHaveBeenCalled()
+        assert.equal(settled.length, 2)
+        assert.equal(error.mock.callCount(), 0)
       })
 
       it('reports a function that never settles as the plugin\'s failure on the channel of the camera\'s accessory at 8 seconds and at 25, printing '
@@ -6273,7 +6370,7 @@ describe('CameraController', () => {
           fake: ['setTimeout'],
         })
 
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const { camera: made, snapshot } = snapshotting()
         const answer = deferred<Buffer>()
         const problems: CameraProblem[] = []
@@ -6283,17 +6380,17 @@ describe('CameraController', () => {
         afterRow(() => {
           subscription[Symbol.dispose]()
         })
-        snapshot.mockImplementationOnce(async () => await answer.promise)
+        snapshot.mock.mockImplementationOnce(async () => await answer.promise)
         outcomes(made.handleSnapshotRequest(360, 640, 'Front Door'), settled)
 
         await fakeTime.advanceAsync(8000)
 
-        expect(problems.map(({ sentence }) => sentence)).toEqual([SLOW_SENTENCE])
+        assert.deepEqual(problems.map(({ sentence }) => sentence), [SLOW_SENTENCE])
 
         await fakeTime.advanceAsync(17000)
 
-        expect(settled).toEqual([HAPStatus.OPERATION_TIMED_OUT])
-        expect(problems).toEqual([
+        assert.deepEqual(settled, [HAPStatus.OPERATION_TIMED_OUT])
+        assert.deepEqual(problems, [
           {
             accessoryUUID: NUMBERED_ACCESSORY_UUID,
             kind: 'plugin-failure',
@@ -6309,54 +6406,54 @@ describe('CameraController', () => {
             sentence: SILENT_SENTENCE,
           },
         ])
-        expect(warn).not.toHaveBeenCalled()
+        assert.equal(warn.mock.callCount(), 0)
 
         answer.resolve(MOCK_IMAGE)
         await settle()
       })
 
       it('aborts a pending call\'s signal at the camera\'s removal, failing its snapshot and logging none of the rejection that follows', async () => {
-        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const error = mock.method(console, 'error', () => undefined)
         const { camera: made, snapshot } = snapshotting()
 
-        snapshot.mockImplementationOnce(async (_request, signal) => await new Promise<Buffer>((_resolve, reject) => {
+        snapshot.mock.mockImplementationOnce(async (_request, signal) => await new Promise<Buffer>((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(new Error('The fetch was cut.')), { once: true })
         }))
 
         const pending = made.handleSnapshotRequest(360, 640, 'Front Door')
-        const [[, signal]] = snapshot.mock.calls
+        const [[, signal]] = callArguments(snapshot)
 
         await settle()
 
-        expect(signal.aborted).toBe(false)
+        assert.equal(signal.aborted, false)
 
         made.handleControllerRemoved()
 
-        expect(signal.aborted).toBe(true)
-        await expect(pending).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        assert.equal(signal.aborted, true)
+        await assert.rejects(pending, (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
         await settle()
 
-        expect(error).not.toHaveBeenCalled()
+        assert.equal(error.mock.callCount(), 0)
       })
 
       it('leaves a pending call\'s signal unaborted at a factory reset, and aborts it at the removal after', async () => {
         const { camera: made, snapshot } = snapshotting()
         const answer = deferred<Buffer>()
 
-        snapshot.mockImplementationOnce(async () => await answer.promise)
+        snapshot.mock.mockImplementationOnce(async () => await answer.promise)
 
         const pending = made.handleSnapshotRequest(360, 640, 'Front Door')
-        const [[, signal]] = snapshot.mock.calls
+        const [[, signal]] = callArguments(snapshot)
 
         made.handleFactoryReset()
         await settle()
 
-        expect(signal.aborted).toBe(false)
+        assert.equal(signal.aborted, false)
 
         made.handleControllerRemoved()
 
-        expect(signal.aborted).toBe(true)
-        await expect(pending).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        assert.equal(signal.aborted, true)
+        await assert.rejects(pending, (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       })
 
       it('settles a pending call at once when its asker goes at 1 second and when the camera is removed, each leaving the timers as they stood before it '
@@ -6365,38 +6462,38 @@ describe('CameraController', () => {
           fake: ['setTimeout'],
         })
 
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const { camera: made, snapshot } = snapshotting()
         const asker = new AbortController()
         const settled: unknown[] = []
 
-        snapshot.mockImplementation(async () => await deferred<Buffer>().promise)
+        snapshot.mock.mockImplementation(async () => await deferred<Buffer>().promise)
 
         const timers = fakeTime.pending
 
         outcomes(made.handleSnapshotRequest(360, 640, 'Front Door', undefined, asker.signal), settled)
         await fakeTime.advanceAsync(1000)
 
-        expect(settled).toEqual([])
+        assert.deepEqual(settled, [])
 
         asker.abort()
         await fakeTime.advanceAsync(0)
 
-        expect(settled).toEqual([HAPStatus.SERVICE_COMMUNICATION_FAILURE])
-        expect(fakeTime.pending).toBe(timers)
+        assert.deepEqual(settled, [HAPStatus.SERVICE_COMMUNICATION_FAILURE])
+        assert.equal(fakeTime.pending, timers)
 
         outcomes(made.handleSnapshotRequest(360, 640, 'Front Door'), settled)
         await fakeTime.advanceAsync(1000)
         made.handleControllerRemoved()
         await fakeTime.advanceAsync(0)
 
-        expect(settled).toEqual([HAPStatus.SERVICE_COMMUNICATION_FAILURE, HAPStatus.SERVICE_COMMUNICATION_FAILURE])
-        expect(fakeTime.pending).toBe(timers)
+        assert.deepEqual(settled, [HAPStatus.SERVICE_COMMUNICATION_FAILURE, HAPStatus.SERVICE_COMMUNICATION_FAILURE])
+        assert.equal(fakeTime.pending, timers)
 
         await fakeTime.advanceAsync(30000)
 
-        expect(warn).not.toHaveBeenCalled()
-        expect(snapshot.mock.calls.map(([, signal]) => signal.aborted)).toEqual([true, true])
+        assert.equal(warn.mock.callCount(), 0)
+        assert.deepEqual(callArguments(snapshot).map(([, signal]) => signal.aborted), [true, true])
       })
 
       it('hands the snapshot function a signal that reads aborted where its asker\'s signal has aborted already, failing the snapshot at once and '
@@ -6405,7 +6502,7 @@ describe('CameraController', () => {
         const asker = new AbortController()
         const handed: boolean[] = []
 
-        snapshot.mockImplementationOnce(async (_request, signal) => {
+        snapshot.mock.mockImplementationOnce(async (_request, signal) => {
           handed.push(signal.aborted)
 
           return await deferred<Buffer>().promise
@@ -6417,11 +6514,11 @@ describe('CameraController', () => {
         made.handleSnapshotRequest(360, 640, 'Front Door', undefined, asker.signal).then(() => outcome.push('answered'), (status: unknown) => outcome.push(status))
         await settle()
 
-        expect([
+        assert.deepEqual([
           handed,
           outcome,
           getEventListeners(asker.signal, 'abort'),
-        ]).toEqual([
+        ], [
           [true],
           [HAPStatus.SERVICE_COMMUNICATION_FAILURE],
           [],
@@ -6432,14 +6529,14 @@ describe('CameraController', () => {
         const { camera: made, snapshot } = snapshotting()
         const asker = new AbortController()
 
-        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', undefined, asker.signal)).resolves.toBe(MOCK_IMAGE)
+        assert.equal(await made.handleSnapshotRequest(360, 640, 'Front Door', undefined, asker.signal), MOCK_IMAGE)
 
-        const [[, signal]] = snapshot.mock.calls
+        const [[, signal]] = callArguments(snapshot)
 
         asker.abort()
         made.handleControllerRemoved()
 
-        expect(signal.aborted).toBe(false)
+        assert.equal(signal.aborted, false)
       })
 
       // A data stream open of a snapshot under each stream ID from 2, its metadata given, and the reason and status each answer carries once the opens settle.
@@ -6508,20 +6605,20 @@ describe('CameraController', () => {
           }
 
           for (const reason of [ResourceRequestReason.EVENT, undefined]) {
-            await expect(made.handleSnapshotRequest(360, width, 'Front Door', reason)).rejects.toBe(status)
+            await assert.rejects(made.handleSnapshotRequest(360, width, 'Front Door', reason), (reason: unknown) => reason === status)
           }
 
           const client = await DataStreamClient.connect(made.recordingManagement!.dataStreamManagement)
 
-          expect(await opensAnswered(client, [
+          assert.deepEqual(await opensAnswered(client, [
             { imageHeight: 360, imageWidth: width, reason: ResourceRequestReason.EVENT },
             { imageHeight: 360, imageWidth: width },
-          ])).toEqual([
+          ]), [
             { reason: open, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
             { reason: open, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
           ])
-          expect(snapshot).not.toHaveBeenCalled()
-          expect(refusals).toStrictEqual([
+          assert.equal(snapshot.mock.callCount(), 0)
+          assert.deepEqual(refusals, [
             { cause, reason: ResourceRequestReason.EVENT },
             { cause },
             { cause, reason: ResourceRequestReason.EVENT },
@@ -6535,29 +6632,33 @@ describe('CameraController', () => {
         fakeTime.install({
           fake: ['setTimeout'],
         })
-        vi.spyOn(console, 'error').mockImplementation(() => undefined)
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        mock.method(console, 'error', () => undefined)
+        mock.method(console, 'warn', () => undefined)
 
         const { camera: made, snapshot } = snapshotting()
         const refusals: CameraSnapshotRefusal[] = []
         const settled: unknown[] = []
 
         made.on(CameraControllerEvents.SNAPSHOT_REFUSED, refusal => refusals.push(refusal))
-        snapshot.mockRejectedValueOnce(new Error('The camera has no picture.'))
-        snapshot.mockImplementationOnce(() => {
+        snapshot.mock.mockImplementationOnce(async () => {
+          throw new Error('The camera has no picture.')
+        }, snapshot.mock.callCount())
+        snapshot.mock.mockImplementationOnce(() => {
           throw new Error('The camera is unreachable.')
-        })
+        }, snapshot.mock.callCount() + 1)
 
         for (const answer of [HAPStatus.SERVICE_COMMUNICATION_FAILURE, HAPStatus.SERVICE_COMMUNICATION_FAILURE]) {
-          await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(answer)
+          await assert.rejects(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT), (reason: unknown) => reason === answer)
         }
 
-        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).resolves.toBe(MOCK_IMAGE)
+        assert.equal(await made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT), MOCK_IMAGE)
 
         // Over the data stream, an open whose function rejects and one whose function answers.
         const client = await DataStreamClient.connect(made.recordingManagement!.dataStreamManagement)
 
-        snapshot.mockRejectedValueOnce(new Error('The camera has no picture.'))
+        snapshot.mock.mockImplementationOnce(async () => {
+          throw new Error('The camera has no picture.')
+        })
 
         const opened = await opensAnswered(client, [
           { imageHeight: 360, imageWidth: 640, reason: ResourceRequestReason.EVENT },
@@ -6570,17 +6671,17 @@ describe('CameraController', () => {
         const sent = client.events(Protocols.DATA_SEND, Topics.DATA).map(({ streamId }) => streamId)
 
         // A function that never settles fails its resource request at its bound of 25 seconds.
-        snapshot.mockImplementationOnce(async () => await deferred<Buffer>().promise)
+        snapshot.mock.mockImplementationOnce(async () => await deferred<Buffer>().promise)
         outcomes(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT), settled)
         await fakeTime.advanceAsync(25000)
 
-        expect([
+        assert.deepEqual([
           opened,
           closes,
           sent,
           settled,
           refusals,
-        ]).toEqual([
+        ], [
           [
             { reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS },
             { reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS },
@@ -6592,7 +6693,7 @@ describe('CameraController', () => {
           [HAPStatus.OPERATION_TIMED_OUT],
           [],
         ])
-        expect(snapshot).toHaveBeenCalledTimes(6)
+        assert.equal(snapshot.mock.callCount(), 6)
       })
 
       it('calls every listener of the snapshot-refused event in turn through the guard, a throw and a rejection each a plugin-failure problem of the '
@@ -6610,7 +6711,10 @@ describe('CameraController', () => {
         made.on(CameraControllerEvents.SNAPSHOT_REFUSED, ({ cause }: CameraSnapshotRefusal) => heard.push(cause))
         map['cameraCapabilities:globalOperatingMode']!.updateCharacteristic(Characteristic.StreamingEnabled, false)
 
-        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        await assert.rejects(
+          made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT),
+          (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+        )
 
         const client = await DataStreamClient.connect(made.recordingManagement!.dataStreamManagement)
         const opened = await opensAnswered(client, [
@@ -6619,15 +6723,15 @@ describe('CameraController', () => {
 
         await settle()
 
-        expect([
+        assert.deepEqual([
           opened,
           heard,
           problems.map(({ kind, sentence }) => [
             kind,
             sentence.startsWith('A listener of the camera controller\'s snapshot-refused event failed'),
           ]),
-          snapshot.mock.calls.length,
-        ]).toEqual([
+          snapshot.mock.callCount(),
+        ], [
           [
             { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
           ],
@@ -6687,25 +6791,25 @@ describe('CameraController', () => {
         }
 
         for (const mute of mutes) {
-          await expect(mute.handleSetRequest(true, HUB)).resolves.toBeUndefined()
+          assert.equal(await mute.handleSetRequest(true, HUB), undefined)
         }
 
-        expect(heard.splice(0)).toEqual([
+        assert.deepEqual(heard.splice(0), [
           'microphone true write',
           'microphone-change true',
           'speaker true write',
           'speaker-change true',
         ])
-        expect(microphoneFlags(tablesOf(made))).toEqual([true, true])
+        assert.deepEqual(microphoneFlags(tablesOf(made)), [true, true])
 
         made.setMicrophoneMuted(false)
         made.setSpeakerMuted(false)
 
-        expect(heard.splice(0)).toEqual([
+        assert.deepEqual(heard.splice(0), [
           'microphone false update',
           'speaker false update',
         ])
-        expect(microphoneFlags(tablesOf(made))).toEqual([false, false])
+        assert.deepEqual(microphoneFlags(tablesOf(made)), [false, false])
 
         made.deserialize({
           ...made.serialize()!,
@@ -6713,27 +6817,27 @@ describe('CameraController', () => {
           speakerMuted: true,
         })
 
-        expect(heard.splice(0)).toEqual([
+        assert.deepEqual(heard.splice(0), [
           'microphone true update',
           'speaker true update',
         ])
-        expect(await fields()).toEqual([true, true])
-        expect(microphoneFlags(tablesOf(made))).toEqual([true, true])
+        assert.deepEqual(await fields(), [true, true])
+        assert.deepEqual(microphoneFlags(tablesOf(made)), [true, true])
 
         made.handleFactoryReset()
 
-        expect(heard.splice(0)).toEqual([
+        assert.deepEqual(heard.splice(0), [
           'microphone false update',
           'speaker false update',
         ])
-        expect(await fields()).toEqual([false, false])
-        expect(microphoneFlags(tablesOf(made))).toEqual([false, false])
+        assert.deepEqual(await fields(), [false, false])
+        assert.deepEqual(microphoneFlags(tablesOf(made)), [false, false])
       })
 
       it('tells the state-change delegate once for a HomeKit write and for the plugin\'s setter of each mute that moves its value, and nothing for one '
         + 'that leaves it as it stands', async () => {
         const { made, map } = muting()
-        const stateChange = vi.fn<() => void>()
+        const stateChange = mock.fn<() => void>()
         const mutes = [map.microphone!, map.speaker!].map(service => service.getCharacteristic(Characteristic.Mute))
         const setters = [
           (muted: boolean): void => made.setMicrophoneMuted(muted),
@@ -6742,9 +6846,9 @@ describe('CameraController', () => {
         const calls: number[] = []
         // The delegate's calls one step makes, read once the step has returned.
         const step = async (act: () => unknown): Promise<void> => {
-          stateChange.mockClear()
+          stateChange.mock.resetCalls()
           await act()
-          calls.push(stateChange.mock.calls.length)
+          calls.push(stateChange.mock.callCount())
         }
 
         made.setupStateChangeDelegate(stateChange)
@@ -6756,19 +6860,19 @@ describe('CameraController', () => {
           await step(() => setters[index](false))
         }
 
-        expect(calls).toEqual([1, 0, 1, 0, 1, 0, 1, 0])
+        assert.deepEqual(calls, [1, 0, 1, 0, 1, 0, 1, 0])
       })
 
       it('tells the state-change delegate nothing at its removal, whose reset unmutes a muted camera and moves every part back to its first state', () => {
         const { made } = muting()
-        const stateChange = vi.fn<() => void>()
+        const stateChange = mock.fn<() => void>()
 
         made.setMicrophoneMuted(true)
         made.setSpeakerMuted(true)
         made.setupStateChangeDelegate(stateChange)
         made.handleControllerRemoved()
 
-        expect(stateChange).not.toHaveBeenCalled()
+        assert.equal(stateChange.mock.callCount(), 0)
       })
 
       it('stores its mutes on a camera with the block and drops them through a run without the block, whose stored state carries no mute and reads as '
@@ -6780,7 +6884,7 @@ describe('CameraController', () => {
 
         const stored = made.serialize()!
 
-        expect([stored.microphoneMuted, stored.speakerMuted]).toEqual([true, true])
+        assert.deepEqual([stored.microphoneMuted, stored.speakerMuted], [true, true])
 
         // Runs without the block restore the record, as at a restart that switches the camera, one of them muted through its own setters.
         const [legacy, neverMuted] = [true, false].map((muted) => {
@@ -6798,16 +6902,16 @@ describe('CameraController', () => {
           return run.serialize()!
         })
 
-        expect(legacy).not.toHaveProperty('microphoneMuted')
-        expect(legacy).not.toHaveProperty('speakerMuted')
-        expect(JSON.stringify(legacy)).toBe(JSON.stringify(neverMuted))
+        assert.ok(!('microphoneMuted' in legacy))
+        assert.ok(!('speakerMuted' in legacy))
+        assert.equal(JSON.stringify(legacy), JSON.stringify(neverMuted))
 
         const { made: back } = muting()
 
         back.deserialize(legacy)
 
-        expect([back.serialize()!.microphoneMuted, back.serialize()!.speakerMuted]).toEqual([false, false])
-        expect(microphoneFlags(tablesOf(back))).toEqual([false, false])
+        assert.deepEqual([back.serialize()!.microphoneMuted, back.serialize()!.speakerMuted], [false, false])
+        assert.deepEqual(microphoneFlags(tablesOf(back)), [false, false])
       })
 
       it('hands each tier table a configure makes again after a removal the Microphone\'s mute as it stands, and the next mute reaches that table and not '
@@ -6828,14 +6932,14 @@ describe('CameraController', () => {
         const remade = tablesOf(made)
 
         // The removal's reset unmuted the camera, and each table made again reads unmuted, as the field does.
-        expect(remade.some(table => dropped.includes(table))).toBe(false)
-        expect(made.serialize()!.microphoneMuted).toBe(false)
-        expect(microphoneFlags(remade)).toEqual([false, false])
+        assert.equal(remade.some(table => dropped.includes(table)), false)
+        assert.equal(made.serialize()!.microphoneMuted, false)
+        assert.deepEqual(microphoneFlags(remade), [false, false])
 
         made.setMicrophoneMuted(true)
 
-        expect(microphoneFlags(remade)).toEqual([true, true])
-        expect(microphoneFlags(dropped)).toEqual([false, false])
+        assert.deepEqual(microphoneFlags(remade), [true, true])
+        assert.deepEqual(microphoneFlags(dropped), [false, false])
       })
     })
   })

@@ -14,12 +14,10 @@ import type {
 import type { HTTPResponse } from './httpResponse.js'
 
 /* global NodeJS */
-import assert from 'node:assert'
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { once } from 'node:events'
 import { createConnection } from 'node:net'
-
-import { expect } from 'vitest'
 
 import { HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
 import { HAPHTTPCode, HAPPairingHTTPCode } from '../lib/HAPServer.js'
@@ -91,7 +89,7 @@ export class HAPHTTPClient {
     // One client instance models one connection for its entire lifetime - the client-side mirror of the server's
     // per-connection HAPConnection - so a client is never reconnected after use. A test needing a fresh connection
     // constructs a fresh client, which also keeps all receive state trivially clean.
-    expect(this.everConnected).toBe(false)
+    assert.equal(this.everConnected, false)
     this.everConnected = true
 
     const socket = createConnection(this.port, this.address)
@@ -148,7 +146,7 @@ export class HAPHTTPClient {
    * regardless of which side initiates the teardown.
    */
   async waitForClose(timeoutMs?: number): Promise<void> {
-    expect(this.socketClosePromise).toBeDefined()
+    assert.notEqual(this.socketClosePromise, undefined)
 
     if (timeoutMs === undefined) {
       await this.socketClosePromise
@@ -181,13 +179,13 @@ export class HAPHTTPClient {
   }
 
   popReceiveBuffer(): Buffer {
-    expect(this.currentSocket).toBeDefined()
+    assert.notEqual(this.currentSocket, undefined)
     if (this.leftoverPlaintext) {
       const buffer = this.leftoverPlaintext
       this.leftoverPlaintext = undefined
       return buffer
     }
-    expect(this.dataQueue.length > 0).toBeTruthy()
+    assert.ok(this.dataQueue.length > 0)
     const buffer = this.dataQueue.splice(0, 1)[0]
     if (this.encryption) {
       return hapCrypto.layerDecrypt(buffer, this.encryption)
@@ -201,7 +199,7 @@ export class HAPHTTPClient {
    * beats waiting out a deadline and obscuring the real cause.
    */
   private awaitIncomingData(deadline?: number): Promise<void> {
-    expect(this.currentSocket).toBeDefined()
+    assert.notEqual(this.currentSocket, undefined)
 
     // A connection that has already closed can never deliver the awaited bytes and emits no second close, which would leave a
     // wait without a deadline pending forever. The wait is refused here, with its real cause named.
@@ -337,7 +335,7 @@ export class HAPHTTPClient {
     if (this.encryption) {
       data = hapCrypto.layerEncrypt(data, this.encryption)
     }
-    expect(this.currentSocket).toBeDefined()
+    assert.notEqual(this.currentSocket, undefined)
     this.currentSocket!.write(data)
   }
 
@@ -423,11 +421,11 @@ export class HAPHTTPClient {
     const httpResponse = await this.writeHTTPRequest('POST', '/pairings', requestTLV, { contentType: HAPMimeTypes.PAIRING_TLV8 })
 
     // `/pairings` errors are transported via the tlv8 record
-    expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
-    expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.PAIRING_TLV8)
+    assert.equal(httpResponse.statusCode, HAPPairingHTTPCode.OK)
+    assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.PAIRING_TLV8)
 
     const tlvData = tlv.decode(httpResponse.body)
-    expect(tlvData[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
+    assert.equal(tlvData[TLVValues.STATE].readUInt8(0), PairingStates.M2)
 
     if (tlvData[TLVValues.ERROR_CODE]) {
       throw new TLVError(tlvData[TLVValues.ERROR_CODE].readUInt8(0))
@@ -439,7 +437,7 @@ export class HAPHTTPClient {
 
   public async sendAccessoriesRequest(): Promise<AccessoriesResponse> {
     const httpResponse = await this.writeHTTPRequest('GET', '/accessories')
-    expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
+    assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.HAP_JSON)
     const jsonBody = JSON.parse(httpResponse.body.toString())
 
     if (httpResponse.statusCode !== HAPPairingHTTPCode.OK) {
@@ -473,7 +471,7 @@ export class HAPHTTPClient {
     }
 
     const httpResponse = await this.writeHTTPRequest('GET', `/characteristics${query}`)
-    expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
+    assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.HAP_JSON)
 
     const body = JSON.parse(httpResponse.body.toString())
     if (!httpResponse.statusCode.toString().startsWith('2')) {
@@ -491,7 +489,7 @@ export class HAPHTTPClient {
       'PUT', '/characteristics', Buffer.from(JSON.stringify(writeRequest)), { contentType: HAPMimeTypes.HAP_JSON },
     )
     if (httpResponse.statusCode !== HAPHTTPCode.NO_CONTENT) {
-      expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
+      assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.HAP_JSON)
     }
 
     if (!httpResponse.statusCode.toString().startsWith('2')) {
@@ -511,7 +509,7 @@ export class HAPHTTPClient {
     const httpResponse = await this.writeHTTPRequest(
       'PUT', '/prepare', Buffer.from(JSON.stringify(prepareWrite)), { contentType: HAPMimeTypes.HAP_JSON },
     )
-    expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
+    assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.HAP_JSON)
 
     if (httpResponse.statusCode !== HAPHTTPCode.OK) {
       const jsonBody = JSON.parse(httpResponse.body.toString())
@@ -525,12 +523,12 @@ export class HAPHTTPClient {
     )
 
     if (httpResponse.statusCode !== HAPHTTPCode.OK) {
-      expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
+      assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.HAP_JSON)
       const jsonBody = JSON.parse(httpResponse.body.toString())
       throw new HAPHTTPError(httpResponse.statusCode, jsonBody.status)
     }
 
-    expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.IMAGE_JPEG)
+    assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.IMAGE_JPEG)
     return httpResponse.body
   }
 }

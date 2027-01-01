@@ -1,7 +1,7 @@
+import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { expect } from 'vitest'
-
+import { thrownBy } from '../../test-utils/thrownBy.js'
 import { DisposableStack, SuppressedError } from './disposableStack.js'
 
 // A factory of fresh stacks. The differential oracle drives one scenario through two factories, one over the local stack and one over the platform global,
@@ -180,7 +180,7 @@ describe('disposableStack', () => {
       stack.defer(() => order.push('c'))
       stack.dispose()
 
-      expect(order).toEqual(['c', 'b', 'a'])
+      assert.deepEqual(order, ['c', 'b', 'a'])
     })
 
     it('use() binds the disposal method to the value as its receiver', () => {
@@ -193,11 +193,11 @@ describe('disposableStack', () => {
       }
       const stack = new DisposableStack()
 
-      expect(stack.use(resource)).toBe(resource)
+      assert.equal(stack.use(resource), resource)
 
       stack.dispose()
 
-      expect(seen).toEqual(['R'])
+      assert.deepEqual(seen, ['R'])
     })
 
     it('use() passes null and undefined through without registering them', () => {
@@ -205,17 +205,17 @@ describe('disposableStack', () => {
       const stack = new DisposableStack()
       const nullResult: unknown = stack.use(null)
 
-      expect(nullResult).toBeNull()
+      assert.equal(nullResult, null)
 
       stack.use(undefined)
       stack.defer(() => order.push('only'))
       stack.dispose()
 
-      expect(order).toEqual(['only'])
+      assert.deepEqual(order, ['only'])
     })
 
     it('use() captures the dispose method at registration time', () => {
-      expect(scenarioCaptureThenMutate(() => new DisposableStack()).order).toEqual(['original'])
+      assert.deepEqual(scenarioCaptureThenMutate(() => new DisposableStack()).order, ['original'])
     })
 
     it('adopt() invokes the callback with the value and returns the value unchanged', () => {
@@ -223,39 +223,39 @@ describe('disposableStack', () => {
       const value = { id: 'V' }
       const stack = new DisposableStack()
 
-      expect(stack.adopt(value, adopted => seen.push(adopted.id))).toBe(value)
+      assert.equal(stack.adopt(value, adopted => seen.push(adopted.id)), value)
 
       stack.dispose()
 
-      expect(seen).toEqual(['V'])
+      assert.deepEqual(seen, ['V'])
     })
 
     it('use() throws a TypeError when the dispose member is not callable', () => {
       const stack = new DisposableStack()
 
-      expect(() => stack.use({ [Symbol.dispose]: 42 } as unknown as Disposable)).toThrow(TypeError)
+      assert.throws(() => stack.use({ [Symbol.dispose]: 42 } as unknown as Disposable), TypeError)
     })
 
     it('adopt() throws a TypeError when onDispose is not a function', () => {
       const stack = new DisposableStack()
 
-      expect(() => stack.adopt({}, 42 as unknown as (value: object) => void)).toThrow(TypeError)
+      assert.throws(() => stack.adopt({}, 42 as unknown as (value: object) => void), TypeError)
     })
 
     it('defer() throws a TypeError when the callback is not a function', () => {
       const stack = new DisposableStack()
 
-      expect(() => stack.defer(42 as unknown as () => void)).toThrow(TypeError)
+      assert.throws(() => stack.defer(42 as unknown as () => void), TypeError)
     })
 
     it('use(), adopt(), defer(), and move() throw a ReferenceError once disposed', () => {
       const stack = new DisposableStack()
       stack.dispose()
 
-      expect(() => stack.use(null)).toThrow(ReferenceError)
-      expect(() => stack.adopt({}, () => undefined)).toThrow(ReferenceError)
-      expect(() => stack.defer(() => undefined)).toThrow(ReferenceError)
-      expect(() => stack.move()).toThrow(ReferenceError)
+      assert.throws(() => stack.use(null), ReferenceError)
+      assert.throws(() => stack.adopt({}, () => undefined), ReferenceError)
+      assert.throws(() => stack.defer(() => undefined), ReferenceError)
+      assert.throws(() => stack.move(), ReferenceError)
     })
 
     it('move() transfers the pending disposers without running them and disposes the source', () => {
@@ -267,13 +267,13 @@ describe('disposableStack', () => {
 
       const moved = stack.move()
 
-      expect(stack.disposed).toBe(true)
-      expect(moved.disposed).toBe(false)
-      expect(order).toEqual([])
+      assert.equal(stack.disposed, true)
+      assert.equal(moved.disposed, false)
+      assert.deepEqual(order, [])
 
       moved.dispose()
 
-      expect(order).toEqual(['b', 'a'])
+      assert.deepEqual(order, ['b', 'a'])
     })
 
     it('dispose() is safe to call more than once', () => {
@@ -286,23 +286,23 @@ describe('disposableStack', () => {
       stack.dispose()
       stack.dispose()
 
-      expect(count).toBe(1)
+      assert.equal(count, 1)
     })
 
     it('dispose() runs every disposer and rethrows a single failure', () => {
       const result = scenarioSingleThrow(() => new DisposableStack())
 
-      expect(result.order).toEqual(['c', 'b', 'a'])
-      expect(result.thrownMessage).toBe('boom')
+      assert.deepEqual(result.order, ['c', 'b', 'a'])
+      assert.equal(result.thrownMessage, 'boom')
     })
 
     it('dispose() chains multiple failures through a SuppressedError', () => {
       const result = scenarioMultiThrow(() => new DisposableStack())
 
-      expect(result.order).toEqual(['c', 'b', 'a'])
-      expect(result.thrownName).toBe('SuppressedError')
-      expect(result.errorMessage).toBe('first')
-      expect(result.suppressedMessage).toBe('second')
+      assert.deepEqual(result.order, ['c', 'b', 'a'])
+      assert.equal(result.thrownName, 'SuppressedError')
+      assert.equal(result.errorMessage, 'first')
+      assert.equal(result.suppressedMessage, 'second')
     })
 
     it('[Symbol.dispose]() delegates to dispose()', () => {
@@ -314,18 +314,18 @@ describe('disposableStack', () => {
       })
       stack[Symbol.dispose]()
 
-      expect(disposed).toBe(true)
-      expect(stack.disposed).toBe(true)
+      assert.equal(disposed, true)
+      assert.equal(stack.disposed, true)
     })
 
     it('disposed transitions from false to true', () => {
       const stack = new DisposableStack()
 
-      expect(stack.disposed).toBe(false)
+      assert.equal(stack.disposed, false)
 
       stack.dispose()
 
-      expect(stack.disposed).toBe(true)
+      assert.equal(stack.disposed, true)
     })
 
     // The aggregation a runtime without the SuppressedError global takes cannot run where the global ships: the row deletes it, drives a disposal that
@@ -351,22 +351,17 @@ describe('disposableStack', () => {
           throw secondError
         })
 
-        let caught: unknown
-        try {
-          stack.dispose()
-        } catch (error) {
-          caught = error
-        }
+        const caught = thrownBy(() => stack.dispose())
 
-        expect(caught).toBeInstanceOf(SuppressedError)
-        expect(caught).toBeInstanceOf(Error)
+        assert.ok(caught instanceof SuppressedError)
+        assert.ok(caught instanceof Error)
 
         const suppressed = caught as Error & { error: unknown, suppressed: unknown }
 
-        expect(suppressed.name).toBe('SuppressedError')
-        expect(suppressed.error).toBe(firstError)
-        expect(suppressed.suppressed).toBe(secondError)
-        expect(order).toEqual(['c', 'b', 'a'])
+        assert.equal(suppressed.name, 'SuppressedError')
+        assert.equal(suppressed.error, firstError)
+        assert.equal(suppressed.suppressed, secondError)
+        assert.deepEqual(order, ['c', 'b', 'a'])
       } finally {
         globalThis.SuppressedError = savedSuppressedError
       }
@@ -385,7 +380,7 @@ describe('disposableStack', () => {
       { name: 'defer after dispose', run: scenarioPostDisposeDefer },
     ] as { name: string, run: (makeStack: StackFactory) => unknown }[]) {
       it(`${name}`, () => {
-        expect(run(() => new DisposableStack())).toStrictEqual(run(() => new globalThis.DisposableStack()))
+        assert.deepEqual(run(() => new DisposableStack()), run(() => new globalThis.DisposableStack()))
       })
     }
   })
@@ -398,11 +393,11 @@ describe('suppressedError', () => {
       const accumulated = new Error('accumulated')
       const chained = new SuppressedError(newest, accumulated)
 
-      expect(chained).toBeInstanceOf(SuppressedError)
-      expect(chained).toBeInstanceOf(Error)
-      expect(chained.name).toBe('SuppressedError')
-      expect(chained.error).toBe(newest)
-      expect(chained.suppressed).toBe(accumulated)
+      assert.ok(chained instanceof SuppressedError)
+      assert.ok(chained instanceof Error)
+      assert.equal(chained.name, 'SuppressedError')
+      assert.equal(chained.error, newest)
+      assert.equal(chained.suppressed, accumulated)
     })
 
     // The bare call is the half of the contract a class cannot answer and the definition's type assertion cannot check, which is why this row is its proof.
@@ -411,43 +406,43 @@ describe('suppressedError', () => {
       const accumulated = new Error('accumulated')
       const chained = SuppressedError(newest, accumulated)
 
-      expect(chained).toBeInstanceOf(SuppressedError)
-      expect(chained).toBeInstanceOf(Error)
-      expect(chained.error).toBe(newest)
-      expect(chained.suppressed).toBe(accumulated)
+      assert.ok(chained instanceof SuppressedError)
+      assert.ok(chained instanceof Error)
+      assert.equal(chained.error, newest)
+      assert.equal(chained.suppressed, accumulated)
     })
 
     it('both call forms produce structurally identical instances', () => {
       const newest = new Error('newest')
       const accumulated = new Error('accumulated')
 
-      expect(shapeOf(new SuppressedError(newest, accumulated, 'both failed'))).toStrictEqual(shapeOf(SuppressedError(newest, accumulated, 'both failed')))
+      assert.deepEqual(shapeOf(new SuppressedError(newest, accumulated, 'both failed')), shapeOf(SuppressedError(newest, accumulated, 'both failed')))
     })
 
     it('an omitted message leaves the inherited empty message rather than the string "undefined"', () => {
       const chained = new SuppressedError(new Error('a'), new Error('b'))
 
-      expect(chained.message).toBe('')
-      expect(Object.getOwnPropertyDescriptor(chained, 'message')).toBeUndefined()
+      assert.equal(chained.message, '')
+      assert.equal(Object.getOwnPropertyDescriptor(chained, 'message'), undefined)
     })
 
     it('a supplied message is carried verbatim', () => {
-      expect(new SuppressedError(new Error('a'), new Error('b'), 'Two resources failed to dispose.').message).toBe('Two resources failed to dispose.')
+      assert.equal(new SuppressedError(new Error('a'), new Error('b'), 'Two resources failed to dispose.').message, 'Two resources failed to dispose.')
     })
 
     it('non-Error failures are carried unchanged', () => {
       const chained = new SuppressedError('a string failure', 42)
 
-      expect(chained.error).toBe('a string failure')
-      expect(chained.suppressed).toBe(42)
+      assert.equal(chained.error, 'a string failure')
+      assert.equal(chained.suppressed, 42)
     })
 
     it('the constructor and its prototype are linked in both directions', () => {
       const chained = new SuppressedError(new Error('a'), new Error('b'))
 
-      expect(Object.getPrototypeOf(chained)).toBe(SuppressedError.prototype)
-      expect(chained.constructor).toBe(SuppressedError)
-      expect(Object.getPrototypeOf(SuppressedError.prototype)).toBe(Error.prototype)
+      assert.equal(Object.getPrototypeOf(chained), SuppressedError.prototype)
+      assert.equal(chained.constructor, SuppressedError)
+      assert.equal(Object.getPrototypeOf(SuppressedError.prototype), Error.prototype)
     })
   })
 
@@ -472,7 +467,7 @@ describe('suppressedError', () => {
       },
     ] as { name: string, run: (make: SuppressedErrorConstructor) => unknown }[]) {
       it(`${name}`, () => {
-        expect(run(SuppressedError)).toStrictEqual(run(globalThis.SuppressedError))
+        assert.deepEqual(run(SuppressedError), run(globalThis.SuppressedError))
       })
     }
   })

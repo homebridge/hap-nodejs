@@ -1,8 +1,7 @@
+import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { generatorSpans } from './generator-spans.js'
 
@@ -46,13 +45,13 @@ describe('generatorSpans', () => {
           : []
       })
 
-      expect(lines[imports.start]).toBe('import type {')
-      expect(lines[imports.end]).toBe('} from \'./definitions/index.js\'')
-      expect(lines[properties.start]).toBe(START)
-      expect(lines[properties.end]).toBe(STOP)
-      expect(imports.end).toBeLessThan(properties.start)
-      expect(members.length).toBeGreaterThan(0)
-      expect(members.toSorted()).toEqual(classes.toSorted())
+      assert.equal(lines[imports.start], 'import type {')
+      assert.equal(lines[imports.end], '} from \'./definitions/index.js\'')
+      assert.equal(lines[properties.start], START)
+      assert.equal(lines[properties.end], STOP)
+      assert.ok(imports.end < properties.start)
+      assert.ok(members.length > 0)
+      assert.deepEqual(members.toSorted(), classes.toSorted())
     })
   }
 
@@ -64,7 +63,10 @@ describe('generatorSpans', () => {
       '} from \'../types.js\'',
     ], ['import type { Accessory,'])
 
-    expect(() => generatorSpans(lines)).toThrow('The import section closing at line 8 does not open with an \'import type {\' line followed only by its members.')
+    assert.throws(
+      () => generatorSpans(lines),
+      { message: 'The import section closing at line 8 does not open with an \'import type {\' line followed only by its members.' },
+    )
   })
 
   it('takes the definitions import\'s own opener where another module\'s import block stands before it', () => {
@@ -75,7 +77,7 @@ describe('generatorSpans', () => {
       '} from \'../types.js\'',
     ], ['import type {'])
 
-    expect(generatorSpans(lines)).toEqual({
+    assert.deepEqual(generatorSpans(lines), {
       imports: { start: 4, end: 7 },
       properties: { start: 11, end: 14 },
     })

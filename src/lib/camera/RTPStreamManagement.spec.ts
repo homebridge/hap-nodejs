@@ -1,14 +1,15 @@
-import type { MockInstance } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { CameraControllerOptions, PrepareStreamCallback, StreamRequestCallback } from '../controller/index.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type { CameraStreamingOptions, PrepareStreamRequest, PrepareStreamResponse, StreamingRequest } from './RTPStreamManagement.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import {
   buildEmitterConnection,
   buildMockConnection,
@@ -26,7 +27,9 @@ import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { captureDebug } from '../../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../../test-utils/HAPHTTPClient.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
+import { onlyArgument } from '../../test-utils/onlyArgument.js'
 import { PairVerifyClient } from '../../test-utils/PairVerifyClient.js'
+import { publishOnLoopback } from '../../test-utils/publishOnLoopback.js'
 import { waitFor } from '../../test-utils/runner/waitFor.js'
 import { settle } from '../../test-utils/settle.js'
 import { withEmptyEntry } from '../../test-utils/tlvFixtures.js'
@@ -41,7 +44,6 @@ import { HAPHTTPCode, HAPStatus } from '../HAPServer.js'
 import { AccessoryInfo, PermissionTypes } from '../model/AccessoryInfo.js'
 import { IdentifierCache } from '../model/IdentifierCache.js'
 import { generateEd25519KeyPair } from '../util/hapCrypto.js'
-import { awaitEventOnce } from '../util/promise-utils.js'
 import * as tlv from '../util/tlv.js'
 import * as uuid from '../util/uuid.js'
 import { decodeSetupEndpointsResponse, encodeSetupEndpointsRequest, SetupEndpointsStatus } from './capabilities/setupEndpoints.js'
@@ -84,8 +86,8 @@ const HUB_PREPARE_RESPONSE: PrepareStreamResponse = {
 }
 
 // The delegate answers each preparation with the hub answer's ports, SSRCs, keys and salts.
-function answerWithHubAnswer(): MockInstance {
-  return vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(((_request: unknown, callback: PrepareStreamCallback) => {
+function answerWithHubAnswer(): Mock<(...args: any[]) => any> {
+  return mock.method(MockDelegate.prototype, 'prepareStream', ((_request: unknown, callback: PrepareStreamCallback) => {
     callback(undefined, HUB_PREPARE_RESPONSE)
   }) as () => void)
 }
@@ -115,13 +117,13 @@ function buildClosableConnection() {
   const listeners: Record<string, ((...a: unknown[]) => void)[]> = {}
   const c = {
     localAddress: '127.0.0.1',
-    getLocalAddress: vi.fn().mockReturnValue('127.0.0.1'),
-    setMaxListeners: vi.fn(),
-    getMaxListeners: vi.fn().mockReturnValue(10),
-    on: vi.fn((e: string, l: (...a: unknown[]) => void) => {
+    getLocalAddress: mock.fn(() => '127.0.0.1'),
+    setMaxListeners: mock.fn(),
+    getMaxListeners: mock.fn(() => 10),
+    on: mock.fn((e: string, l: (...a: unknown[]) => void) => {
       (listeners[e] ??= []).push(l)
     }),
-    removeListener: vi.fn((e: string, l: (...a: unknown[]) => void) => {
+    removeListener: mock.fn((e: string, l: (...a: unknown[]) => void) => {
       listeners[e] = (listeners[e] ?? []).filter(x => x !== l)
     }),
     close: () => {
@@ -185,12 +187,17 @@ function selectedConfiguration(sessionId: string, command: number, parameters: R
 // Records each stream request the delegate hears as its type and session, answering it at once.
 function recordStreamRequests(): string[] {
   const requests: string[] = []
-  vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(((request: StreamingRequest, callback: StreamRequestCallback) => {
+  mock.method(MockDelegate.prototype, 'handleStreamRequest', ((request: StreamingRequest, callback: StreamRequestCallback) => {
     requests.push(`${request.type}:${request.sessionID}`)
     callback()
   }) as () => void)
 
   return requests
+}
+
+// The stream requests a mock of the delegate was called with: each call's arguments, the callback it was handed told by its type.
+function requestsOf(handleStreamRequest: Mock<(...args: any[]) => unknown>): unknown[][] {
+  return callArguments(handleStreamRequest).map(([request, callback, ...rest]) => [request, typeof callback, ...rest])
 }
 
 describe('RTPStreamManagement', () => {
@@ -207,10 +214,10 @@ describe('RTPStreamManagement', () => {
       const controller = new CameraController(buildControllerOptions(options))
       controller.constructServices()
 
-      expect(options.audio?.codecs).toEqual([])
-      expect(options.supportedCryptoSuites).toEqual([])
+      assert.deepEqual(options.audio?.codecs, [])
+      assert.deepEqual(options.supportedCryptoSuites, [])
       // without a codec there is no audio, and that holds for every stream, not only for the first
-      expect(controller.streamManagements.map(management => management.videoOnly)).toEqual([true, true])
+      assert.deepEqual(controller.streamManagements.map(management => management.videoOnly), [true, true])
       controller.handleFactoryReset()
     })
 
@@ -227,7 +234,7 @@ describe('RTPStreamManagement', () => {
       const controller = new CameraController(buildControllerOptions(options))
       controller.constructServices()
 
-      expect(codecs).toEqual([
+      assert.deepEqual(codecs, [
         { type: AudioStreamingCodecType.OPUS, samplerate: AudioStreamingSamplerate.KHZ_16 },
         { type: AudioStreamingCodecType.OPUS, samplerate: AudioStreamingSamplerate.KHZ_24 },
       ])
@@ -250,52 +257,58 @@ describe('RTPStreamManagement', () => {
 
     it('empty video configuration should call callback with INVALID_VALUE_IN_REQUEST', () => {
       const rtp = controller.streamManagements[0] as RTPStreamManagement
-      const callback = vi.fn();
+      const callback = mock.fn();
 
       // Empty video and audio parameters decode to empty records, and every indexed buffer access (e.g.
       // `videoParameters[VideoCodecParametersTypes.PROFILE_ID][0]`) would throw outside the parse's try.
 
       (rtp as any)._handleStartStream(Buffer.alloc(0), Buffer.alloc(0), callback)
 
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toMatchObject({ hapStatus: HAPStatus.INVALID_VALUE_IN_REQUEST, name: 'UnreadableWriteError' })
+      assert.equal(callback.mock.callCount(), 1)
+
+      const { hapStatus, name } = callback.mock.calls[0].arguments[0]
+      assert.deepEqual({ hapStatus, name }, { hapStatus: HAPStatus.INVALID_VALUE_IN_REQUEST, name: 'UnreadableWriteError' })
     })
 
     it('video configuration missing CODEC_PARAMETERS should not throw', () => {
       const rtp = controller.streamManagements[0] as RTPStreamManagement
-      const callback = vi.fn()
+      const callback = mock.fn()
 
       // SelectedVideoParametersTypes.CODEC_TYPE = 0x01 is given, and CODEC_PARAMETERS, ATTRIBUTES and RTP_PARAMETERS are left out, which means the
       // inner `tlv.decode(undefined)` would throw outside the parse's try.
       const videoParameters = tlv.encode(0x01, 0x00)
 
-      expect(() => {
+      assert.doesNotThrow(() => {
         (rtp as any)._handleStartStream(videoParameters, Buffer.alloc(0), callback)
-      }).not.toThrow()
+      })
 
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toMatchObject({ hapStatus: HAPStatus.INVALID_VALUE_IN_REQUEST, name: 'UnreadableWriteError' })
+      assert.equal(callback.mock.callCount(), 1)
+
+      const { hapStatus, name } = callback.mock.calls[0].arguments[0]
+      assert.deepEqual({ hapStatus, name }, { hapStatus: HAPStatus.INVALID_VALUE_IN_REQUEST, name: 'UnreadableWriteError' })
     })
 
     it('should answer a selected stream configuration write cut short, written as a hub does, as an invalid value with one warning of the library\'s', async () => {
       const accessory = new Accessory('Camera', uuid.generate('rtp stream management spec'))
       const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions))
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
 
       accessory.configureController(camera)
 
       const characteristic = camera.streamManagements[0].getService().getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
 
       try {
-        expect(await hubWrite(accessory, characteristic, Buffer.from(startTlv(SESSION), 'base64').subarray(0, -1).toString('base64')))
-          .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        expect(warn.mock.calls).toEqual([
+        assert.equal(
+          await hubWrite(accessory, characteristic, Buffer.from(startTlv(SESSION), 'base64').subarray(0, -1).toString('base64')),
+          HAPStatus.INVALID_VALUE_IN_REQUEST,
+        )
+        assert.deepEqual(callArguments(warn), [
           [
             unreadableWriteSentence('Camera', characteristic.displayName),
           ],
         ])
       } finally {
-        warn.mockRestore()
+        warn.mock.restore()
         accessory.removeController(camera)
       }
     })
@@ -304,9 +317,9 @@ describe('RTPStreamManagement', () => {
       + 'warning of the library\'s', async () => {
       const accessory = new Accessory('Camera', uuid.generate('rtp stream management reconfigure'))
       const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions))
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
 
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+      mock.method(MockDelegate.prototype, 'prepareStream', prepareOk as () => void)
       recordStreamRequests()
       accessory.configureController(camera)
 
@@ -314,21 +327,23 @@ describe('RTPStreamManagement', () => {
       const characteristic = service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
 
       try {
-        expect(await hubWrite(accessory, service.getCharacteristic(Characteristic.SetupEndpoints), buildSetupEndpointsTlv())).toBe(HAPStatus.SUCCESS)
-        expect(await hubWrite(accessory, characteristic, selectedConfiguration(SESSION, START_SESSION, {
+        assert.equal(await hubWrite(accessory, service.getCharacteristic(Characteristic.SetupEndpoints), buildSetupEndpointsTlv()), HAPStatus.SUCCESS)
+        assert.equal(await hubWrite(accessory, characteristic, selectedConfiguration(SESSION, START_SESSION, {
           0x02: START_VIDEO_PARAMETERS,
           0x03: START_AUDIO_PARAMETERS,
-        }))).toBe(HAPStatus.SUCCESS)
-        expect(await hubWrite(accessory, characteristic, selectedConfiguration(SESSION, RECONFIGURE_SESSION, { 0x02: CUT_SHORT })))
-          .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        expect(warn.mock.calls).toEqual([
+        })), HAPStatus.SUCCESS)
+        assert.equal(
+          await hubWrite(accessory, characteristic, selectedConfiguration(SESSION, RECONFIGURE_SESSION, { 0x02: CUT_SHORT })),
+          HAPStatus.INVALID_VALUE_IN_REQUEST,
+        )
+        assert.deepEqual(callArguments(warn), [
           [
             unreadableWriteSentence('Camera', characteristic.displayName),
           ],
         ])
       } finally {
-        warn.mockRestore()
-        vi.restoreAllMocks()
+        warn.mock.restore()
+        mock.reset()
         accessory.removeController(camera)
       }
     })
@@ -349,30 +364,30 @@ describe('RTPStreamManagement', () => {
         + 'warning of the library\'s, no start reaching the delegate and a read answering as it did before', async () => {
         const accessory = new Accessory('Camera', uuid.generate('rtp stream management empty entry'))
         const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions))
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const start = Buffer.from(selectedConfiguration(SESSION, START_SESSION, {
           0x02: START_VIDEO_PARAMETERS,
           0x03: START_AUDIO_PARAMETERS,
         }), 'base64')
 
-        vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+        mock.method(MockDelegate.prototype, 'prepareStream', prepareOk as () => void)
         accessory.configureController(camera)
 
         const service = camera.streamManagements[0].getService()
         const characteristic = service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
 
         try {
-          expect(await hubWrite(accessory, service.getCharacteristic(Characteristic.SetupEndpoints), buildSetupEndpointsTlv())).toBe(HAPStatus.SUCCESS)
+          assert.equal(await hubWrite(accessory, service.getCharacteristic(Characteristic.SetupEndpoints), buildSetupEndpointsTlv()), HAPStatus.SUCCESS)
 
           const requests = recordStreamRequests()
           const before = await characteristic.handleGetRequest()
 
-          expect(await hubWrite(accessory, characteristic, withEmptyEntry(start, path).toString('base64'))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-          expect([
+          assert.equal(await hubWrite(accessory, characteristic, withEmptyEntry(start, path).toString('base64')), HAPStatus.INVALID_VALUE_IN_REQUEST)
+          assert.deepEqual([
             requests,
             await characteristic.handleGetRequest(),
-            warn.mock.calls,
-          ]).toEqual([
+            callArguments(warn),
+          ], [
             (entry === 'Command')
               ? []
               : [`stop:${SESSION}`],
@@ -384,8 +399,8 @@ describe('RTPStreamManagement', () => {
             ],
           ])
         } finally {
-          warn.mockRestore()
-          vi.restoreAllMocks()
+          warn.mock.restore()
+          mock.reset()
           accessory.removeController(camera)
         }
       })
@@ -407,38 +422,38 @@ describe('RTPStreamManagement', () => {
         + 'HAP-NodeJS\'s, nothing reaching the delegate and the session taking the start in canonical base64 after it', async () => {
         const accessory = new Accessory('Camera', uuid.generate('rtp stream management canonical'))
         const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions))
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const start = selectedConfiguration(SESSION, START_SESSION, {
           0x02: START_VIDEO_PARAMETERS,
           0x03: START_AUDIO_PARAMETERS,
         })
 
-        vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+        mock.method(MockDelegate.prototype, 'prepareStream', prepareOk as () => void)
         accessory.configureController(camera)
 
         const service = camera.streamManagements[0].getService()
         const characteristic = service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
 
         try {
-          expect(await hubWrite(accessory, service.getCharacteristic(Characteristic.SetupEndpoints), buildSetupEndpointsTlv())).toBe(HAPStatus.SUCCESS)
+          assert.equal(await hubWrite(accessory, service.getCharacteristic(Characteristic.SetupEndpoints), buildSetupEndpointsTlv()), HAPStatus.SUCCESS)
 
           const requests = recordStreamRequests()
           const before = await characteristic.handleGetRequest()
 
-          expect(await hubWrite(accessory, characteristic, rewritten(start))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-          expect(requests).toEqual([])
-          expect(await characteristic.handleGetRequest()).toBe(before)
+          assert.equal(await hubWrite(accessory, characteristic, rewritten(start)), HAPStatus.INVALID_VALUE_IN_REQUEST)
+          assert.deepEqual(requests, [])
+          assert.equal(await characteristic.handleGetRequest(), before)
 
-          expect(await hubWrite(accessory, characteristic, start)).toBe(HAPStatus.SUCCESS)
-          expect(requests).toEqual([`start:${SESSION}`])
-          expect(warn.mock.calls).toEqual([
+          assert.equal(await hubWrite(accessory, characteristic, start), HAPStatus.SUCCESS)
+          assert.deepEqual(requests, [`start:${SESSION}`])
+          assert.deepEqual(callArguments(warn), [
             [
               unreadableWriteSentence('Camera', characteristic.displayName),
             ],
           ])
         } finally {
-          warn.mockRestore()
-          vi.restoreAllMocks()
+          warn.mock.restore()
+          mock.reset()
           accessory.removeController(camera)
         }
       })
@@ -449,7 +464,7 @@ describe('RTPStreamManagement', () => {
   // table gives has a byte past them set. Each SSRC of the full width has its highest bit set, which a signed read answers as a negative number.
   describe('the widths of a selected stream configuration\'s integers', () => {
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
     })
 
     const FEWER_BYTES = {
@@ -556,9 +571,9 @@ describe('RTPStreamManagement', () => {
       const requests: StreamingRequest[] = []
       const statuses: HAPStatus[] = []
 
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
-      vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(((request: StreamingRequest, callback: StreamRequestCallback) => {
+      mock.method(console, 'warn', () => undefined)
+      mock.method(MockDelegate.prototype, 'prepareStream', prepareOk as () => void)
+      mock.method(MockDelegate.prototype, 'handleStreamRequest', ((request: StreamingRequest, callback: StreamRequestCallback) => {
         requests.push(request)
         callback()
       }) as () => void)
@@ -583,8 +598,9 @@ describe('RTPStreamManagement', () => {
       it(`should start a stream whose integers are written ${form}, handing the delegate the value of each`, async () => {
         const { statuses, requests } = await written(start(integers))
 
-        expect(statuses).toEqual([HAPStatus.SUCCESS])
-        expect(requests).toMatchObject([
+        assert.deepEqual(statuses, [HAPStatus.SUCCESS])
+        assert.equal(requests.length, 1)
+        assert.partialDeepStrictEqual(requests, [
           {
             type: StreamRequestTypes.START,
             video: {
@@ -609,8 +625,9 @@ describe('RTPStreamManagement', () => {
       it(`should reconfigure a stream whose integers are written ${form}, handing the delegate the value of each`, async () => {
         const { statuses, requests } = await written(start(TABLE_BYTES), reconfigure(integers))
 
-        expect(statuses).toEqual([HAPStatus.SUCCESS, HAPStatus.SUCCESS])
-        expect(requests).toMatchObject([
+        assert.deepEqual(statuses, [HAPStatus.SUCCESS, HAPStatus.SUCCESS])
+        assert.equal(requests.length, 2)
+        assert.partialDeepStrictEqual(requests, [
           { type: StreamRequestTypes.START },
           {
             type: StreamRequestTypes.RECONFIGURE,
@@ -653,8 +670,8 @@ describe('RTPStreamManagement', () => {
       it(`should refuse a Min RTCP Interval of two bytes for ${interval} as an invalid value`, async () => {
         const { statuses, requests } = await written(...values)
 
-        expect(statuses.at(-1)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        expect(requests.map(request => request.type)).toEqual(heard)
+        assert.equal(statuses.at(-1), HAPStatus.INVALID_VALUE_IN_REQUEST)
+        assert.deepEqual(requests.map(request => request.type), heard)
       })
     }
   })
@@ -665,7 +682,7 @@ describe('RTPStreamManagement', () => {
       controller.constructServices()
       controller.configureServices()
       const rtp = controller.streamManagements[0] as RTPStreamManagement
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(() => undefined)
+      mock.method(MockDelegate.prototype, 'prepareStream', () => undefined)
       // Each stream's key and salt is a run of bytes no other field of the request holds, so finding one in the output can only mean it was printed.
       const request = encodeSetupEndpointsRequest({
         sessionIdentifier: '11111111-1111-1111-1111-111111111111',
@@ -691,10 +708,10 @@ describe('RTPStreamManagement', () => {
 
       try {
         // @ts-expect-error: private method access
-        rtp.handleSetupEndpoints(request, vi.fn(), buildMockConnection())
+        rtp.handleSetupEndpoints(request, mock.fn(), buildMockConnection())
 
         const output = lines.join('\n')
-        expect(output).toContain('11111111-1111-1111-1111-111111111111') // the line with the session was written
+        assert.ok(output.includes('11111111-1111-1111-1111-111111111111')) // the line with the session was written
         // Every form a debug line could print a secret in: hex, the spaced hex of a buffer's inspection, base64, the raw bytes and the decimal bytes.
         for (const secret of Object.values(HUB_REQUEST_KEYS)) {
           for (const form of [
@@ -704,12 +721,12 @@ describe('RTPStreamManagement', () => {
             secret.toString('latin1'),
             [...secret].join(','),
           ]) {
-            expect(output).not.toContain(form)
+            assert.ok(!output.includes(form))
           }
         }
-        expect(output).not.toContain('<Buffer')
+        assert.ok(!output.includes('<Buffer'))
       } finally {
-        vi.restoreAllMocks()
+        mock.reset()
         controller.handleFactoryReset()
       }
     })
@@ -720,28 +737,21 @@ describe('RTPStreamManagement', () => {
       const accessory = new Accessory('Cam', uuid.generate('srtp keys in the accessory debug log'))
       const controller = new CameraController(buildControllerOptions(mockStreamingOptions))
       accessory.configureController(controller)
-      accessory._identifierCache = new IdentifierCache('AA:BB:CC:DD:EE:FF')
-      accessory._assignIDs(accessory._identifierCache)
       const setup = controller.streamManagements[0].getService().getCharacteristic(Characteristic.SetupEndpoints)
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(() => undefined)
+      mock.method(MockDelegate.prototype, 'prepareStream', prepareOk as () => void)
 
       const value = buildSetupEndpointsTlv()
       const lines = captureDebug('HAP-NodeJS:*')
 
       try {
-        // @ts-expect-error: private method access
-        accessory.handleSetCharacteristics(buildMockConnection(), {
-          characteristics: [
-            { aid: 1, iid: setup.iid!, value },
-          ],
-        }, vi.fn())
-        await new Promise(resolve => setTimeout(resolve, 10))
+        // The write is answered before the row ends, because one left unanswered keeps the accessory's wait on it running into the rows after this one.
+        assert.equal(await hubWrite(accessory, setup, value), HAPStatus.SUCCESS)
 
         const output = lines.join('\n')
-        expect(output).toContain('Processing characteristic set') // the lines were written
-        expect(output).not.toContain(value)
+        assert.ok(output.includes('Processing characteristic set')) // the lines were written
+        assert.ok(!output.includes(value))
       } finally {
-        vi.restoreAllMocks()
+        mock.reset()
         controller.handleFactoryReset()
       }
     })
@@ -763,7 +773,7 @@ describe('RTPStreamManagement', () => {
           ? new Error('could not change the resolution')
           : undefined)
       }
-      vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(handleStreamRequest as () => void)
+      mock.method(MockDelegate.prototype, 'handleStreamRequest', handleStreamRequest as () => void)
 
       const maxBitRate = Buffer.alloc(2)
       maxBitRate.writeUInt16LE(300)
@@ -774,18 +784,18 @@ describe('RTPStreamManagement', () => {
           0x04, tlv.encode(0x03, maxBitRate, 0x04, tlv.writeFloat32LE(0.5)), // rtp parameters
         ),
       ).toString('base64')
-      const callback = vi.fn()
+      const callback = mock.fn()
 
       try {
         // @ts-expect-error: private method access
         rtp._handleSelectedStreamConfigurationWrite(reconfigure, callback)
 
-        expect(callback).toHaveBeenCalledTimes(1)
-        expect(callback.mock.calls[0][0]).toBeInstanceOf(Error)
-        expect(requests).toEqual(['reconfigure', 'stop'])
-        expect(rtp.sessionIdentifier).toBeUndefined()
+        assert.equal(callback.mock.callCount(), 1)
+        assert.ok(callback.mock.calls[0].arguments[0] instanceof Error)
+        assert.deepEqual(requests, ['reconfigure', 'stop'])
+        assert.equal(rtp.sessionIdentifier, undefined)
       } finally {
-        vi.restoreAllMocks()
+        mock.reset()
         controller.handleFactoryReset()
       }
     })
@@ -793,7 +803,7 @@ describe('RTPStreamManagement', () => {
 
   describe('handleSetupEndpoints proxy rejection', () => {
     let controller: CameraController
-    let setupSpy: MockInstance
+    let setupSpy: Mock<(...args: any[]) => any>
 
     beforeEach(() => {
       const proxyOptions: CameraStreamingOptions = {
@@ -806,32 +816,32 @@ describe('RTPStreamManagement', () => {
     })
 
     afterEach(() => {
-      setupSpy?.mockRestore()
+      setupSpy?.mock.restore()
       controller.handleFactoryReset()
     })
 
     it('should free the stream and answer when the local address can not be found', () => {
       const rtp = controller.streamManagements[0] as RTPStreamManagement
       const connection = buildMockConnection()
-      vi.mocked(connection.getLocalAddress).mockImplementation(() => {
+      const getLocalAddress = connection.getLocalAddress as Mock<HAPConnection['getLocalAddress']>
+      getLocalAddress.mock.mockImplementation(() => {
         throw new Error('Could not find ipv4 address for interface en0')
       })
-      const callback = vi.fn()
+      const callback = mock.fn()
 
-      expect(() => {
+      assert.doesNotThrow(() => {
         // @ts-expect-error: private method access
         rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, connection)
-      }).not.toThrow()
+      })
 
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toBeInstanceOf(Error)
-      expect(rtp.streamStatus).toBe(0) // StreamingStatus.AVAILABLE
-      expect(rtp.sessionIdentifier).toBeUndefined()
+      assert.equal(callback.mock.callCount(), 1)
+      assert.ok(callback.mock.calls[0].arguments[0] instanceof Error)
+      assert.equal(rtp.streamStatus, 0) // StreamingStatus.AVAILABLE
+      assert.equal(rtp.sessionIdentifier, undefined)
     })
 
     it('should fail gracefully when RTPProxy.setup rejects', async () => {
-      setupSpy = vi.spyOn(RTPProxy.prototype, 'setup')
-        .mockImplementation(() => Promise.reject(new Error('socket creation failed')))
+      setupSpy = mock.method(RTPProxy.prototype, 'setup', () => Promise.reject(new Error('socket creation failed')))
 
       const rtp = controller.streamManagements[0] as RTPStreamManagement
       const error = await new Promise<Error | undefined>((resolve) => {
@@ -841,24 +851,23 @@ describe('RTPStreamManagement', () => {
         }, buildMockConnection())
       })
 
-      expect(error).toBeInstanceOf(Error)
-      expect(error!.message).toBe('socket creation failed')
+      assert.ok(error instanceof Error)
+      assert.equal(error!.message, 'socket creation failed')
     })
 
     it('answers a read with an ERROR status when proxy setup rejects', async () => {
-      setupSpy = vi.spyOn(RTPProxy.prototype, 'setup')
-        .mockImplementation(() => Promise.reject(new Error('bind failed')))
+      setupSpy = mock.method(RTPProxy.prototype, 'setup', () => Promise.reject(new Error('bind failed')))
 
       const rtp = controller.streamManagements[0] as RTPStreamManagement
       const setupEndpoints = rtp.service.getCharacteristic(Characteristic.SetupEndpoints)
       const connection = buildMockConnection()
 
-      await expect(setupEndpoints.handleSetRequest(buildSetupEndpointsTlv(), connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      await assert.rejects(setupEndpoints.handleSetRequest(buildSetupEndpointsTlv(), connection), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
 
       const response = await setupEndpoints.handleGetRequest(connection) as string
       const decoded = tlv.decode(Buffer.from(response, 'base64'))
       // SetupEndpointsResponseTypes.STATUS = 0x02; SetupEndpointsStatus.ERROR = 0x02
-      expect(decoded[0x02].readUInt8(0)).toBe(0x02)
+      assert.equal(decoded[0x02].readUInt8(0), 0x02)
     })
   })
 
@@ -875,49 +884,56 @@ describe('RTPStreamManagement', () => {
     })
 
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
       controller.handleFactoryReset()
     })
 
     it('should not ask the delegate to prepare the ended session, also when the next session started', async () => {
       const bound: (() => void)[] = []
-      vi.spyOn(RTPProxy.prototype, 'setup').mockImplementation(() => new Promise<void>(resolve => bound.push(resolve)))
-      vi.spyOn(RTPProxy.prototype, 'incomingRTPPort').mockReturnValue(10000)
-      vi.spyOn(RTPProxy.prototype, 'incomingRTCPPort').mockReturnValue(10001)
-      const prepareStream = vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(() => undefined)
-      const handleStreamRequest = vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(() => undefined)
+      mock.method(RTPProxy.prototype, 'setup', () => new Promise<void>(resolve => bound.push(resolve)))
+      mock.method(RTPProxy.prototype, 'incomingRTPPort', () => 10000)
+      mock.method(RTPProxy.prototype, 'incomingRTCPPort', () => 10001)
+      const prepareStream = mock.method(MockDelegate.prototype, 'prepareStream', () => undefined)
+      const handleStreamRequest = mock.method(MockDelegate.prototype, 'handleStreamRequest', () => undefined)
 
       const rtp = controller.streamManagements[0] as RTPStreamManagement
-      const first = vi.fn()
-      const second = vi.fn()
+      const first = mock.fn()
+      const second = mock.fn()
       const firstConnection = buildClosableConnection()
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), first, firstConnection)
       firstConnection.close() // the HAP connection closes while the sockets are bound, and the delegate hears STOP
-      expect(handleStreamRequest).toHaveBeenCalledExactlyOnceWith({
-        sessionID: '11111111-1111-1111-1111-111111111111',
-        type: StreamRequestTypes.STOP,
-      }, expect.any(Function))
+      assert.deepEqual(requestsOf(handleStreamRequest), [
+        [
+          {
+            sessionID: '11111111-1111-1111-1111-111111111111',
+            type: StreamRequestTypes.STOP,
+          },
+          'function',
+        ],
+      ])
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, '22222222-2222-2222-2222-222222222222'), second, buildMockConnection())
 
-      expect(bound).toHaveLength(4) // video and audio of both sessions
+      assert.equal(bound.length, 4) // video and audio of both sessions
       // the sockets of the ended session are ready last
       for (const resolve of bound.reverse()) {
         resolve()
       }
       await new Promise(resolve => setImmediate(resolve))
 
-      expect(first).toHaveBeenCalledExactlyOnceWith(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(prepareStream).toHaveBeenCalledTimes(1)
-      expect((prepareStream.mock.calls[0] as unknown[])[0]).toMatchObject({
+      assert.deepEqual(callArguments(first), [
+        [HAPStatus.SERVICE_COMMUNICATION_FAILURE],
+      ])
+      assert.equal(prepareStream.mock.callCount(), 1)
+      assert.partialDeepStrictEqual((prepareStream.mock.calls[0]?.arguments as unknown[])[0], {
         sessionID: '22222222-2222-2222-2222-222222222222',
         video: { proxy_rtp: 10000, proxy_rtcp: 10001 },
         audio: { proxy_rtp: 10000, proxy_rtcp: 10001 },
       })
-      expect(second).not.toHaveBeenCalled() // still waits for the delegate
-      expect(handleStreamRequest).toHaveBeenCalledTimes(1)
+      assert.equal(second.mock.callCount(), 0) // still waits for the delegate
+      assert.equal(handleStreamRequest.mock.callCount(), 1)
     })
   })
 
@@ -936,25 +952,27 @@ describe('RTPStreamManagement', () => {
 
     it('should reject a request without ports and not keep the stream busy', async () => {
       const rtp = controller.streamManagements[0] as RTPStreamManagement
-      const callback = vi.fn()
+      const callback = mock.fn()
 
-      expect(() => {
+      assert.doesNotThrow(() => {
         // @ts-expect-error: private method access
         rtp.handleSetupEndpoints(buildSetupEndpointsTlv(false), callback, buildMockConnection())
-      }).not.toThrow()
+      })
 
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toMatchObject({ hapStatus: HAPStatus.INVALID_VALUE_IN_REQUEST, name: 'UnreadableWriteError' })
-      expect(rtp.streamStatus).toBe(0) // StreamingStatus.AVAILABLE
-      expect(rtp.sessionIdentifier).toBeUndefined()
+      assert.equal(callback.mock.callCount(), 1)
+
+      const { hapStatus, name } = callback.mock.calls[0].arguments[0]
+      assert.deepEqual({ hapStatus, name }, { hapStatus: HAPStatus.INVALID_VALUE_IN_REQUEST, name: 'UnreadableWriteError' })
+      assert.equal(rtp.streamStatus, 0) // StreamingStatus.AVAILABLE
+      assert.equal(rtp.sessionIdentifier, undefined)
 
       // the next valid request must not be answered with BUSY
       const setupEndpoints = rtp.service.getCharacteristic(Characteristic.SetupEndpoints)
       const connection = buildMockConnection()
-      await expect(setupEndpoints.handleSetRequest(buildSetupEndpointsTlv(), connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      await assert.rejects(setupEndpoints.handleSetRequest(buildSetupEndpointsTlv(), connection), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       const decoded = tlv.decode(Buffer.from(await setupEndpoints.handleGetRequest(connection) as string, 'base64'))
       // SetupEndpointsResponseTypes.STATUS = 0x02; SetupEndpointsStatus.BUSY = 0x01
-      expect(decoded[0x02].readUInt8(0)).not.toBe(0x01)
+      assert.notEqual(decoded[0x02].readUInt8(0), 0x01)
     })
   })
 
@@ -968,13 +986,13 @@ describe('RTPStreamManagement', () => {
     })
 
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
       controller.handleFactoryReset()
     })
 
     it('should answer busy to the connection which asked and keep the response of the active session', async () => {
       const rtp = controller.streamManagements[0] as RTPStreamManagement
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(((_request: unknown, callback: PrepareStreamCallback) => callback(undefined, {
+      mock.method(MockDelegate.prototype, 'prepareStream', ((_request: unknown, callback: PrepareStreamCallback) => callback(undefined, {
         video: {
           port: 5000,
           ssrc: 1,
@@ -998,27 +1016,27 @@ describe('RTPStreamManagement', () => {
       await characteristic.handleSetRequest(buildSetupEndpointsTlv(true, sessionA), connectionA)
       const responseA = await read(connectionA)
       // SetupEndpointsResponseTypes: SESSION_ID = 0x01, STATUS = 0x02; SetupEndpointsStatus: SUCCESS = 0x00, BUSY = 0x01
-      expect(uuid.unparse(responseA[0x01])).toBe(sessionA)
-      expect(responseA[0x02].readUInt8(0)).toBe(0x00)
+      assert.equal(uuid.unparse(responseA[0x01]), sessionA)
+      assert.equal(responseA[0x02].readUInt8(0), 0x00)
 
-      await expect(characteristic.handleSetRequest(buildSetupEndpointsTlv(true, sessionB), connectionB)).resolves.toBeUndefined()
+      assert.equal(await characteristic.handleSetRequest(buildSetupEndpointsTlv(true, sessionB), connectionB), undefined)
 
       // the controller which asked reads the answer for its own request, like before
       const responseB = await read(connectionB)
-      expect(uuid.unparse(responseB[0x01])).toBe(sessionB)
-      expect(responseB[0x02].readUInt8(0)).toBe(0x01)
-      expect(Object.keys(responseB)).toEqual(['1', '2'])
+      assert.equal(uuid.unparse(responseB[0x01]), sessionB)
+      assert.equal(responseB[0x02].readUInt8(0), 0x01)
+      assert.deepEqual(Object.keys(responseB), ['1', '2'])
 
       // the session which holds the stream still has its response
-      expect(await read(connectionA)).toEqual(responseA)
-      expect(await read(connectionB)).toEqual(responseB)
+      assert.deepEqual(await read(connectionA), responseA)
+      assert.deepEqual(await read(connectionB), responseB)
 
       // once the stream is free again, everybody reads the default response, like before
       // @ts-expect-error: private method access
       rtp.handleSessionClosed()
       const idle = await read(buildMockConnection())
-      expect(await read(connectionB)).toEqual(idle)
-      expect(await read(connectionA)).toEqual(idle)
+      assert.deepEqual(await read(connectionB), idle)
+      assert.deepEqual(await read(connectionA), idle)
     })
   })
 
@@ -1032,19 +1050,19 @@ describe('RTPStreamManagement', () => {
     })
 
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
       controller.handleFactoryReset()
     })
 
     it('should answer a setup with an error when the delegate gives neither an error nor a response', async () => {
       const rtp = controller.streamManagements[0] as RTPStreamManagement
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(((_request: unknown, callback: PrepareStreamCallback) => {
+      mock.method(MockDelegate.prototype, 'prepareStream', ((_request: unknown, callback: PrepareStreamCallback) => {
         callback()
       }) as () => void)
 
       const result = await new Promise(resolve => (rtp as any).handleSetupEndpoints(buildSetupEndpointsTlv(), (error: unknown) => resolve(error), buildMockConnection()))
-      expect(result).toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(rtp.sessionIdentifier).toBeUndefined()
+      assert.equal(result, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(rtp.sessionIdentifier, undefined)
     })
 
     for (const [what, answer, stops] of [
@@ -1078,37 +1096,46 @@ describe('RTPStreamManagement', () => {
         const prepareStream = (_request: unknown, callback: PrepareStreamCallback) => {
           prepareCallbacks.push(callback)
         }
-        vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareStream as () => void)
-        const handleStreamRequest = vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(() => undefined)
+        mock.method(MockDelegate.prototype, 'prepareStream', prepareStream as () => void)
+        const handleStreamRequest = mock.method(MockDelegate.prototype, 'handleStreamRequest', () => undefined)
         const characteristic = rtp.getService().getCharacteristic(Characteristic.SetupEndpoints)
         const answers = async (connections: HAPConnection[]) => Promise.all(connections.map(async connection => characteristic.handleGetRequest(connection)))
         const sessionA = '11111111-1111-1111-1111-111111111111'
         const sessionB = '22222222-2222-2222-2222-222222222222'
         const connectionA = buildClosableConnection()
         const connectionB = buildMockConnection()
-        const callbackA = vi.fn()
-        const callbackB = vi.fn()
+        const callbackA = mock.fn()
+        const callbackB = mock.fn()
 
         // each write goes through the characteristic, which holds the answer its connection reads
         characteristic.handleSetRequest(buildSetupEndpointsTlv(true, sessionA), connectionA).then(() => callbackA(), callbackA)
-        await waitFor(() => expect(prepareCallbacks).toHaveLength(1))
+        await waitFor(() => assert.equal(prepareCallbacks.length, 1))
         connectionA.close() // the HAP connection closes while the delegate is still preparing, and the delegate hears STOP
-        expect(handleStreamRequest).toHaveBeenCalledExactlyOnceWith({ sessionID: sessionA, type: StreamRequestTypes.STOP }, expect.any(Function))
+        assert.deepEqual(requestsOf(handleStreamRequest), [
+          [
+            { sessionID: sessionA, type: StreamRequestTypes.STOP },
+            'function',
+          ],
+        ])
         characteristic.handleSetRequest(buildSetupEndpointsTlv(true, sessionB), connectionB).then(() => callbackB(), callbackB)
-        await waitFor(() => expect(prepareCallbacks).toHaveLength(2))
+        await waitFor(() => assert.equal(prepareCallbacks.length, 2))
         const answersBefore = await answers([connectionA, connectionB])
 
         answer(prepareCallbacks[0]) // the late answer for the first session
 
-        await waitFor(() => expect(callbackA).toHaveBeenCalledExactlyOnceWith(HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+        await waitFor(() => assert.deepEqual(callArguments(callbackA), [
+          [HAPStatus.SERVICE_COMMUNICATION_FAILURE],
+        ]))
         await settle()
         // A late success leaves the delegate streaming for the ended session, which it is told to stop once more. A late error hears nothing more.
-        expect(handleStreamRequest.mock.calls.map(call => (call as unknown[])[0]))
-          .toEqual(Array.from({ length: stops }, () => ({ sessionID: sessionA, type: StreamRequestTypes.STOP })))
-        expect(callbackB).not.toHaveBeenCalled()
-        expect(rtp.sessionIdentifier).toEqual(sessionB)
-        expect(rtp.streamStatus).toBe(1) // StreamingStatus.IN_USE
-        expect(await answers([connectionA, connectionB])).toEqual(answersBefore)
+        assert.deepEqual(
+          callArguments(handleStreamRequest).map(call => (call as unknown[])[0]),
+          Array.from({ length: stops }, () => ({ sessionID: sessionA, type: StreamRequestTypes.STOP })),
+        )
+        assert.equal(callbackB.mock.callCount(), 0)
+        assert.deepEqual(rtp.sessionIdentifier, sessionB)
+        assert.equal(rtp.streamStatus, 1) // StreamingStatus.IN_USE
+        assert.deepEqual(await answers([connectionA, connectionB]), answersBefore)
       })
     }
 
@@ -1125,37 +1152,39 @@ describe('RTPStreamManagement', () => {
           },
         }), 1)
       }
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareStream as () => void)
+      mock.method(MockDelegate.prototype, 'prepareStream', prepareStream as () => void)
 
       const setupEndpoints = rtp.service.getCharacteristic(Characteristic.SetupEndpoints)
       const connection = buildMockConnection()
       const errors: Error[] = []
       const onUncaught = (error: Error) => errors.push(error)
       process.on('uncaughtException', onUncaught)
+      fakeTime.install()
 
       // The write must settle: a callback the management never calls fails the row rather than its timeout.
-      let timer: ReturnType<typeof setTimeout> | undefined
       const neverAnswered = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error('SetupEndpoints callback was never called')), 500)
+        setTimeout(() => reject(new Error('SetupEndpoints callback was never called')), 500)
       })
 
       try {
-        await expect(Promise.race([
-          setupEndpoints.handleSetRequest(buildSetupEndpointsTlv(), connection),
+        const written = setupEndpoints.handleSetRequest(buildSetupEndpointsTlv(), connection)
+        const advanced = fakeTime.advanceAsync(500)
+
+        await assert.rejects(Promise.race([
+          written,
           neverAnswered,
-        ]))
-          .rejects
-          .toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        ]), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await advanced
       } finally {
-        clearTimeout(timer)
+        fakeTime.uninstall()
         process.off('uncaughtException', onUncaught)
       }
 
-      expect(errors).toEqual([])
-      expect(rtp.streamStatus).toBe(0) // StreamingStatus.AVAILABLE
+      assert.deepEqual(errors, [])
+      assert.equal(rtp.streamStatus, 0) // StreamingStatus.AVAILABLE
       const decoded = tlv.decode(Buffer.from(await setupEndpoints.handleGetRequest(connection) as string, 'base64'))
       // SetupEndpointsResponseTypes.STATUS = 0x02; SetupEndpointsStatus.ERROR = 0x02
-      expect(decoded[0x02].readUInt8(0)).toBe(0x02)
+      assert.equal(decoded[0x02].readUInt8(0), 0x02)
     })
   })
 
@@ -1164,7 +1193,7 @@ describe('RTPStreamManagement', () => {
 
     let controller: CameraController
     let rtp: RTPStreamManagement
-    let prepareStream: MockInstance
+    let prepareStream: Mock<(...args: any[]) => any>
 
     beforeEach(() => {
       controller = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions))
@@ -1175,7 +1204,7 @@ describe('RTPStreamManagement', () => {
     })
 
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
       controller.handleFactoryReset()
     })
 
@@ -1184,7 +1213,7 @@ describe('RTPStreamManagement', () => {
       return {
         ...buildMockConnection(),
         localAddress: ACCESSORY_ADDRESS,
-        getLocalAddress: vi.fn().mockReturnValue(ACCESSORY_ADDRESS),
+        getLocalAddress: mock.fn(() => ACCESSORY_ADDRESS),
       } as unknown as HAPConnection
     }
 
@@ -1200,9 +1229,9 @@ describe('RTPStreamManagement', () => {
       const connection = hubConnection()
       await writeSetupEndpoints(SETUP_ENDPOINTS_HUB_REQUEST, connection)
 
-      await expect(readSetupEndpoints(connection)).resolves.toBe(SETUP_ENDPOINTS_HUB_ANSWER)
-      expect(prepareStream).toHaveBeenCalledTimes(1)
-      expect(prepareStream.mock.calls[0][0]).toEqual({
+      assert.equal(await readSetupEndpoints(connection), SETUP_ENDPOINTS_HUB_ANSWER)
+      assert.equal(prepareStream.mock.callCount(), 1)
+      assert.deepEqual(prepareStream.mock.calls[0].arguments[0], {
         sessionID: HUB_SESSION,
         sourceAddress: ACCESSORY_ADDRESS,
         targetAddress: '192.0.2.19',
@@ -1229,34 +1258,34 @@ describe('RTPStreamManagement', () => {
       await writeSetupEndpoints(buildSetupEndpointsTlv(), first)
       await writeSetupEndpoints(buildSetupEndpointsTlv(), second)
 
-      expect(decodeSetupEndpointsResponse(await readSetupEndpoints(first) as string)).toMatchObject({
+      assert.partialDeepStrictEqual(decodeSetupEndpointsResponse(await readSetupEndpoints(first) as string), {
         status: SetupEndpointsStatus.SUCCESS,
         sessionIdentifier: '11111111-1111-1111-1111-111111111111',
       })
-      await expect(readSetupEndpoints(second)).resolves.toBe('ARARERERERERERERERERERERAgEB')
+      assert.equal(await readSetupEndpoints(second), 'ARARERERERERERERERERERERAgEB')
 
       rtp.forceStop()
 
-      await expect(readSetupEndpoints(first)).resolves.toBe('AgEC')
-      await expect(readSetupEndpoints(second)).resolves.toBe('AgEC')
-      await expect(readSetupEndpoints(neverWrote)).resolves.toBe('AgEC')
+      assert.equal(await readSetupEndpoints(first), 'AgEC')
+      assert.equal(await readSetupEndpoints(second), 'AgEC')
+      assert.equal(await readSetupEndpoints(neverWrote), 'AgEC')
     })
 
     it('releases a held answer at a factory reset, its writer then reading an error, and another at destroy, which leaves no listener of its own', async () => {
-      vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(() => undefined)
+      mock.method(MockDelegate.prototype, 'handleStreamRequest', () => undefined)
       const reset = hubConnection()
       const destroyed = hubConnection()
 
       await writeSetupEndpoints(SETUP_ENDPOINTS_HUB_REQUEST, reset)
-      await expect(readSetupEndpoints(reset)).resolves.toBe(SETUP_ENDPOINTS_HUB_ANSWER)
+      assert.equal(await readSetupEndpoints(reset), SETUP_ENDPOINTS_HUB_ANSWER)
 
       rtp.handleFactoryReset()
 
-      await expect(readSetupEndpoints(reset)).resolves.toBe('AgEC')
+      assert.equal(await readSetupEndpoints(reset), 'AgEC')
 
       // The reset ended the session with one STOP. The next writer prepares anew and holds a success answer.
       await writeSetupEndpoints(buildSetupEndpointsTlv(), destroyed)
-      expect(decodeSetupEndpointsResponse(await readSetupEndpoints(destroyed) as string)).toMatchObject({
+      assert.partialDeepStrictEqual(decodeSetupEndpointsResponse(await readSetupEndpoints(destroyed) as string), {
         status: SetupEndpointsStatus.SUCCESS,
         sessionIdentifier: '11111111-1111-1111-1111-111111111111',
       })
@@ -1265,18 +1294,21 @@ describe('RTPStreamManagement', () => {
 
       // The destroy released the held answer and then every listener the management added, which means a read reaches the characteristic's own value, and
       // each characteristic keeps only its service's own change listener.
-      await expect(readSetupEndpoints(destroyed)).resolves.toBe('')
+      assert.equal(await readSetupEndpoints(destroyed), '')
       for (const characteristic of rtp.service.characteristics) {
-        expect([CharacteristicEventTypes.GET, CharacteristicEventTypes.SET, CharacteristicEventTypes.CHANGE].map(event => characteristic.listenerCount(event)))
-          .toEqual([0, 0, 1])
+        assert.deepEqual(
+          [CharacteristicEventTypes.GET, CharacteristicEventTypes.SET, CharacteristicEventTypes.CHANGE].map(event => characteristic.listenerCount(event)),
+          [0, 0, 1],
+        )
       }
     })
 
     it('holds no answer from a prepare that settles after the stream turns off: its writer is refused then and reads an error once it is back on', async () => {
-      const handleStreamRequest = vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(() => undefined)
+      const handleStreamRequest = mock.method(MockDelegate.prototype, 'handleStreamRequest', () => undefined)
       const connection = hubConnection()
+      const on = connection.on as Mock<HAPConnection['on']>
       const prepared = new Promise<PrepareStreamCallback>((resolve) => {
-        prepareStream.mockImplementationOnce((_request: unknown, callback: PrepareStreamCallback) => resolve(callback))
+        prepareStream.mock.mockImplementationOnce((_request: unknown, callback: PrepareStreamCallback) => resolve(callback))
       })
       const written = rtp.service.getCharacteristic(Characteristic.SetupEndpoints).handleSetRequest(SETUP_ENDPOINTS_HUB_REQUEST, connection)
       const answer = await prepared
@@ -1284,59 +1316,74 @@ describe('RTPStreamManagement', () => {
       rtp.service.updateCharacteristic(Characteristic.Active, false)
       answer(undefined, HUB_PREPARE_RESPONSE)
 
-      expect(handleStreamRequest).not.toHaveBeenCalled()
-      await expect(written).resolves.toBeUndefined()
-      await expect(readSetupEndpoints(connection)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.equal(handleStreamRequest.mock.callCount(), 0)
+      assert.equal(await written, undefined)
+      await assert.rejects(readSetupEndpoints(connection), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       // The session ends with one STOP, sent once the prepare callback has returned, and its close listener stays the connection's only one, because the
       // late answer holds nothing.
-      expect(rtp.streamStatus).toBe(0)
-      expect(handleStreamRequest).toHaveBeenCalledTimes(1)
-      expect(handleStreamRequest).toHaveBeenCalledWith({ sessionID: HUB_SESSION, type: StreamRequestTypes.STOP }, expect.any(Function))
-      expect(connection.on).toHaveBeenCalledTimes(1)
+      assert.equal(rtp.streamStatus, 0)
+      assert.equal(handleStreamRequest.mock.callCount(), 1)
+      assert.deepEqual(requestsOf(handleStreamRequest), [
+        [
+          { sessionID: HUB_SESSION, type: StreamRequestTypes.STOP },
+          'function',
+        ],
+      ])
+      assert.equal(on.mock.callCount(), 1)
 
       rtp.service.updateCharacteristic(Characteristic.Active, true)
 
-      await expect(readSetupEndpoints(connection)).resolves.toBe('AgEC')
+      assert.equal(await readSetupEndpoints(connection), 'AgEC')
 
       const second = hubConnection()
       await writeSetupEndpoints(SETUP_ENDPOINTS_HUB_REQUEST, second)
 
-      await expect(readSetupEndpoints(second)).resolves.toBe(SETUP_ENDPOINTS_HUB_ANSWER)
+      assert.equal(await readSetupEndpoints(second), SETUP_ENDPOINTS_HUB_ANSWER)
     })
 
     it('tells the delegate stop once for a live session at a force-stop and never for a stream without one', async () => {
-      const handleStreamRequest = vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(() => undefined)
+      const handleStreamRequest = mock.method(MockDelegate.prototype, 'handleStreamRequest', () => undefined)
 
       rtp.forceStop()
 
-      expect(handleStreamRequest).not.toHaveBeenCalled()
+      assert.equal(handleStreamRequest.mock.callCount(), 0)
 
       await writeSetupEndpoints(SETUP_ENDPOINTS_HUB_REQUEST)
       rtp.forceStop()
       rtp.forceStop()
 
-      expect(handleStreamRequest).toHaveBeenCalledTimes(1)
-      expect(handleStreamRequest).toHaveBeenCalledWith({ sessionID: HUB_SESSION, type: StreamRequestTypes.STOP }, expect.any(Function))
-      expect(rtp.streamStatus).toBe(0)
+      assert.equal(handleStreamRequest.mock.callCount(), 1)
+      assert.deepEqual(requestsOf(handleStreamRequest), [
+        [
+          { sessionID: HUB_SESSION, type: StreamRequestTypes.STOP },
+          'function',
+        ],
+      ])
+      assert.equal(rtp.streamStatus, 0)
     })
 
     it('tells the delegate stop once for a live session at a factory reset', async () => {
-      const handleStreamRequest = vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(() => undefined)
+      const handleStreamRequest = mock.method(MockDelegate.prototype, 'handleStreamRequest', () => undefined)
       await writeSetupEndpoints(SETUP_ENDPOINTS_HUB_REQUEST)
 
       rtp.handleFactoryReset()
       rtp.handleFactoryReset()
 
-      expect(handleStreamRequest).toHaveBeenCalledTimes(1)
-      expect(handleStreamRequest).toHaveBeenCalledWith({ sessionID: HUB_SESSION, type: StreamRequestTypes.STOP }, expect.any(Function))
-      expect(rtp.streamStatus).toBe(0)
+      assert.equal(handleStreamRequest.mock.callCount(), 1)
+      assert.deepEqual(requestsOf(handleStreamRequest), [
+        [
+          { sessionID: HUB_SESSION, type: StreamRequestTypes.STOP },
+          'function',
+        ],
+      ])
+      assert.equal(rtp.streamStatus, 0)
     })
 
     it('prepares a stream from one-byte ports and an ipv6 address', async () => {
       await writeSetupEndpoints(SETUP_ENDPOINTS_NARROW_PORTS)
 
-      expect(prepareStream).toHaveBeenCalledTimes(1)
-      expect(prepareStream.mock.calls[0][0]).toMatchObject({
+      assert.equal(prepareStream.mock.callCount(), 1)
+      assert.partialDeepStrictEqual(prepareStream.mock.calls[0].arguments[0], {
         targetAddress: 'fe80::1',
         addressVersion: 'ipv6',
         video: { port: 80 },
@@ -1347,10 +1394,10 @@ describe('RTPStreamManagement', () => {
     it('prepares a stream under the disabled suite with zero-length keys and salts', async () => {
       await writeSetupEndpoints(SETUP_ENDPOINTS_DISABLED_SUITE)
 
-      const { audio, video } = prepareStream.mock.calls[0][0] as PrepareStreamRequest
+      const { audio, video } = prepareStream.mock.calls[0].arguments[0] as PrepareStreamRequest
       for (const source of [video, audio]) {
-        expect(source.srtp_key).toEqual(Buffer.alloc(0))
-        expect(source.srtp_salt).toEqual(Buffer.alloc(0))
+        assert.deepEqual(source.srtp_key, Buffer.alloc(0))
+        assert.deepEqual(source.srtp_salt, Buffer.alloc(0))
       }
     })
 
@@ -1360,15 +1407,15 @@ describe('RTPStreamManagement', () => {
       await writeSetupEndpoints(SETUP_ENDPOINTS_HUB_REQUEST)
 
       const output = messages.join('\n')
-      expect(output).not.toContain('<Buffer')
+      assert.ok(!output.includes('<Buffer'))
       for (const secret of Object.values(HUB_REQUEST_KEYS)) {
-        expect(output).not.toContain(secret.toString('hex'))
-        expect(output).not.toContain(secret.toString('base64'))
+        assert.ok(!output.includes(secret.toString('hex')))
+        assert.ok(!output.includes(secret.toString('base64')))
       }
-      expect(output).toMatch(/Video Master Key Length: +16\b/)
-      expect(output).toMatch(/Video Master Salt Length: +14\b/)
-      expect(output).toMatch(/Audio Master Key Length: +16\b/)
-      expect(output).toMatch(/Audio Master Salt Length: +14\b/)
+      assert.match(output, /Video Master Key Length: +16\b/)
+      assert.match(output, /Video Master Salt Length: +14\b/)
+      assert.match(output, /Audio Master Key Length: +16\b/)
+      assert.match(output, /Audio Master Salt Length: +14\b/)
     })
   })
 
@@ -1379,12 +1426,12 @@ describe('RTPStreamManagement', () => {
     }
 
     it('advertises AgEA for srtp, AgEC without it and for an empty suite list, and both suites delimited', () => {
-      expect(advertised({ srtp: true })).toBe('AgEA')
-      expect(advertised({ srtp: false })).toBe('AgEC')
-      expect(advertised({ supportedCryptoSuites: [] })).toBe('AgEC')
-      expect(advertised({
+      assert.equal(advertised({ srtp: true }), 'AgEA')
+      assert.equal(advertised({ srtp: false }), 'AgEC')
+      assert.equal(advertised({ supportedCryptoSuites: [] }), 'AgEC')
+      assert.equal(advertised({
         supportedCryptoSuites: [SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80, SRTPCryptoSuites.NONE],
-      })).toBe('AgEAAAACAQI=')
+      }), 'AgEAAAACAQI=')
     })
   })
 
@@ -1405,7 +1452,7 @@ describe('RTPStreamManagement', () => {
       accessoryInfo.displayName = 'Camera'
       accessoryInfo.category = Categories.IP_CAMERA
       accessoryInfo.pincode = '031-45-154'
-      accessoryInfo.save = vi.fn()
+      accessoryInfo.save = mock.fn()
 
       const clientKeyPair = generateEd25519KeyPair()
       clientInfo = {
@@ -1416,7 +1463,8 @@ describe('RTPStreamManagement', () => {
       accessoryInfo.addPairedClient(clientUsername, clientInfo.publicKey, PermissionTypes.ADMIN)
 
       // The published accessory loads the paired record above in place of a stored one, as the published switch service of the Accessory spec does.
-      vi.spyOn(AccessoryInfo, 'load').mockReturnValue(accessoryInfo)
+      const paired = accessoryInfo
+      mock.method(AccessoryInfo, 'load', () => paired)
       answerWithHubAnswer()
 
       accessory = new Accessory('Camera', uuid.generate('setup endpoints over paired connections'))
@@ -1430,21 +1478,18 @@ describe('RTPStreamManagement', () => {
         client.destroy()
       }
       await accessory.destroy()
-      vi.restoreAllMocks()
+      mock.reset()
     })
 
     // Publishes the camera and answers the port its server listens on.
     async function publishCamera(): Promise<number> {
-      const listening: Promise<[port: number, hostname: string]> = awaitEventOnce(accessory, AccessoryEventTypes.LISTENING)
-      await accessory.publish({
+      return publishOnLoopback(accessory, {
         username: serverUsername,
         pincode: accessoryInfo.pincode,
         category: Categories.IP_CAMERA,
         advertiser: MDNSAdvertiser.BONJOUR,
         port: 0,
       })
-
-      return (await listening)[0]
     }
 
     // A connection that pair-verifies with the published accessory, as a hub's does, and keeps its encrypted session.
@@ -1484,11 +1529,11 @@ describe('RTPStreamManagement', () => {
           : ''
       }
 
-      expect(decodeSetupEndpointsResponse(await read(writer))).toMatchObject({
+      assert.partialDeepStrictEqual(decodeSetupEndpointsResponse(await read(writer)), {
         status: SetupEndpointsStatus.SUCCESS,
         sessionIdentifier: HUB_SESSION,
       })
-      expect(await read(other)).toBe('AgEC')
+      assert.equal(await read(other), 'AgEC')
     })
 
     it('answers a read of Setup Endpoints and Selected RTP Stream Configuration with 207 and -70412 while the camera is off', async () => {
@@ -1503,9 +1548,9 @@ describe('RTPStreamManagement', () => {
 
       const { statusCode, body } = await client.sendCharacteristicRead(ids)
 
-      expect(statusCode).toBe(HAPHTTPCode.MULTI_STATUS)
-      expect(body.characteristics).toHaveLength(ids.length)
-      expect(body.characteristics).toEqual(expect.arrayContaining(ids.map(id => ({ ...id, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE }))))
+      assert.equal(statusCode, HAPHTTPCode.MULTI_STATUS)
+      assert.equal(body.characteristics.length, ids.length)
+      assert.ok(ids.every(id => body.characteristics.some(data => isDeepStrictEqual(data, { ...id, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE }))))
     })
   })
 
@@ -1515,10 +1560,10 @@ describe('RTPStreamManagement', () => {
       controller.constructServices()
       controller.configureServices()
       const rtp = controller.streamManagements[0] as RTPStreamManagement
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+      mock.method(MockDelegate.prototype, 'prepareStream', prepareOk as () => void)
       const pending: ((e?: Error) => void)[] = []
       const requests: string[] = []
-      vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(((req: { type: string, sessionID: string }, cb: (e?: Error) => void) => {
+      mock.method(MockDelegate.prototype, 'handleStreamRequest', ((req: { type: string, sessionID: string }, cb: (e?: Error) => void) => {
         requests.push(`${req.type}:${req.sessionID.slice(0, 4)}`)
         pending.push(cb)
       }) as () => void)
@@ -1528,17 +1573,17 @@ describe('RTPStreamManagement', () => {
       const connB = buildClosableConnection()
       try {
         await new Promise<void>(r => (rtp as any).handleSetupEndpoints(buildSetupEndpointsTlv(true, A), () => r(), connA))
-        const endCb = vi.fn();
+        const endCb = mock.fn();
         (rtp as any)._handleSelectedStreamConfigurationWrite(startTlv(A, 0x00), endCb) // END_SESSION
-        expect(rtp.sessionIdentifier).toBeUndefined()
+        assert.equal(rtp.sessionIdentifier, undefined)
         await new Promise<void>(r => (rtp as any).handleSetupEndpoints(buildSetupEndpointsTlv(true, B), () => r(), connB))
-        expect(rtp.sessionIdentifier, 'after B setup').toBe(B)
+        assert.equal(rtp.sessionIdentifier, B, 'after B setup')
         pending[0](new Error('ffmpeg kill failed')) // the delegate answers A's stop late, with an error
-        expect(endCb).toHaveBeenCalledTimes(1)
-        expect(requests).toEqual(['stop:1111'])
-        expect(rtp.sessionIdentifier, 'final').toBe(B)
+        assert.equal(endCb.mock.callCount(), 1)
+        assert.deepEqual(requests, ['stop:1111'])
+        assert.equal(rtp.sessionIdentifier, B, 'final')
       } finally {
-        vi.restoreAllMocks()
+        mock.reset()
         controller.handleFactoryReset()
       }
     })
@@ -1548,10 +1593,10 @@ describe('RTPStreamManagement', () => {
       controller.constructServices()
       controller.configureServices()
       const rtp = controller.streamManagements[0] as RTPStreamManagement
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+      mock.method(MockDelegate.prototype, 'prepareStream', prepareOk as () => void)
       const pending: ((e?: Error) => void)[] = []
       const requests: string[] = []
-      vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(((req: { type: string, sessionID: string }, cb: (e?: Error) => void) => {
+      mock.method(MockDelegate.prototype, 'handleStreamRequest', ((req: { type: string, sessionID: string }, cb: (e?: Error) => void) => {
         requests.push(`${req.type}:${req.sessionID.slice(0, 4)}`)
         pending.push(cb)
       }) as () => void)
@@ -1562,9 +1607,9 @@ describe('RTPStreamManagement', () => {
       try {
         await new Promise<void>(r => (rtp as any).handleSetupEndpoints(buildSetupEndpointsTlv(true, A), () => r(), connA))
         // START reaches the delegate: call the private start with a stub to bypass the parameter parsing
-        const startCb = vi.fn()
+        const startCb = mock.fn()
         const streamCallbackHolder: { cb?: (e?: Error) => void } = {}
-        vi.spyOn(rtp as any, '_handleStartStream').mockImplementation(((_v: unknown, _a: unknown, cb: (e?: Error) => void) => {
+        mock.method(rtp as any, '_handleStartStream', ((_v: unknown, _a: unknown, cb: (e?: Error) => void) => {
           (MockDelegate.prototype.handleStreamRequest as any)({ type: 'start', sessionID: A }, cb)
           streamCallbackHolder.cb = cb
         }) as () => void)
@@ -1572,12 +1617,12 @@ describe('RTPStreamManagement', () => {
         (rtp as any)._handleSelectedStreamConfigurationWrite(startValue, startCb)
         connA.close() // controller goes away: stop:1111
         await new Promise<void>(r => (rtp as any).handleSetupEndpoints(buildSetupEndpointsTlv(true, B), () => r(), connB))
-        expect(rtp.sessionIdentifier, 'after B setup').toBe(B)
+        assert.equal(rtp.sessionIdentifier, B, 'after B setup')
         pending[0](new Error('ffmpeg failed to start')) // late start error for A
-        expect(requests).toEqual(['start:1111', 'stop:1111'])
-        expect(rtp.sessionIdentifier, 'final').toBe(B)
+        assert.deepEqual(requests, ['start:1111', 'stop:1111'])
+        assert.equal(rtp.sessionIdentifier, B, 'final')
       } finally {
-        vi.restoreAllMocks()
+        mock.reset()
         controller.handleFactoryReset()
       }
     })
@@ -1596,7 +1641,7 @@ describe('RTPStreamManagement', () => {
       const requests = recordStreamRequests()
       const warnings: string[] = []
 
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+      mock.method(MockDelegate.prototype, 'prepareStream', prepareOk as () => void)
 
       try {
         // @ts-expect-error: private method access
@@ -1606,13 +1651,13 @@ describe('RTPStreamManagement', () => {
         })
         selected.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => warnings.push(message))
 
-        expect(() => connection.close()).not.toThrow()
-        expect(warnings).toEqual(['Unhandled error thrown inside change listener for characteristic: The listener failed.'])
+        assert.doesNotThrow(() => connection.close())
+        assert.deepEqual(warnings, ['Unhandled error thrown inside change listener for characteristic: The listener failed.'])
         // A Streaming Status of AVAILABLE, its one entry's status 0.
-        expect(rtp.service.getCharacteristic(Characteristic.StreamingStatus).value).toBe(tlv.encode(0x01, 0x00).toString('base64'))
-        expect(requests).toEqual([`stop:${SESSION}`])
+        assert.equal(rtp.service.getCharacteristic(Characteristic.StreamingStatus).value, tlv.encode(0x01, 0x00).toString('base64'))
+        assert.deepEqual(requests, [`stop:${SESSION}`])
       } finally {
-        vi.restoreAllMocks()
+        mock.reset()
         controller.handleFactoryReset()
       }
     })
@@ -1629,8 +1674,8 @@ describe('RTPStreamManagement', () => {
       controller.constructServices()
       controller.configureServices()
       const rtp = controller.streamManagements[0] as RTPStreamManagement
-      expect(rtp.videoOnly).toBe(true)
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(((_request: unknown, callback: PrepareStreamCallback) => callback(undefined, {
+      assert.equal(rtp.videoOnly, true)
+      mock.method(MockDelegate.prototype, 'prepareStream', ((_request: unknown, callback: PrepareStreamCallback) => callback(undefined, {
         video: {
           proxy_pt: 99,
           proxy_server_address: '127.0.0.1',
@@ -1640,10 +1685,10 @@ describe('RTPStreamManagement', () => {
       })) as () => void)
       try {
         const result = await new Promise(resolve => (rtp as any).handleSetupEndpoints(buildSetupEndpointsTlv(), (error: unknown) => resolve(error), buildMockConnection()))
-        expect(result).toBeUndefined()
-        expect(rtp.sessionIdentifier).toBe('11111111-1111-1111-1111-111111111111')
+        assert.equal(result, undefined)
+        assert.equal(rtp.sessionIdentifier, '11111111-1111-1111-1111-111111111111')
       } finally {
-        vi.restoreAllMocks()
+        mock.reset()
         controller.handleFactoryReset()
         for (const management of controller.streamManagements) {
           management.forceStop()
@@ -1672,7 +1717,7 @@ describe('RTPStreamManagement', () => {
     })
 
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
       controller.handleFactoryReset()
       fakeTime.uninstall()
     })
@@ -1680,7 +1725,7 @@ describe('RTPStreamManagement', () => {
     // Collects each prepare callback the delegate is handed, answering none.
     function holdPreparations(): PrepareStreamCallback[] {
       const callbacks: PrepareStreamCallback[] = []
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(((_request: unknown, callback: PrepareStreamCallback) => {
+      mock.method(MockDelegate.prototype, 'prepareStream', ((_request: unknown, callback: PrepareStreamCallback) => {
         callbacks.push(callback)
       }) as () => void)
 
@@ -1692,62 +1737,62 @@ describe('RTPStreamManagement', () => {
       const connection = buildEmitterConnection()
       const listeners = connection.listenerCount('closed')
       const allowance = connection.getMaxListeners()
-      const callback = vi.fn()
+      const callback = mock.fn()
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, connection)
       await fakeTime.advanceAsync(8999)
 
-      expect(callback).not.toHaveBeenCalled()
-      expect(requests).toEqual([])
-      expect(rtp.streamStatus).toBe(1) // StreamingStatus.IN_USE
+      assert.equal(callback.mock.callCount(), 0)
+      assert.deepEqual(requests, [])
+      assert.equal(rtp.streamStatus, 1) // StreamingStatus.IN_USE
 
       await fakeTime.advanceAsync(1)
 
-      expect(callback).not.toHaveBeenCalled()
-      expect(requests).toEqual([`stop:${SESSION}`])
-      expect(rtp.streamStatus).toBe(0) // StreamingStatus.AVAILABLE
-      expect(connection.listenerCount('closed')).toBe(listeners)
-      expect(connection.getMaxListeners()).toBe(allowance)
-      expect(fakeTime.pending).toBe(0)
+      assert.equal(callback.mock.callCount(), 0)
+      assert.deepEqual(requests, [`stop:${SESSION}`])
+      assert.equal(rtp.streamStatus, 0) // StreamingStatus.AVAILABLE
+      assert.equal(connection.listenerCount('closed'), listeners)
+      assert.equal(connection.getMaxListeners(), allowance)
+      assert.equal(fakeTime.pending, 0)
     })
 
     it('should clear the cut of a prepare answered with success after the call, and stop nothing', async () => {
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(((request: unknown, callback: PrepareStreamCallback) => {
+      mock.method(MockDelegate.prototype, 'prepareStream', ((request: unknown, callback: PrepareStreamCallback) => {
         setTimeout(prepareOk, 1000, request, callback)
       }) as () => void)
-      const callback = vi.fn()
+      const callback = mock.fn()
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, buildMockConnection())
       await fakeTime.advanceAsync(1000)
 
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toBeUndefined()
-      expect(fakeTime.pending).toBe(0)
+      assert.equal(callback.mock.callCount(), 1)
+      assert.equal(callback.mock.calls[0].arguments[0], undefined)
+      assert.equal(fakeTime.pending, 0)
 
       await fakeTime.advanceAsync(8000)
 
-      expect(requests).toEqual([])
-      expect(rtp.sessionIdentifier).toBe(SESSION)
+      assert.deepEqual(requests, [])
+      assert.equal(rtp.sessionIdentifier, SESSION)
     })
 
     it('should clear the cut of a prepare answered with success inside the call, and stop nothing', async () => {
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
-      const callback = vi.fn()
+      mock.method(MockDelegate.prototype, 'prepareStream', prepareOk as () => void)
+      const callback = mock.fn()
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, buildMockConnection())
       await fakeTime.advanceAsync(0)
 
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toBeUndefined()
-      expect(fakeTime.pending).toBe(0)
+      assert.equal(callback.mock.callCount(), 1)
+      assert.equal(callback.mock.calls[0].arguments[0], undefined)
+      assert.equal(fakeTime.pending, 0)
 
       await fakeTime.advanceAsync(9000)
 
-      expect(requests).toEqual([])
-      expect(rtp.sessionIdentifier).toBe(SESSION)
+      assert.deepEqual(requests, [])
+      assert.equal(rtp.sessionIdentifier, SESSION)
     })
 
     for (const [ending, end] of [
@@ -1758,7 +1803,7 @@ describe('RTPStreamManagement', () => {
       [
         'END_SESSION',
         // @ts-expect-error: private method access
-        (management: RTPStreamManagement) => management._handleSelectedStreamConfigurationWrite(startTlv(SESSION, END_SESSION), vi.fn()),
+        (management: RTPStreamManagement) => management._handleSelectedStreamConfigurationWrite(startTlv(SESSION, END_SESSION), mock.fn()),
       ],
       [
         'a force-stop',
@@ -1778,16 +1823,16 @@ describe('RTPStreamManagement', () => {
         const connection = buildClosableConnection()
 
         // @ts-expect-error: private method access
-        rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), vi.fn(), connection)
+        rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), mock.fn(), connection)
         await fakeTime.advanceAsync(1000)
         end(rtp, connection)
 
-        expect(requests).toEqual([`stop:${SESSION}`])
-        expect(fakeTime.pending).toBe(0)
+        assert.deepEqual(requests, [`stop:${SESSION}`])
+        assert.equal(fakeTime.pending, 0)
 
         await fakeTime.advanceAsync(8000)
 
-        expect(requests).toEqual([`stop:${SESSION}`])
+        assert.deepEqual(requests, [`stop:${SESSION}`])
       })
     }
 
@@ -1797,88 +1842,90 @@ describe('RTPStreamManagement', () => {
       const connectionA = buildClosableConnection()
 
       // @ts-expect-error: private method access
-      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), vi.fn(), connectionA)
+      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), mock.fn(), connectionA)
       await fakeTime.advanceAsync(1000)
       connectionA.close()
       await fakeTime.advanceAsync(1000)
       // @ts-expect-error: private method access
-      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, sessionB), vi.fn(), buildClosableConnection())
+      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, sessionB), mock.fn(), buildClosableConnection())
       await fakeTime.advanceAsync(1000)
       prepareOk(undefined, callbacks[0])
       await fakeTime.advanceAsync(7999)
 
       // The first session heard its STOP at the close and a second one after its late success, and the second session has heard nothing.
-      expect(requests).toEqual([`stop:${SESSION}`, `stop:${SESSION}`])
+      assert.deepEqual(requests, [`stop:${SESSION}`, `stop:${SESSION}`])
 
       await fakeTime.advanceAsync(1)
 
-      expect(requests).toEqual([`stop:${SESSION}`, `stop:${SESSION}`, `stop:${sessionB}`])
+      assert.deepEqual(requests, [`stop:${SESSION}`, `stop:${SESSION}`, `stop:${sessionB}`])
     })
 
     it('should arm no cut for a session that ended while its proxy sockets were bound, also when the next session started', async () => {
       controller.handleFactoryReset()
       build({ ...mockStreamingOptions, proxy: true })
       const bound: (() => void)[] = []
-      vi.spyOn(RTPProxy.prototype, 'setup').mockImplementation(() => new Promise<void>(resolve => bound.push(resolve)))
-      vi.spyOn(RTPProxy.prototype, 'incomingRTPPort').mockReturnValue(10000)
-      vi.spyOn(RTPProxy.prototype, 'incomingRTCPPort').mockReturnValue(10001)
-      const prepareStream = vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(() => undefined)
+      mock.method(RTPProxy.prototype, 'setup', () => new Promise<void>(resolve => bound.push(resolve)))
+      mock.method(RTPProxy.prototype, 'incomingRTPPort', () => 10000)
+      mock.method(RTPProxy.prototype, 'incomingRTCPPort', () => 10001)
+      const prepareStream = mock.method(MockDelegate.prototype, 'prepareStream', () => undefined)
       const sessionB = '22222222-2222-2222-2222-222222222222'
       const connectionA = buildClosableConnection()
 
       // @ts-expect-error: private method access
-      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), vi.fn(), connectionA)
+      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), mock.fn(), connectionA)
       connectionA.close()
       // @ts-expect-error: private method access
-      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, sessionB), vi.fn(), buildClosableConnection())
+      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, sessionB), mock.fn(), buildClosableConnection())
       // The sockets of the ended session are ready last.
       for (const resolve of bound.reverse()) {
         resolve()
       }
       await fakeTime.advanceAsync(0)
 
-      expect(prepareStream).toHaveBeenCalledTimes(1)
-      expect((prepareStream.mock.calls[0] as unknown[])[0]).toMatchObject({ sessionID: sessionB })
+      assert.equal(prepareStream.mock.callCount(), 1)
+      assert.partialDeepStrictEqual((prepareStream.mock.calls[0]?.arguments as unknown[])[0], { sessionID: sessionB })
 
       rtp.forceStop()
 
-      expect(requests).toEqual([`stop:${SESSION}`, `stop:${sessionB}`])
-      expect(fakeTime.pending).toBe(0)
+      assert.deepEqual(requests, [`stop:${SESSION}`, `stop:${sessionB}`])
+      assert.equal(fakeTime.pending, 0)
     })
 
     it('should keep the cut of a pending session when a setup finds the stream busy', async () => {
       holdPreparations()
-      const busy = vi.fn()
+      const busy = mock.fn()
 
       // @ts-expect-error: private method access
-      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), vi.fn(), buildClosableConnection())
+      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), mock.fn(), buildClosableConnection())
       await fakeTime.advanceAsync(1000)
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, '22222222-2222-2222-2222-222222222222'), busy, buildClosableConnection())
 
-      expect(decodeSetupEndpointsResponse(busy.mock.calls[0][1] as string)).toMatchObject({ status: SetupEndpointsStatus.BUSY })
+      assert.partialDeepStrictEqual(decodeSetupEndpointsResponse(busy.mock.calls[0].arguments[1] as string), { status: SetupEndpointsStatus.BUSY })
 
       await fakeTime.advanceAsync(8000)
 
-      expect(requests).toEqual([`stop:${SESSION}`])
+      assert.deepEqual(requests, [`stop:${SESSION}`])
     })
 
     it('should answer a prepare that succeeds after the cut with a communication failure, and tell the delegate STOP once its callback returned', async () => {
       const callbacks = holdPreparations()
-      const callback = vi.fn()
+      const callback = mock.fn()
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, buildMockConnection())
       await fakeTime.advanceAsync(9000)
 
-      expect(requests).toEqual([`stop:${SESSION}`])
-      expect(() => prepareOk(undefined, callbacks[0])).not.toThrow()
-      expect(callback).toHaveBeenCalledExactlyOnceWith(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(requests).toEqual([`stop:${SESSION}`])
+      assert.deepEqual(requests, [`stop:${SESSION}`])
+      assert.doesNotThrow(() => prepareOk(undefined, callbacks[0]))
+      assert.deepEqual(callArguments(callback), [
+        [HAPStatus.SERVICE_COMMUNICATION_FAILURE],
+      ])
+      assert.deepEqual(requests, [`stop:${SESSION}`])
 
       await Promise.resolve()
 
-      expect(requests).toEqual([`stop:${SESSION}`, `stop:${SESSION}`])
+      assert.deepEqual(requests, [`stop:${SESSION}`, `stop:${SESSION}`])
     })
   })
 
@@ -1892,11 +1939,11 @@ describe('RTPStreamManagement', () => {
       accessory._assignIDs(accessory._identifierCache)
       const rtp = controller.streamManagements[0]
       const setup = rtp.getService().getCharacteristic(Characteristic.SetupEndpoints)
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(() => undefined)
+      mock.method(MockDelegate.prototype, 'prepareStream', () => undefined)
       const requests = recordStreamRequests()
       const warnings: CharacteristicWarningType[] = []
       accessory.on(AccessoryEventTypes.CHARACTERISTIC_WARNING, warning => warnings.push(warning.type))
-      const callback = vi.fn()
+      const callback = mock.fn()
 
       try {
         // @ts-expect-error: private method access
@@ -1911,22 +1958,27 @@ describe('RTPStreamManagement', () => {
         }, callback)
         await fakeTime.advanceAsync(8999)
 
-        expect(callback).not.toHaveBeenCalled()
-        expect(requests).toEqual([])
-        expect(rtp.streamStatus).toBe(1) // StreamingStatus.IN_USE
+        assert.equal(callback.mock.callCount(), 0)
+        assert.deepEqual(requests, [])
+        assert.equal(rtp.streamStatus, 1) // StreamingStatus.IN_USE
 
         await fakeTime.advanceAsync(1)
 
-        expect(callback).toHaveBeenCalledExactlyOnceWith(undefined, {
-          characteristics: [
-            { aid: 1, iid: setup.iid, status: HAPStatus.OPERATION_TIMED_OUT },
+        assert.deepEqual(callArguments(callback), [
+          [
+            undefined,
+            {
+              characteristics: [
+                { aid: 1, iid: setup.iid, status: HAPStatus.OPERATION_TIMED_OUT },
+              ],
+            },
           ],
-        })
-        expect(warnings.filter(type => type === CharacteristicWarningType.TIMEOUT_WRITE)).toHaveLength(1)
-        expect(requests).toEqual([`stop:${SESSION}`])
-        expect(rtp.streamStatus).toBe(0) // StreamingStatus.AVAILABLE
+        ])
+        assert.equal(warnings.filter(type => type === CharacteristicWarningType.TIMEOUT_WRITE).length, 1)
+        assert.deepEqual(requests, [`stop:${SESSION}`])
+        assert.equal(rtp.streamStatus, 0) // StreamingStatus.AVAILABLE
       } finally {
-        vi.restoreAllMocks()
+        mock.reset()
         controller.handleFactoryReset()
         fakeTime.uninstall()
       }
@@ -1939,7 +1991,7 @@ describe('RTPStreamManagement', () => {
     let controller: CameraController
     let rtp: RTPStreamManagement
     let requests: string[]
-    let error: MockInstance
+    let error: Mock<(...args: any[]) => any>
     let lines: string[]
 
     beforeEach(() => {
@@ -1949,12 +2001,12 @@ describe('RTPStreamManagement', () => {
       controller.configureServices()
       rtp = controller.streamManagements[0]
       requests = recordStreamRequests()
-      error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      error = mock.method(console, 'error', () => undefined)
       lines = captureDebug('HAP-NodeJS:Camera:RTPStreamManagement')
     })
 
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
       controller.handleFactoryReset()
       fakeTime.uninstall()
     })
@@ -1974,25 +2026,24 @@ describe('RTPStreamManagement', () => {
       ],
     ] as const) {
       it(`should answer the write with the failure of a delegate that ${failure} before it answers, freeing the stream with no STOP`, async () => {
-        vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareStream as () => void)
-        const callback = vi.fn()
+        mock.method(MockDelegate.prototype, 'prepareStream', prepareStream as () => void)
+        const callback = mock.fn()
 
         // @ts-expect-error: private method access
         rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, buildMockConnection())
         await fakeTime.advanceAsync(0)
 
-        expect(callback).toHaveBeenCalledExactlyOnceWith(FAILURE)
-        expect(error.mock.calls).toEqual([
-          [
-            expect.stringContaining('CameraStreamingDelegate failed to prepare a stream: Error: The camera is offline.'),
-          ],
+        assert.deepEqual(callArguments(callback), [
+          [FAILURE],
         ])
-        expect(lines).toContainEqual(expect.stringContaining('ControllerAddress:'))
-        expect(lines.filter(line => line.includes('RTP proxy setup failed'))).toEqual([])
-        expect(rtp.streamStatus).toBe(0) // StreamingStatus.AVAILABLE
-        expect(rtp.sessionIdentifier).toBeUndefined()
-        expect(requests).toEqual([])
-        expect(fakeTime.pending).toBe(0)
+        const line = onlyArgument(error)
+        assert.ok(line.includes('CameraStreamingDelegate failed to prepare a stream: Error: The camera is offline.'))
+        assert.ok(lines.some(written => written.includes('ControllerAddress:')))
+        assert.deepEqual(lines.filter(line => line.includes('RTP proxy setup failed')), [])
+        assert.equal(rtp.streamStatus, 0) // StreamingStatus.AVAILABLE
+        assert.equal(rtp.sessionIdentifier, undefined)
+        assert.deepEqual(requests, [])
+        assert.equal(fakeTime.pending, 0)
       })
     }
 
@@ -2013,58 +2064,55 @@ describe('RTPStreamManagement', () => {
       ],
     ] as const) {
       it(`should keep the answer and the session of a delegate that answers with success and then ${failure}, logging the failure`, async () => {
-        vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareStream as () => void)
-        const callback = vi.fn()
+        mock.method(MockDelegate.prototype, 'prepareStream', prepareStream as () => void)
+        const callback = mock.fn()
 
         // @ts-expect-error: private method access
         rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, buildMockConnection())
         await fakeTime.advanceAsync(0)
 
-        expect(callback).toHaveBeenCalledTimes(1)
-        expect(callback.mock.calls[0][0]).toBeUndefined()
-        expect(error.mock.calls).toEqual([
-          [
-            expect.stringContaining('CameraStreamingDelegate failed to prepare a stream: Error: The camera is offline.'),
-          ],
-        ])
-        expect(rtp.sessionIdentifier).toBe(SESSION)
-        expect(rtp.streamStatus).toBe(1) // StreamingStatus.IN_USE
-        expect(requests).toEqual([])
-        expect(fakeTime.pending).toBe(0)
+        assert.equal(callback.mock.callCount(), 1)
+        assert.equal(callback.mock.calls[0].arguments[0], undefined)
+        const line = onlyArgument(error)
+        assert.ok(line.includes('CameraStreamingDelegate failed to prepare a stream: Error: The camera is offline.'))
+        assert.equal(rtp.sessionIdentifier, SESSION)
+        assert.equal(rtp.streamStatus, 1) // StreamingStatus.IN_USE
+        assert.deepEqual(requests, [])
+        assert.equal(fakeTime.pending, 0)
       })
     }
 
     it('should answer the write once and leave the next session standing when a prepare rejects after its HAP connection closed and the next session '
       + 'started', async () => {
       const rejections: ((error: Error) => void)[] = []
-      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation((() => new Promise<void>((_resolve, reject) => {
+      mock.method(MockDelegate.prototype, 'prepareStream', (() => new Promise<void>((_resolve, reject) => {
         rejections.push(reject)
       })) as () => void)
       const sessionB = '22222222-2222-2222-2222-222222222222'
       const connectionA = buildClosableConnection()
-      const callbackA = vi.fn()
+      const callbackA = mock.fn()
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callbackA, connectionA)
       await fakeTime.advanceAsync(1000)
       connectionA.close()
       // @ts-expect-error: private method access
-      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, sessionB), vi.fn(), buildClosableConnection())
+      rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, sessionB), mock.fn(), buildClosableConnection())
       await fakeTime.advanceAsync(1000)
       rejections[0](FAILURE)
       await fakeTime.advanceAsync(0)
 
-      expect(callbackA).toHaveBeenCalledTimes(1)
-      expect(requests).toEqual([`stop:${SESSION}`])
-      expect(rtp.sessionIdentifier).toBe(sessionB)
-      expect(rtp.streamStatus).toBe(1)
+      assert.equal(callbackA.mock.callCount(), 1)
+      assert.deepEqual(requests, [`stop:${SESSION}`])
+      assert.equal(rtp.sessionIdentifier, sessionB)
+      assert.equal(rtp.streamStatus, 1)
     })
   })
 
   describe('a delegate that fails a stream request', () => {
     let controller: CameraController
     let rtp: RTPStreamManagement
-    let error: MockInstance
+    let error: Mock<(...args: any[]) => any>
 
     beforeEach(() => {
       controller = new CameraController(buildControllerOptions(mockStreamingOptions))
@@ -2072,11 +2120,11 @@ describe('RTPStreamManagement', () => {
       controller.configureServices()
       rtp = controller.streamManagements[0]
       rtp.sessionIdentifier = SESSION // a stream is running
-      error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      error = mock.method(console, 'error', () => undefined)
     })
 
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
       controller.handleFactoryReset()
     })
 
@@ -2084,7 +2132,7 @@ describe('RTPStreamManagement', () => {
     // the row's own handler.
     function script(handle: (callback: StreamRequestCallback) => unknown): string[] {
       const requests: string[] = []
-      vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(((request: StreamingRequest, callback: StreamRequestCallback) => {
+      mock.method(MockDelegate.prototype, 'handleStreamRequest', ((request: StreamingRequest, callback: StreamRequestCallback) => {
         requests.push(request.type)
 
         return request.type === StreamRequestTypes.STOP
@@ -2108,7 +2156,7 @@ describe('RTPStreamManagement', () => {
     ] as const) {
       it(`should answer a start whose delegate ${failure} with a communication failure, and stop the session`, async () => {
         const requests = script(handle)
-        const callback = vi.fn()
+        const callback = mock.fn()
 
         // @ts-expect-error: private method access
         rtp._handleSelectedStreamConfigurationWrite(selectedConfiguration(SESSION, START_SESSION, {
@@ -2117,15 +2165,12 @@ describe('RTPStreamManagement', () => {
         }), callback)
         await settle()
 
-        expect(callback).toHaveBeenCalledTimes(1)
-        expect(callback.mock.calls[0][0]).toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-        expect(error.mock.calls).toEqual([
-          [
-            expect.stringContaining('CameraStreamingDelegate failed to handle a start stream request: Error: The camera could not stream.'),
-          ],
-        ])
-        expect(requests).toEqual(['start', 'stop'])
-        expect(rtp.sessionIdentifier).toBeUndefined()
+        assert.equal(callback.mock.callCount(), 1)
+        assert.equal(callback.mock.calls[0].arguments[0], HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        const line = onlyArgument(error)
+        assert.ok(line.includes('CameraStreamingDelegate failed to handle a start stream request: Error: The camera could not stream.'))
+        assert.deepEqual(requests, ['start', 'stop'])
+        assert.equal(rtp.sessionIdentifier, undefined)
       })
     }
 
@@ -2134,7 +2179,7 @@ describe('RTPStreamManagement', () => {
         callback()
         throwing()
       })
-      const callback = vi.fn()
+      const callback = mock.fn()
 
       // @ts-expect-error: private method access
       rtp._handleSelectedStreamConfigurationWrite(selectedConfiguration(SESSION, START_SESSION, {
@@ -2143,15 +2188,12 @@ describe('RTPStreamManagement', () => {
       }), callback)
       await settle()
 
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toBeUndefined()
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraStreamingDelegate failed to handle a start stream request: Error: The camera could not stream.'),
-        ],
-      ])
-      expect(requests).toEqual(['start'])
-      expect(rtp.sessionIdentifier).toBe(SESSION)
+      assert.equal(callback.mock.callCount(), 1)
+      assert.equal(callback.mock.calls[0].arguments[0], undefined)
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraStreamingDelegate failed to handle a start stream request: Error: The camera could not stream.'))
+      assert.deepEqual(requests, ['start'])
+      assert.equal(rtp.sessionIdentifier, SESSION)
     })
 
     it('should throw at a delegate that calls a start\'s callback a second time, the write answered once', async () => {
@@ -2159,7 +2201,7 @@ describe('RTPStreamManagement', () => {
       const requests = script((callback) => {
         callbacks.push(callback)
       })
-      const callback = vi.fn()
+      const callback = mock.fn()
 
       // @ts-expect-error: private method access
       rtp._handleSelectedStreamConfigurationWrite(selectedConfiguration(SESSION, START_SESSION, {
@@ -2169,12 +2211,15 @@ describe('RTPStreamManagement', () => {
       await settle()
       callbacks[0]()
 
-      expect(() => callbacks[0]()).toThrow('This callback function has already been called by someone else; it can only be called one time.')
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toBeUndefined()
-      expect(error.mock.calls).toEqual([])
-      expect(requests).toEqual(['start'])
-      expect(rtp.sessionIdentifier).toBe(SESSION)
+      assert.throws(
+        () => callbacks[0](),
+        (error: Error) => error.message.includes('This callback function has already been called by someone else; it can only be called one time.'),
+      )
+      assert.equal(callback.mock.callCount(), 1)
+      assert.equal(callback.mock.calls[0].arguments[0], undefined)
+      assert.deepEqual(callArguments(error), [])
+      assert.deepEqual(requests, ['start'])
+      assert.equal(rtp.sessionIdentifier, SESSION)
     })
 
     for (const [failure, handle] of [
@@ -2184,22 +2229,20 @@ describe('RTPStreamManagement', () => {
       it(`should answer a reconfigure whose delegate ${failure} with a communication failure and no characteristic warning, and stop the session`, async () => {
         const requests = script(handle)
         const characteristic = rtp.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
-        const warnings = vi.fn()
+        const warnings = mock.fn()
         characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warnings)
 
-        await expect(characteristic.handleSetRequest(selectedConfiguration(SESSION, RECONFIGURE_SESSION, { 0x02: RECONFIGURE_VIDEO_PARAMETERS })))
-          .rejects
-          .toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await assert.rejects(
+          characteristic.handleSetRequest(selectedConfiguration(SESSION, RECONFIGURE_SESSION, { 0x02: RECONFIGURE_VIDEO_PARAMETERS })),
+          (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+        )
         await settle()
 
-        expect(warnings).not.toHaveBeenCalled()
-        expect(error.mock.calls).toEqual([
-          [
-            expect.stringContaining('CameraStreamingDelegate failed to handle a reconfigure stream request: Error: The camera could not stream.'),
-          ],
-        ])
-        expect(requests).toEqual(['reconfigure', 'stop'])
-        expect(rtp.sessionIdentifier).toBeUndefined()
+        assert.equal(warnings.mock.callCount(), 0)
+        const line = onlyArgument(error)
+        assert.ok(line.includes('CameraStreamingDelegate failed to handle a reconfigure stream request: Error: The camera could not stream.'))
+        assert.deepEqual(requests, ['reconfigure', 'stop'])
+        assert.equal(rtp.sessionIdentifier, undefined)
       })
     }
 
@@ -2231,14 +2274,14 @@ describe('RTPStreamManagement', () => {
       it(`should answer ${what} as an invalid request with no characteristic warning`, async () => {
         const requests = script(throwing)
         const characteristic = rtp.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
-        const warnings = vi.fn()
+        const warnings = mock.fn()
         characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warnings)
 
-        await expect(characteristic.handleSetRequest(value)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(characteristic.handleSetRequest(value), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
 
-        expect(warnings).not.toHaveBeenCalled()
-        expect(requests).toEqual(stops)
-        expect(error.mock.calls).toEqual([])
+        assert.equal(warnings.mock.callCount(), 0)
+        assert.deepEqual(requests, stops)
+        assert.deepEqual(callArguments(error), [])
       })
     }
   })

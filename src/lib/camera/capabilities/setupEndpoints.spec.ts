@@ -1,9 +1,8 @@
 import type { SetupEndpointsRequest, SetupEndpointsResponse } from './setupEndpoints.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import {
   buildSetupEndpointsTlv,
@@ -96,20 +95,20 @@ const HUB_ANSWER: SetupEndpointsResponse = {
 
 describe('setup endpoints', () => {
   it('decodes a hub request into its model', () => {
-    expect(decodeSetupEndpointsRequest(SETUP_ENDPOINTS_HUB_REQUEST)).toEqual(HUB_REQUEST)
+    assert.deepEqual(decodeSetupEndpointsRequest(SETUP_ENDPOINTS_HUB_REQUEST), HUB_REQUEST)
   })
 
   it('encodes a hub request back to its bytes', () => {
-    expect(encodeSetupEndpointsRequest(HUB_REQUEST)).toBe(SETUP_ENDPOINTS_HUB_REQUEST)
+    assert.equal(encodeSetupEndpointsRequest(HUB_REQUEST), SETUP_ENDPOINTS_HUB_REQUEST)
   })
 
   it('decodes and re-encodes the fixture request byte for byte', () => {
-    expect(buildSetupEndpointsTlv()).toBe(FIXTURE_REQUEST)
-    expect(encodeSetupEndpointsRequest(decodeSetupEndpointsRequest(FIXTURE_REQUEST))).toBe(FIXTURE_REQUEST)
+    assert.equal(buildSetupEndpointsTlv(), FIXTURE_REQUEST)
+    assert.equal(encodeSetupEndpointsRequest(decodeSetupEndpointsRequest(FIXTURE_REQUEST)), FIXTURE_REQUEST)
   })
 
   it('reads one-byte ports and an ipv6 address', () => {
-    expect(decodeSetupEndpointsRequest(SETUP_ENDPOINTS_NARROW_PORTS).controllerAddress).toEqual({
+    assert.deepEqual(decodeSetupEndpointsRequest(SETUP_ENDPOINTS_NARROW_PORTS).controllerAddress, {
       addressVersion: 'ipv6',
       address: 'fe80::1',
       videoRTPPort: 80,
@@ -125,7 +124,7 @@ describe('setup endpoints', () => {
       masterSalt: Buffer.alloc(0),
     }
 
-    expect(request).toEqual({
+    assert.deepEqual(request, {
       sessionIdentifier: '44444444-4444-4444-4444-444444444444',
       controllerAddress: {
         addressVersion: 'ipv4',
@@ -139,38 +138,38 @@ describe('setup endpoints', () => {
   })
 
   it('refuses a port wider than its format, naming the field', () => {
-    expect(() => decodeSetupEndpointsRequest(WIDE_PORT_REQUEST)).toThrow(RangeError)
-    expect(() => decodeSetupEndpointsRequest(WIDE_PORT_REQUEST)).toThrow('The Video RTP port field is 3 bytes long, but its format takes at most 2 bytes.')
+    assert.throws(() => decodeSetupEndpointsRequest(WIDE_PORT_REQUEST), RangeError)
+    assert.throws(() => decodeSetupEndpointsRequest(WIDE_PORT_REQUEST), { message: 'The Video RTP port field is 3 bytes long, but its format takes at most 2 bytes.' })
   })
 
   it('refuses a session identifier shorter than sixteen bytes, naming the field', () => {
-    expect(() => decodeSetupEndpointsRequest(SHORT_SESSION_REQUEST)).toThrow(RangeError)
-    expect(() => decodeSetupEndpointsRequest(SHORT_SESSION_REQUEST)).toThrow('The Session ID field is 15 bytes long, but its format takes 16 bytes.')
+    assert.throws(() => decodeSetupEndpointsRequest(SHORT_SESSION_REQUEST), RangeError)
+    assert.throws(() => decodeSetupEndpointsRequest(SHORT_SESSION_REQUEST), { message: 'The Session ID field is 15 bytes long, but its format takes 16 bytes.' })
   })
 
   it('refuses a request without its ports, naming the field', () => {
-    expect(() => decodeSetupEndpointsRequest(SETUP_ENDPOINTS_WITHOUT_PORTS)).toThrow(TypeError)
-    expect(() => decodeSetupEndpointsRequest(SETUP_ENDPOINTS_WITHOUT_PORTS)).toThrow('The Video RTP port field is missing.')
+    assert.throws(() => decodeSetupEndpointsRequest(SETUP_ENDPOINTS_WITHOUT_PORTS), TypeError)
+    assert.throws(() => decodeSetupEndpointsRequest(SETUP_ENDPOINTS_WITHOUT_PORTS), (error: Error) => error.message.includes('The Video RTP port field is missing.'))
   })
 
   it('refuses a request without a master key under a suite that needs one, naming the field', () => {
-    expect(() => decodeSetupEndpointsRequest(MISSING_KEY_REQUEST)).toThrow(TypeError)
-    expect(() => decodeSetupEndpointsRequest(MISSING_KEY_REQUEST)).toThrow('The SRTP Master Key field is missing.')
+    assert.throws(() => decodeSetupEndpointsRequest(MISSING_KEY_REQUEST), TypeError)
+    assert.throws(() => decodeSetupEndpointsRequest(MISSING_KEY_REQUEST), (error: Error) => error.message.includes('The SRTP Master Key field is missing.'))
   })
 
   it('encodes and decodes a hub answer', () => {
-    expect(encodeSetupEndpointsResponse(HUB_ANSWER)).toBe(SETUP_ENDPOINTS_HUB_ANSWER)
-    expect(decodeSetupEndpointsResponse(SETUP_ENDPOINTS_HUB_ANSWER)).toEqual(HUB_ANSWER)
+    assert.equal(encodeSetupEndpointsResponse(HUB_ANSWER), SETUP_ENDPOINTS_HUB_ANSWER)
+    assert.deepEqual(decodeSetupEndpointsResponse(SETUP_ENDPOINTS_HUB_ANSWER), HUB_ANSWER)
   })
 
   it('encodes an error without a session, and a busy and an error with one', () => {
-    expect(encodeSetupEndpointsResponse({ status: SetupEndpointsStatus.ERROR })).toBe(ERROR_ANSWER)
-    expect(encodeSetupEndpointsResponse({ status: SetupEndpointsStatus.BUSY, sessionIdentifier: FIXTURE_SESSION })).toBe(BUSY_ANSWER)
-    expect(encodeSetupEndpointsResponse({ status: SetupEndpointsStatus.ERROR, sessionIdentifier: FIXTURE_SESSION })).toBe(ERROR_ANSWER_WITH_SESSION)
+    assert.equal(encodeSetupEndpointsResponse({ status: SetupEndpointsStatus.ERROR }), ERROR_ANSWER)
+    assert.equal(encodeSetupEndpointsResponse({ status: SetupEndpointsStatus.BUSY, sessionIdentifier: FIXTURE_SESSION }), BUSY_ANSWER)
+    assert.equal(encodeSetupEndpointsResponse({ status: SetupEndpointsStatus.ERROR, sessionIdentifier: FIXTURE_SESSION }), ERROR_ANSWER_WITH_SESSION)
   })
 
   it('refuses a status outside its values, naming the field', () => {
-    expect(() => decodeSetupEndpointsResponse('AgED')).toThrow(RangeError)
-    expect(() => decodeSetupEndpointsResponse('AgED')).toThrow('The Status field holds 3, which is not one of its values.')
+    assert.throws(() => decodeSetupEndpointsResponse('AgED'), RangeError)
+    assert.throws(() => decodeSetupEndpointsResponse('AgED'), (error: Error) => error.message.includes('The Status field holds 3, which is not one of its values.'))
   })
 })

@@ -1,17 +1,18 @@
-import type { MockInstance } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { PublishInfo } from '../Accessory.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type { HAPStore } from './HAPStorage.js'
 
+import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import { createCameraControllerOptions } from '../../test-utils/cameraFixtures.js'
 import { afterRow } from '../../test-utils/runner/afterRow.js'
 import { deferred, settle, until } from '../../test-utils/settle.js'
@@ -45,14 +46,14 @@ describe('HAPStorage', () => {
       storage.setCustomStoragePath(storagePath)
 
       // @ts-expect-error: private access
-      expect(storage.localStore).toBeUndefined()
+      assert.equal(storage.localStore, undefined)
       const localStore = storage.storage() // init first time
-      expect(localStore).toBeInstanceOf(HAPFileStorage)
+      assert.ok(localStore instanceof HAPFileStorage)
 
       // @ts-expect-error: private access
-      expect(storage.localStore).toBeDefined()
+      assert.notEqual(storage.localStore, undefined)
       const localStore2 = storage.storage() // must not init a second time
-      expect(localStore2).toBe(localStore)
+      assert.equal(localStore2, localStore)
     })
 
     it('should fail again, and not hand out an empty store, after the first init failed', () => {
@@ -60,26 +61,26 @@ describe('HAPStorage', () => {
       const storage = new HAPStorage()
       storage.setCustomStoragePath(storagePath)
 
-      const readFileSync = vi.spyOn(fs, 'readFileSync').mockImplementation(() => {
+      const readFileSync = mock.method(fs, 'readFileSync', () => {
         throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' })
       })
       try {
-        expect(() => storage.storage()).toThrow('EIO')
-        expect(() => storage.storage()).toThrow('EIO') // returned a store with nothing loaded before
+        assert.throws(() => storage.storage(), (error: Error) => error.message.includes('EIO'))
+        assert.throws(() => storage.storage(), (error: Error) => error.message.includes('EIO')) // returned a store with nothing loaded before
       } finally {
-        readFileSync.mockRestore()
+        readFileSync.mock.restore()
       }
 
       // once the files can be read, the saved data is there
-      expect(storage.storage().getItem('AccessoryInfo.AABBCCDDEEFF.json')).toEqual({ displayName: 'Paired' })
+      assert.deepEqual(storage.storage().getItem('AccessoryInfo.AABBCCDDEEFF.json'), { displayName: 'Paired' })
     })
 
     it('should refuse a relative custom path on every call', () => {
       const storage = new HAPStorage()
       storage.setCustomStoragePath('relative/dir')
 
-      expect(() => storage.storage()).toThrow()
-      expect(() => storage.storage()).toThrow() // fell back to "persist" in the working directory before
+      assert.throws(() => storage.storage())
+      assert.throws(() => storage.storage()) // fell back to "persist" in the working directory before
     })
 
     it('should init into the default \'persist\' directory when no custom path was set', () => {
@@ -90,8 +91,8 @@ describe('HAPStorage', () => {
         process.chdir(storagePath)
         const localStore = storage.storage()
 
-        expect(localStore).toBeInstanceOf(HAPFileStorage)
-        expect(fs.statSync(path.join(storagePath, 'persist')).isDirectory()).toBe(true)
+        assert.ok(localStore instanceof HAPFileStorage)
+        assert.equal(fs.statSync(path.join(storagePath, 'persist')).isDirectory(), true)
       } finally {
         process.chdir(previousCwd)
       }
@@ -106,10 +107,10 @@ describe('HAPStorage', () => {
       storage.setCustomStoragePath(customPath)
       const localStore = storage.storage()
 
-      expect(fs.statSync(customPath).isDirectory()).toBe(true)
+      assert.equal(fs.statSync(customPath).isDirectory(), true)
 
       localStore.setItemSync('key.json', { foo: 1 })
-      expect(fs.readFileSync(path.join(customPath, 'key.json'), 'utf8')).toEqual('{"foo":1}')
+      assert.deepEqual(fs.readFileSync(path.join(customPath, 'key.json'), 'utf8'), '{"foo":1}')
     })
 
     it('should reject setCustomStoragePath after storage has already been initialized', () => {
@@ -117,7 +118,7 @@ describe('HAPStorage', () => {
       storage.setCustomStoragePath(storagePath)
 
       storage.storage()
-      expect(() => storage.setCustomStoragePath('customPath')).toThrow(Error)
+      assert.throws(() => storage.setCustomStoragePath('customPath'), Error)
     })
   })
 
@@ -173,7 +174,7 @@ describe('HAPStorage', () => {
     }
 
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
     })
 
     for (const [described, given, lacking] of [
@@ -198,9 +199,13 @@ describe('HAPStorage', () => {
       it(`should refuse a store with ${described}, naming what it lacks, and then take a whole store`, () => {
         const storage = new HAPStorage()
 
-        expect(() => storage.setStore(given as unknown as HAPStore)).toThrow(new TypeError('HAPStorage.setStore() takes a store that implements HAPStore, '
-          + `and the store given has no ${lacking}.`))
-        expect(() => storage.setStore(memoryStore())).not.toThrow()
+        assert.throws(
+          () => storage.setStore(given as unknown as HAPStore),
+          (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
+            `HAPStorage.setStore() takes a store that implements HAPStore, and the store given has no ${lacking}.`,
+          )),
+        )
+        assert.doesNotThrow(() => storage.setStore(memoryStore()))
       })
     }
 
@@ -208,32 +213,46 @@ describe('HAPStorage', () => {
       const storage = new HAPStorage()
       storage.setStore(memoryStore())
 
-      expect(() => storage.setStore(memoryStore())).toThrow(new Error('HAPStorage.setStore() takes one store in a process, and this process gave it one '
-        + 'already.'))
+      assert.throws(
+        () => storage.setStore(memoryStore()),
+        (thrown: unknown) => isDeepStrictEqual(thrown, new Error('HAPStorage.setStore() takes one store in a process, and this process gave it one already.')),
+      )
     })
 
     it('should refuse a store once a storage path is set', () => {
       const storage = new HAPStorage()
       storage.setCustomStoragePath(storagePath)
 
-      expect(() => storage.setStore(memoryStore())).toThrow(new Error('HAPStorage.setStore() takes no store in a process that set a storage path '
-        + 'through HAPStorage.setCustomStoragePath().'))
+      assert.throws(
+        () => storage.setStore(memoryStore()),
+        (thrown: unknown) => isDeepStrictEqual(thrown, new Error(
+          'HAPStorage.setStore() takes no store in a process that set a storage path through HAPStorage.setCustomStoragePath().',
+        )),
+      )
     })
 
     it('should refuse a store once the library\'s files are in use', () => {
       const storage = new HAPStorage()
       inStoragePath(() => storage.storage())
 
-      expect(() => storage.setStore(memoryStore())).toThrow(new Error('HAPStorage.setStore() takes no store once HAP-NodeJS\'s store is in use, and this '
-        + 'process keeps its records in HAP-NodeJS\'s files.'))
+      assert.throws(
+        () => storage.setStore(memoryStore()),
+        (thrown: unknown) => isDeepStrictEqual(thrown, new Error(
+          'HAPStorage.setStore() takes no store once HAP-NodeJS\'s store is in use, and this process keeps its records in HAP-NodeJS\'s files.',
+        )),
+      )
     })
 
     it('should refuse a storage path once a store is given', () => {
       const storage = new HAPStorage()
       storage.setStore(memoryStore())
 
-      expect(() => storage.setCustomStoragePath(storagePath)).toThrow(new Error('HAPStorage.setCustomStoragePath() takes no path in a process that gave '
-        + 'HAP-NodeJS a store of its own through HAPStorage.setStore().'))
+      assert.throws(
+        () => storage.setCustomStoragePath(storagePath),
+        (thrown: unknown) => isDeepStrictEqual(thrown, new Error(
+          'HAPStorage.setCustomStoragePath() takes no path in a process that gave HAP-NodeJS a store of its own through HAPStorage.setStore().',
+        )),
+      )
     })
 
     it('should answer no file store once a store is given, keep a record in the store and make no folder in the working directory', async () => {
@@ -242,29 +261,41 @@ describe('HAPStorage', () => {
       storage.setStore(store)
 
       inStoragePath(() => {
-        expect(() => storage.storage()).toThrow(new Error('HAPStorage.storage() answers HAP-NodeJS\'s file store, which a process that gave HAP-NodeJS '
-          + 'a store of its own through HAPStorage.setStore() does not have.'))
+        assert.throws(
+          () => storage.storage(),
+          (thrown: unknown) => isDeepStrictEqual(thrown, new Error(
+            'HAPStorage.storage() answers HAP-NodeJS\'s file store, which a process that gave HAP-NodeJS a store of its own through HAPStorage.setStore() does not have.',
+          )),
+        )
       })
       await storage.records().setItem('key.json', { a: 1 })
 
-      expect(store.values.get('key.json')).toEqual({ a: 1 })
-      expect(fs.existsSync(path.join(storagePath, 'persist'))).toBe(false)
+      assert.deepEqual(store.values.get('key.json'), { a: 1 })
+      assert.equal(fs.existsSync(path.join(storagePath, 'persist')), false)
     })
 
     it('should refuse a store in the process the suite runs in, whose setup set a storage path', () => {
-      expect(() => HAPStorage.setStore(memoryStore())).toThrow(new Error('HAPStorage.setStore() takes no store in a process that set a storage path '
-        + 'through HAPStorage.setCustomStoragePath().'))
+      assert.throws(
+        () => HAPStorage.setStore(memoryStore()),
+        (thrown: unknown) => isDeepStrictEqual(thrown, new Error(
+          'HAPStorage.setStore() takes no store in a process that set a storage path through HAPStorage.setCustomStoragePath().',
+        )),
+      )
     })
 
     it('should refuse the static storage() and save through the static records() into the store in a process that gave a store', async () => {
       const store = memoryStore()
       useStore(store)
 
-      expect(() => HAPStorage.storage()).toThrow(new Error('HAPStorage.storage() answers HAP-NodeJS\'s file store, which a process that gave HAP-NodeJS '
-        + 'a store of its own through HAPStorage.setStore() does not have.'))
+      assert.throws(
+        () => HAPStorage.storage(),
+        (thrown: unknown) => isDeepStrictEqual(thrown, new Error(
+          'HAPStorage.storage() answers HAP-NodeJS\'s file store, which a process that gave HAP-NodeJS a store of its own through HAPStorage.setStore() does not have.',
+        )),
+      )
       await HAPStorage.records().setItem('key.json', { a: 1 })
 
-      expect(store.values.get('key.json')).toEqual({ a: 1 })
+      assert.deepEqual(store.values.get('key.json'), { a: 1 })
     })
 
     it('should save the pairing record into a given store, load it in the next process and remove it', async () => {
@@ -274,18 +305,18 @@ describe('HAPStorage', () => {
       const key = AccessoryInfo.persistKey(USERNAME)
 
       await info.save()
-      expect(store.values.get(key)).toMatchObject({
+      assert.partialDeepStrictEqual(store.values.get(key), {
         signPk: info.signPk.toString('hex'),
         signSk: info.signSk.toString('hex'),
       })
 
       useStore(memoryStore(store.values))
       const loaded = AccessoryInfo.load(USERNAME)
-      expect(loaded?.signPk).toEqual(info.signPk)
-      expect(loaded?.signSk).toEqual(info.signSk)
+      assert.deepEqual(loaded?.signPk, info.signPk)
+      assert.deepEqual(loaded?.signSk, info.signSk)
 
       await AccessoryInfo.remove(USERNAME)
-      expect(store.values.has(key)).toBe(false)
+      assert.equal(store.values.has(key), false)
     })
 
     it('should save the identifier record into a given store, load it in the next process and remove it', async () => {
@@ -296,13 +327,13 @@ describe('HAPStorage', () => {
       const key = IdentifierCache.persistKey(USERNAME)
 
       await cache.save()
-      expect(store.values.get(key)).toEqual({ cache: cache._cache })
+      assert.deepEqual(store.values.get(key), { cache: cache._cache })
 
       useStore(memoryStore(store.values))
-      expect(IdentifierCache.load(USERNAME)?.getAID('accessory')).toBe(aid)
+      assert.equal(IdentifierCache.load(USERNAME)?.getAID('accessory'), aid)
 
       await IdentifierCache.remove(USERNAME)
-      expect(store.values.has(key)).toBe(false)
+      assert.equal(store.values.has(key), false)
     })
 
     it('should settle an identifier record saved again unchanged over a given store, which receives the first save alone', async () => {
@@ -311,10 +342,15 @@ describe('HAPStorage', () => {
       const cache = new IdentifierCache(USERNAME)
       cache.getAID('accessory')
 
-      await expect(cache.save()).resolves.toBeUndefined()
-      await expect(cache.save()).resolves.toBeUndefined()
+      assert.equal(await cache.save(), undefined)
+      assert.equal(await cache.save(), undefined)
 
-      expect(store.setItem).toHaveBeenCalledExactlyOnceWith(IdentifierCache.persistKey(USERNAME), { cache: cache._cache })
+      assert.deepEqual(callArguments(store.setItem), [
+        [
+          IdentifierCache.persistKey(USERNAME),
+          { cache: cache._cache },
+        ],
+      ])
     })
 
     for (const [record, key, load, save] of [
@@ -332,7 +368,7 @@ describe('HAPStorage', () => {
       ],
     ] as [string, string, () => unknown, () => Promise<void>][]) {
       it(`should load no ${record} from a given store holding no record of its kind, and save its copy before a created record`, async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const store = memoryStore(new Map([
           [
             key,
@@ -341,22 +377,29 @@ describe('HAPStorage', () => {
         ]))
         useStore(store)
 
-        expect(load()).toBeNull()
-        expect(warn).toHaveBeenCalledExactlyOnceWith(`HAP-NodeJS WARNING: The entry '${key}' of the application's store holds no record HAP-NodeJS can use and `
-          + 'was ignored. What it stored is treated as missing. It is kept under a new name before anything is saved in its place.')
+        assert.equal(load(), null)
+        assert.deepEqual(callArguments(warn), [
+          [`HAP-NodeJS WARNING: The entry '${key}' of the application's store holds no record HAP-NodeJS can use and `
+            + 'was ignored. What it stored is treated as missing. It is kept under a new name before anything is saved in its place.'],
+        ])
 
         await save()
 
-        expect(store.setItem.mock.calls).toEqual([
+        const [[copy], [, created]] = callArguments(store.setItem)
+
+        assert.deepEqual(callArguments(store.setItem), [
           [
-            expect.stringMatching(copyKey(key)),
+            copy,
             { oops: true },
           ],
           [
             key,
-            expect.anything(),
+            created,
           ],
         ])
+        assert.match(copy, copyKey(key))
+        assert.notEqual(created, undefined)
+        assert.notEqual(created, null)
       })
     }
 
@@ -389,10 +432,10 @@ describe('HAPStorage', () => {
       // no controller claims the stored data at the load, which marks it to be purged at the next load
       storage.load(USERNAME)
       await storage.save()
-      expect(store.values.get(key)).toEqual(stored(true))
+      assert.deepEqual(store.values.get(key), stored(true))
 
       await ControllerStorage.remove(USERNAME)
-      expect(store.values.has(key)).toBe(false)
+      assert.equal(store.values.has(key), false)
     })
 
     it('should save the recording provisioning record into a given store, load it in the next process and remove it', async () => {
@@ -402,17 +445,17 @@ describe('HAPStorage', () => {
       const key = RecordingProvisioning.persistKey(USERNAME)
 
       await RecordingProvisioning.save(USERNAME, accessoryUUID, { clipMark: 9n, sequenceMark: 4n })
-      expect(store.values.get(key)).toEqual({
+      assert.deepEqual(store.values.get(key), {
         accessories: {
           [accessoryUUID]: { clipMark: '9', sequenceMark: '4' },
         },
       })
 
       useStore(memoryStore(store.values))
-      expect(RecordingProvisioning.load(USERNAME, accessoryUUID)).toEqual({ clipMark: 9n, sequenceMark: 4n })
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, accessoryUUID), { clipMark: 9n, sequenceMark: 4n })
 
       await RecordingProvisioning.remove(USERNAME)
-      expect(store.values.has(key)).toBe(false)
+      assert.equal(store.values.has(key), false)
     })
 
     it('should save a clear of a camera\'s credential into a given store holding the recording provisioning record, its marks kept', async () => {
@@ -436,13 +479,18 @@ describe('HAPStorage', () => {
       ]))
       useStore(store)
 
-      await expect(RecordingProvisioning.clearProvisioning(USERNAME, accessoryUUID)).resolves.toBeUndefined()
+      assert.equal(await RecordingProvisioning.clearProvisioning(USERNAME, accessoryUUID), undefined)
 
-      expect(store.setItem).toHaveBeenCalledExactlyOnceWith(key, {
-        accessories: {
-          [accessoryUUID]: { clipMark: '9', sequenceMark: '4' },
-        },
-      })
+      assert.deepEqual(callArguments(store.setItem), [
+        [
+          key,
+          {
+            accessories: {
+              [accessoryUUID]: { clipMark: '9', sequenceMark: '4' },
+            },
+          },
+        ],
+      ])
     })
 
     it('should settle a removal of a camera\'s entry the recording provisioning record does not hold, saving and removing nothing in a given store', async () => {
@@ -458,34 +506,37 @@ describe('HAPStorage', () => {
       ]))
       useStore(store)
 
-      await expect(RecordingProvisioning.removeEntry(USERNAME, uuid.generate('hap-storage-set-store-camera'))).resolves.toBeUndefined()
+      assert.equal(await RecordingProvisioning.removeEntry(USERNAME, uuid.generate('hap-storage-set-store-camera')), undefined)
 
-      expect(store.setItem).not.toHaveBeenCalled()
-      expect(store.removeItem).not.toHaveBeenCalled()
+      assert.equal(store.setItem.mock.callCount(), 0)
+      assert.equal(store.removeItem.mock.callCount(), 0)
     })
 
     for (const key of USERNAME_KEYS) {
       it(`should have unpublish settle only once a given store has saved the record ${key}, whose last save to it failed`, async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const store = memoryStore()
         useStore(store)
         const accessory = new Accessory('Unpublished', uuid.generate('hap-storage-set-store-unpublish'))
         accessory._accessoryInfo = AccessoryInfo.create(USERNAME)
         const held = deferred()
-        store.setItem.mockRejectedValueOnce(new Error('The store is full.')).mockImplementationOnce(async (_, value) => {
+        store.setItem.mock.mockImplementationOnce(async () => {
+          throw new Error('The store is full.')
+        }, store.setItem.mock.callCount())
+        store.setItem.mock.mockImplementationOnce(async (_, value) => {
           await held.promise
           store.values.set(key, value)
-        })
+        }, store.setItem.mock.callCount() + 1)
 
-        await expect(HAPStorage.records().setItem(key, { a: 1 })).rejects.toThrow('The store is full.')
+        await assert.rejects(HAPStorage.records().setItem(key, { a: 1 }), (error: Error) => error.message.includes('The store is full.'))
         let unpublished = false
         const unpublishing = accessory.unpublish().then(() => {
           unpublished = true
         })
         await settle()
 
-        expect(unpublished).toBe(false)
-        expect(store.setItem.mock.calls).toEqual([
+        assert.equal(unpublished, false)
+        assert.deepEqual(callArguments(store.setItem), [
           [
             key,
             { a: 1 },
@@ -498,8 +549,8 @@ describe('HAPStorage', () => {
 
         held.resolve()
         await unpublishing
-        expect(store.values.get(key)).toEqual({ a: 1 })
-        expect(warn).toHaveBeenCalledOnce()
+        assert.deepEqual(store.values.get(key), { a: 1 })
+        assert.equal(warn.mock.callCount(), 1)
       })
     }
 
@@ -511,7 +562,7 @@ describe('HAPStorage', () => {
       accessory._accessoryInfo = info
       await info.save()
       const held = deferred()
-      store.removeItem.mockImplementation(async (key) => {
+      store.removeItem.mock.mockImplementation(async (key) => {
         await held.promise
         store.values.delete(key)
       })
@@ -522,11 +573,11 @@ describe('HAPStorage', () => {
       })
       await settle()
 
-      expect(destroyed).toBe(false)
+      assert.equal(destroyed, false)
 
       held.resolve()
       await destroying
-      expect(store.values.has(AccessoryInfo.persistKey(USERNAME))).toBe(false)
+      assert.equal(store.values.has(AccessoryInfo.persistKey(USERNAME)), false)
     })
 
     for (const [described, unreadable] of [
@@ -542,7 +593,7 @@ describe('HAPStorage', () => {
       it(`should reject a publish over a given store whose getItem throws for ${described} with that error, and save or remove nothing`, async () => {
         const store = memoryStore()
         useStore(store)
-        store.getItem.mockImplementation((key) => {
+        store.getItem.mock.mockImplementation((key) => {
           if (unreadable(key)) {
             throw new Error('The store cannot read.')
           }
@@ -551,46 +602,48 @@ describe('HAPStorage', () => {
         })
         const accessory = new Accessory('Unread', uuid.generate('hap-storage-set-store-publish'))
 
-        await expect(accessory.publish(PUBLISH_INFO)).rejects.toThrow('The store cannot read.')
+        await assert.rejects(accessory.publish(PUBLISH_INFO), (error: Error) => error.message.includes('The store cannot read.'))
         await settle()
 
-        expect(store.setItem).not.toHaveBeenCalled()
-        expect(store.removeItem).not.toHaveBeenCalled()
-        expect(accessory._accessoryInfo).toBeUndefined()
+        assert.equal(store.setItem.mock.callCount(), 0)
+        assert.equal(store.removeItem.mock.callCount(), 0)
+        assert.equal(accessory._accessoryInfo, undefined)
       })
     }
 
     it('should ask a given store for nothing after a publish, at a camera\'s context, its removal from the bridge, an unpairing, the unpublish and '
       + 'the destroy', async () => {
-      vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+      mock.method(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair', () => undefined)
       const store = memoryStore()
       useStore(store)
       const bridge = new Bridge('Bridge', uuid.generate('hap-storage-set-store-bridge'))
       const camera = new Accessory('Camera', uuid.generate('hap-storage-set-store-bridged-camera'))
       camera.configureController(new CameraController(createCameraControllerOptions()))
-      const callback = vi.fn()
+      const callback = mock.fn()
 
       await bridge.publish(PUBLISH_INFO)
       bridge._accessoryInfo!.addPairedClient(ADMIN, crypto.randomBytes(32), PermissionTypes.ADMIN)
       await bridge._accessoryInfo!.save()
-      store.getItem.mockClear()
-      store.getItem.mockImplementation(() => {
+      store.getItem.mock.resetCalls()
+      store.getItem.mock.mockImplementation(() => {
         throw new Error('The store cannot read.')
       })
 
       // the camera's first context carries the bridge's username, at which a camera with no recording of its own clears its provisioning entry
-      expect(() => bridge.addBridgedAccessory(camera)).not.toThrow()
-      expect(() => bridge.removeBridgedAccessory(camera)).not.toThrow()
+      assert.doesNotThrow(() => bridge.addBridgedAccessory(camera))
+      assert.doesNotThrow(() => bridge.removeBridgedAccessory(camera))
       // @ts-expect-error: private access
       bridge.handleRemovePairing({ username: ADMIN } as HAPConnection, ADMIN, callback)
-      await until(() => callback.mock.calls.length > 0)
+      await until(() => callback.mock.callCount() > 0)
       await bridge.unpublish()
       await bridge.destroy()
 
-      expect(callback).toHaveBeenCalledExactlyOnceWith(0)
-      expect(store.getItem).not.toHaveBeenCalled()
-      expect(bridge._accessoryInfo).toBeUndefined()
-      expect(store.values.size).toBe(0)
+      assert.deepEqual(callArguments(callback), [
+        [0],
+      ])
+      assert.equal(store.getItem.mock.callCount(), 0)
+      assert.equal(bridge._accessoryInfo, undefined)
+      assert.equal(store.values.size, 0)
     })
 
     it('should remove every record of a username from a given store without asking it for any', async () => {
@@ -603,23 +656,23 @@ describe('HAPStorage', () => {
       Accessory.cleanupAccessoryData(USERNAME)
       await HAPStorage.records().idle()
 
-      expect(store.removeItem.mock.calls.map(([key]) => key).sort()).toEqual([...USERNAME_KEYS].sort())
-      expect(store.getItem).not.toHaveBeenCalled()
-      expect(store.values.size).toBe(0)
+      assert.deepEqual(callArguments(store.removeItem).map(([key]) => key).sort(), [...USERNAME_KEYS].sort())
+      assert.equal(store.getItem.mock.callCount(), 0)
+      assert.equal(store.values.size, 0)
     })
   })
 
   describe('persist directory permissions (#1028)', () => {
-    let warnSpy: MockInstance
+    let warnSpy: Mock<(...args: any[]) => any>
     let unwritableDir: string
 
     beforeEach(() => {
-      warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      warnSpy = mock.method(console, 'warn', () => undefined)
       unwritableDir = path.join(storagePath, 'perm-check')
     })
 
     afterEach(() => {
-      warnSpy.mockRestore()
+      warnSpy.mock.restore()
       try {
         // the outer afterEach removes storagePath; make it removable again first
         fs.chmodSync(unwritableDir, 0o700)
@@ -637,8 +690,8 @@ describe('HAPStorage', () => {
       storage.setCustomStoragePath(unwritableDir)
       storage.storage()
 
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('is not writable'))
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining(unwritableDir))
+      assert.ok(callArguments(warnSpy).some(([line, ...rest]) => typeof line === 'string' && line.includes('is not writable') && rest.length === 0))
+      assert.ok(callArguments(warnSpy).some(([line, ...rest]) => typeof line === 'string' && line.includes(unwritableDir) && rest.length === 0))
     })
 
     it('does not warn when the persist directory is writable', () => {
@@ -648,7 +701,7 @@ describe('HAPStorage', () => {
       storage.setCustomStoragePath(unwritableDir)
       storage.storage()
 
-      expect(warnSpy).not.toHaveBeenCalled()
+      assert.equal(warnSpy.mock.callCount(), 0)
     })
 
     it('does not warn when the directory did not exist beforehand', () => {
@@ -659,7 +712,7 @@ describe('HAPStorage', () => {
       storage.setCustomStoragePath(path.join(unwritableDir, 'does', 'not', 'exist'))
       storage.storage()
 
-      expect(warnSpy).not.toHaveBeenCalled()
+      assert.equal(warnSpy.mock.callCount(), 0)
     })
 
     it('reads the directory HAPFileStorage resolved, not just the requested one', () => {
@@ -671,7 +724,7 @@ describe('HAPStorage', () => {
       storage.setCustomStoragePath(unwritableDir)
       const localStore = storage.storage()
 
-      expect((localStore as unknown as { dir?: string }).dir).toBe(unwritableDir)
+      assert.equal((localStore as unknown as { dir?: string }).dir, unwritableDir)
     })
 
     it('does not warn on a default init with no custom path', () => {
@@ -683,7 +736,7 @@ describe('HAPStorage', () => {
         const storage = new HAPStorage()
         storage.storage()
 
-        expect(warnSpy).not.toHaveBeenCalled()
+        assert.equal(warnSpy.mock.callCount(), 0)
       } finally {
         process.chdir(previousCwd)
       }

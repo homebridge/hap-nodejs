@@ -1,13 +1,13 @@
 import type { MemoryStore } from '../../test-utils/storeFixtures.js'
 import type { HAPStore } from './HAPStorage.js'
 
+import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { afterEach, describe, it } from 'node:test'
+import { afterEach, describe, it, mock } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import { deferred, settle } from '../../test-utils/settle.js'
 import { memoryStore } from '../../test-utils/storeFixtures.js'
 import { ApplicationRecordStore } from './ApplicationRecordStore.js'
@@ -49,7 +49,7 @@ function holding(value: unknown): MemoryStore {
 
 describe('ApplicationRecordStore', () => {
   afterEach(() => {
-    vi.restoreAllMocks()
+    mock.reset()
   })
 
   describe('reads', () => {
@@ -60,25 +60,29 @@ describe('ApplicationRecordStore', () => {
       const first = records.getItem(KEY)
       const second = records.getItem(KEY)
 
-      expect(store.getItem).toHaveBeenCalledExactlyOnceWith(KEY)
-      expect(first).toEqual(STORED)
-      expect(second).toEqual(STORED)
-      expect(first).not.toBe(STORED)
-      expect(second).not.toBe(STORED)
-      expect(first).not.toBe(second)
+      assert.deepEqual(callArguments(store.getItem), [
+        [KEY],
+      ])
+      assert.deepEqual(first, STORED)
+      assert.deepEqual(second, STORED)
+      assert.notEqual(first, STORED)
+      assert.notEqual(second, STORED)
+      assert.notEqual(first, second)
     })
 
     it('should ask the store once for a key it holds nothing for, read twice', () => {
       const store = memoryStore()
       const records = new ApplicationRecordStore(store)
 
-      expect(records.getItem(KEY)).toBeUndefined()
-      expect(records.getItem(KEY)).toBeUndefined()
-      expect(store.getItem).toHaveBeenCalledExactlyOnceWith(KEY)
+      assert.equal(records.getItem(KEY), undefined)
+      assert.equal(records.getItem(KEY), undefined)
+      assert.deepEqual(callArguments(store.getItem), [
+        [KEY],
+      ])
     })
 
     it('should refuse each read a store answers with a promise, leaving the key unread', async () => {
-      // a store of plain functions, as a spy would mark the promise it answers handled itself
+      // a store of plain functions, whose rejected promise nothing but the library can handle
       let reads = 0
       const store: HAPStore = {
         getItem: (): unknown => {
@@ -91,24 +95,28 @@ describe('ApplicationRecordStore', () => {
       }
       const records = new ApplicationRecordStore(store)
 
-      expect(() => records.getItem(KEY)).toThrow(new TypeError(`HAPStorage.setStore() was given a store whose getItem answered a promise for "${KEY}", `
-        + 'where a store answers at once.'))
-      expect(() => records.getItem(KEY)).toThrow(TypeError)
+      assert.throws(
+        () => records.getItem(KEY),
+        (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(
+          `HAPStorage.setStore() was given a store whose getItem answered a promise for "${KEY}", where a store answers at once.`,
+        )),
+      )
+      assert.throws(() => records.getItem(KEY), TypeError)
       await settle()
 
-      expect(reads).toBe(2)
+      assert.equal(reads, 2)
     })
 
     it('should pass on a throw of the store\'s read and ask the store again at the key\'s next read', () => {
       const store = holding(STORED)
       const records = new ApplicationRecordStore(store)
-      store.getItem.mockImplementationOnce(() => {
+      store.getItem.mock.mockImplementationOnce(() => {
         throw new Error('The store cannot read.')
       })
 
-      expect(() => records.getItem(KEY)).toThrow('The store cannot read.')
-      expect(records.getItem(KEY)).toEqual(STORED)
-      expect(store.getItem).toHaveBeenCalledTimes(2)
+      assert.throws(() => records.getItem(KEY), (error: Error) => error.message.includes('The store cannot read.'))
+      assert.deepEqual(records.getItem(KEY), STORED)
+      assert.equal(store.getItem.mock.callCount(), 2)
     })
   })
 
@@ -133,21 +141,21 @@ describe('ApplicationRecordStore', () => {
         const read = records.getItem(KEY)
         await records.idle()
 
-        expect(read).toEqual(expected)
-        expect(store.getItem).not.toHaveBeenCalled()
-        expect(store.values.get(KEY)).toEqual(expected)
-        expect(store.values.has(KEY)).toBe(expected !== undefined)
+        assert.deepEqual(read, expected)
+        assert.equal(store.getItem.mock.callCount(), 0)
+        assert.deepEqual(store.values.get(KEY), expected)
+        assert.equal(store.values.has(KEY), expected !== undefined)
       })
     }
 
     it('should ask the store nothing at a mark', () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       const store = holding(STORED)
       const records = new ApplicationRecordStore(store)
 
       records.markUnreadable(KEY)
 
-      expect(store.getItem).not.toHaveBeenCalled()
+      assert.equal(store.getItem.mock.callCount(), 0)
     })
 
     it('should ask the store nothing at a settlement or an idle', async () => {
@@ -157,7 +165,7 @@ describe('ApplicationRecordStore', () => {
       await records.settled(KEY)
       await records.idle()
 
-      expect(store.getItem).not.toHaveBeenCalled()
+      assert.equal(store.getItem.mock.callCount(), 0)
     })
 
     it('should reach the store with a removal, whatever it held', async () => {
@@ -166,9 +174,11 @@ describe('ApplicationRecordStore', () => {
 
       await records.removeItem(KEY)
 
-      expect(store.removeItem).toHaveBeenCalledExactlyOnceWith(KEY)
-      expect(store.getItem).not.toHaveBeenCalled()
-      expect(store.values.has(KEY)).toBe(false)
+      assert.deepEqual(callArguments(store.removeItem), [
+        [KEY],
+      ])
+      assert.equal(store.getItem.mock.callCount(), 0)
+      assert.equal(store.values.has(KEY), false)
     })
 
     it('should reach the store with the removal alone when a save and a removal of the key come in one turn', async () => {
@@ -178,18 +188,22 @@ describe('ApplicationRecordStore', () => {
       void records.setItem(KEY, CHANGED)
       await records.removeItem(KEY)
 
-      expect(store.setItem).not.toHaveBeenCalled()
-      expect(store.removeItem).toHaveBeenCalledExactlyOnceWith(KEY)
-      expect(store.values.has(KEY)).toBe(false)
+      assert.equal(store.setItem.mock.callCount(), 0)
+      assert.deepEqual(callArguments(store.removeItem), [
+        [KEY],
+      ])
+      assert.equal(store.values.has(KEY), false)
     })
 
     it('should leave a key unread by a save refused at the call', () => {
       const store = holding(STORED)
       const records = new ApplicationRecordStore(store)
 
-      expect(() => records.setItem(KEY, () => undefined)).toThrow(TypeError)
-      expect(records.getItem(KEY)).toEqual(STORED)
-      expect(store.getItem).toHaveBeenCalledExactlyOnceWith(KEY)
+      assert.throws(() => records.setItem(KEY, () => undefined), TypeError)
+      assert.deepEqual(records.getItem(KEY), STORED)
+      assert.deepEqual(callArguments(store.getItem), [
+        [KEY],
+      ])
     })
 
     it('should save a value the store already holds, as it does not know what the store holds', async () => {
@@ -198,8 +212,10 @@ describe('ApplicationRecordStore', () => {
 
       await records.setItem(KEY, STORED)
 
-      expect(store.setItem).toHaveBeenCalledExactlyOnceWith(KEY, STORED)
-      expect(store.getItem).not.toHaveBeenCalled()
+      assert.deepEqual(callArguments(store.setItem), [
+        [KEY, STORED],
+      ])
+      assert.equal(store.getItem.mock.callCount(), 0)
     })
   })
 
@@ -208,7 +224,7 @@ describe('ApplicationRecordStore', () => {
       const store = memoryStore()
       const records = new ApplicationRecordStore(store)
       const held = deferred()
-      store.setItem.mockImplementationOnce(async (key, value) => {
+      store.setItem.mock.mockImplementationOnce(async (key, value) => {
         await held.promise
         store.values.set(key, value)
       })
@@ -218,14 +234,14 @@ describe('ApplicationRecordStore', () => {
         saved = true
       })
 
-      expect(records.getItem(KEY)).toEqual(CHANGED)
+      assert.deepEqual(records.getItem(KEY), CHANGED)
       await settle()
-      expect(store.setItem).toHaveBeenCalledOnce()
-      expect(saved).toBe(false)
+      assert.equal(store.setItem.mock.callCount(), 1)
+      assert.equal(saved, false)
 
       held.resolve()
       await saving
-      expect(saved).toBe(true)
+      assert.equal(saved, true)
     })
 
     it('should hand the store the value as it stood at the save, which neither the caller nor the store can change in memory', async () => {
@@ -238,10 +254,10 @@ describe('ApplicationRecordStore', () => {
       await saving
       const kept = store.values.get(KEY) as { a: number }
 
-      expect(kept).toEqual({ a: 1 })
-      expect(kept).not.toBe(value)
+      assert.deepEqual(kept, { a: 1 })
+      assert.notEqual(kept, value)
       kept.a = 3
-      expect(records.getItem(KEY)).toEqual({ a: 1 })
+      assert.deepEqual(records.getItem(KEY), { a: 1 })
     })
 
     it('should make one store call at a time, a burst behind it reaching the store as its newest state', async () => {
@@ -251,7 +267,7 @@ describe('ApplicationRecordStore', () => {
       let calls = 0
       let inFlight = 0
       let most = 0
-      store.setItem.mockImplementation(async (key, value) => {
+      store.setItem.mock.mockImplementation(async (key, value) => {
         calls++
         inFlight++
         most = Math.max(most, inFlight)
@@ -270,15 +286,15 @@ describe('ApplicationRecordStore', () => {
       const last = records.setItem(KEY, 3)
       held.resolve()
 
-      await expect(first).resolves.toBeUndefined()
-      await expect(second).resolves.toBeUndefined()
-      await expect(last).resolves.toBeUndefined()
-      expect(store.setItem.mock.calls).toEqual([
+      assert.equal(await first, undefined)
+      assert.equal(await second, undefined)
+      assert.equal(await last, undefined)
+      assert.deepEqual(callArguments(store.setItem), [
         [KEY, 1],
         [KEY, 3],
       ])
-      expect(most).toBe(1)
-      expect(store.values.get(KEY)).toBe(3)
+      assert.equal(most, 1)
+      assert.equal(store.values.get(KEY), 3)
     })
 
     it('should make no store call for an unchanged save of a key read', async () => {
@@ -288,69 +304,73 @@ describe('ApplicationRecordStore', () => {
       records.getItem(KEY)
       await records.setItem(KEY, STORED)
 
-      expect(store.setItem).not.toHaveBeenCalled()
+      assert.equal(store.setItem.mock.callCount(), 0)
     })
   })
 
   describe('failures', () => {
     it('should reject each save the store rejects, keep memory as wanted and warn once', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const store = memoryStore()
       const records = new ApplicationRecordStore(store)
       const full = new Error('The store is full.')
-      store.setItem.mockRejectedValue(full)
+      store.setItem.mock.mockImplementation(async () => {
+        throw full
+      })
 
       void records.setItem(KEY, 1)
       await settle()
 
-      await expect(records.setItem(KEY, 2)).rejects.toBe(full)
-      await expect(records.setItem(KEY, 3)).rejects.toBe(full)
-      expect(records.getItem(KEY)).toBe(3)
-      expect(warn.mock.calls).toEqual([
+      await assert.rejects(records.setItem(KEY, 2), (reason: unknown) => reason === full)
+      await assert.rejects(records.setItem(KEY, 3), (reason: unknown) => reason === full)
+      assert.equal(records.getItem(KEY), 3)
+      assert.deepEqual(callArguments(warn), [
         [FAILED_WRITE],
       ])
     })
 
     it('should try a rejected save again at the record\'s settlement and answer that call', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       const store = memoryStore()
       const records = new ApplicationRecordStore(store)
-      store.setItem.mockRejectedValueOnce(new Error('The store is full.'))
+      store.setItem.mock.mockImplementationOnce(async () => {
+        throw new Error('The store is full.')
+      })
 
-      await expect(records.setItem(KEY, STORED)).rejects.toThrow('The store is full.')
-      await expect(records.settled(KEY)).resolves.toBeUndefined()
+      await assert.rejects(records.setItem(KEY, STORED), (error: Error) => error.message.includes('The store is full.'))
+      assert.equal(await records.settled(KEY), undefined)
 
-      expect(store.setItem.mock.calls).toEqual([
+      assert.deepEqual(callArguments(store.setItem), [
         [KEY, STORED],
         [KEY, STORED],
       ])
     })
 
     it('should reject a save with what the store\'s method threw at its call, and warn once', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const store = memoryStore()
       const records = new ApplicationRecordStore(store)
       const thrown = new Error('The store refused the call.')
-      store.setItem.mockImplementationOnce(() => {
+      store.setItem.mock.mockImplementationOnce(() => {
         throw thrown
       })
 
-      await expect(records.setItem(KEY, 1)).rejects.toBe(thrown)
-      expect(warn).toHaveBeenCalledOnce()
+      await assert.rejects(records.setItem(KEY, 1), (reason: unknown) => reason === thrown)
+      assert.equal(warn.mock.callCount(), 1)
     })
   })
 
   describe('a damaged record', () => {
     it('should read a value with no JSON form as no record, warn once, and save it under a key of its own before the record is saved over', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(Date, 'now').mockReturnValue(NOW)
+      const warn = mock.method(console, 'warn', () => undefined)
+      mock.method(Date, 'now', () => NOW)
       const damaged = (): void => undefined
       const store = holding(damaged)
       const records = new ApplicationRecordStore(store)
 
-      expect(records.getItem(KEY)).toBeUndefined()
-      expect(records.getItem(KEY)).toBeUndefined()
-      expect(warn.mock.calls).toEqual([
+      assert.equal(records.getItem(KEY), undefined)
+      assert.equal(records.getItem(KEY), undefined)
+      assert.deepEqual(callArguments(warn), [
         [
           ignored(NO_JSON),
         ],
@@ -358,10 +378,12 @@ describe('ApplicationRecordStore', () => {
 
       await records.setItem(KEY, FRESH)
 
-      expect(store.setItem.mock.calls.map(([key]) => key)).toEqual([ASIDE, KEY])
-      expect(store.setItem.mock.calls[0][1]).toBe(damaged)
-      expect(store.setItem.mock.calls[1][1]).toEqual(FRESH)
-      expect(warn).toHaveBeenLastCalledWith(keptAside(NO_JSON))
+      assert.deepEqual(callArguments(store.setItem).map(([key]) => key), [ASIDE, KEY])
+      assert.equal(store.setItem.mock.calls[0].arguments[1], damaged)
+      assert.deepEqual(store.setItem.mock.calls[1].arguments[1], FRESH)
+      assert.deepEqual(warn.mock.calls.at(-1)?.arguments, [
+        keptAside(NO_JSON),
+      ])
     })
 
     for (const [act, change, saves, removals] of [
@@ -386,19 +408,19 @@ describe('ApplicationRecordStore', () => {
       ],
     ] as [string, (records: ApplicationRecordStore) => Promise<void>, unknown[][], unknown[][]][]) {
       it(`should keep a marked record as a copy under a key of its own before it is ${act}`, async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        vi.spyOn(Date, 'now').mockReturnValue(NOW)
+        const warn = mock.method(console, 'warn', () => undefined)
+        mock.method(Date, 'now', () => NOW)
         const store = holding(DAMAGED)
         const records = new ApplicationRecordStore(store)
 
-        expect(records.getItem(KEY)).toEqual(DAMAGED)
+        assert.deepEqual(records.getItem(KEY), DAMAGED)
         records.markUnreadable(KEY)
-        expect(records.getItem(KEY)).toBeUndefined()
+        assert.equal(records.getItem(KEY), undefined)
         await change(records)
 
-        expect(store.setItem.mock.calls).toEqual(saves)
-        expect(store.removeItem.mock.calls).toEqual(removals)
-        expect(warn.mock.calls).toEqual([
+        assert.deepEqual(callArguments(store.setItem), saves)
+        assert.deepEqual(callArguments(store.removeItem), removals)
+        assert.deepEqual(callArguments(warn), [
           [
             ignored(NO_RECORD),
           ],
@@ -406,32 +428,34 @@ describe('ApplicationRecordStore', () => {
             keptAside(NO_RECORD),
           ],
         ])
-        expect(store.getItem.mock.calls).toEqual([
+        assert.deepEqual(callArguments(store.getItem), [
           [KEY],
         ])
       })
     }
 
     it('should keep the mark where the copy\'s save fails, and save the copy again before the record at the next write', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(Date, 'now').mockReturnValue(NOW)
+      mock.method(console, 'warn', () => undefined)
+      mock.method(Date, 'now', () => NOW)
       const store = holding(DAMAGED)
       const records = new ApplicationRecordStore(store)
       records.getItem(KEY)
       records.markUnreadable(KEY)
-      store.setItem.mockRejectedValueOnce(new Error('The store is full.'))
+      store.setItem.mock.mockImplementationOnce(async () => {
+        throw new Error('The store is full.')
+      })
 
-      await expect(records.setItem(KEY, FRESH)).rejects.toThrow('The store is full.')
-      expect(store.values.get(KEY)).toEqual(DAMAGED)
+      await assert.rejects(records.setItem(KEY, FRESH), (error: Error) => error.message.includes('The store is full.'))
+      assert.deepEqual(store.values.get(KEY), DAMAGED)
 
       await records.settled(KEY)
 
-      expect(store.setItem.mock.calls).toEqual([
+      assert.deepEqual(callArguments(store.setItem), [
         [ASIDE, DAMAGED],
         [ASIDE, DAMAGED],
         [KEY, FRESH],
       ])
-      expect(store.values.get(KEY)).toEqual(FRESH)
+      assert.deepEqual(store.values.get(KEY), FRESH)
     })
   })
 
@@ -518,31 +542,31 @@ describe('ApplicationRecordStore', () => {
     it('should warn at the exit of every record waiting, the one in the store\'s hands among them', { timeout: 30000 }, async () => {
       const { stderr } = await run('waiting')
 
-      expect(stderr).toBe(exitWarning('records \'first.json\' and \'second.json\' were'))
+      assert.equal(stderr, exitWarning('records \'first.json\' and \'second.json\' were'))
     })
 
     it('should name the record in the store\'s hands at the exit, though a later save returned memory to the state the store holds', { timeout: 30000 }, async () => {
       const { stderr } = await run('returned')
 
-      expect(stderr).toBe(exitWarning('record \'key.json\' was'))
+      assert.equal(stderr, exitWarning('record \'key.json\' was'))
     })
 
     it('should warn at the exit of a record whose save failed', { timeout: 30000 }, async () => {
       const { stderr } = await run('failed')
 
-      expect(stderr).toContain('The process exited before the record \'key.json\' was saved in the store given to HAPStorage.setStore().')
+      assert.ok(stderr.includes('The process exited before the record \'key.json\' was saved in the store given to HAPStorage.setStore().'))
     })
 
     it('should print nothing at an exit with every record saved', { timeout: 30000 }, async () => {
       const { stderr } = await run('saved')
 
-      expect(stderr).toBe('')
+      assert.equal(stderr, '')
     })
 
     it('should print nothing at an exit in the turn whose saves returned a record to the state it was read in', { timeout: 30000 }, async () => {
       const { stderr } = await run('reverted')
 
-      expect(stderr).toBe('')
+      assert.equal(stderr, '')
     })
   })
 })

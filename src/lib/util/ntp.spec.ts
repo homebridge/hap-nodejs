@@ -1,7 +1,6 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { ntpSpan, ntpTime, wallClockOf } from './ntp.js'
 
@@ -34,7 +33,7 @@ describe('ntpTime', () => {
     ['at the NTP era\'s wrap', '2036-02-07T06:28:16.000Z', '0000000000000000'],
   ]) {
     it(`converts a wall clock ${name} to the NTP field the writer's vectors hold`, () => {
-      expect(field(ntpTime(Date.parse(wallClock)))).toBe(expected)
+      assert.equal(field(ntpTime(Date.parse(wallClock))), expected)
     })
   }
 
@@ -62,13 +61,13 @@ describe('ntpTime', () => {
       Date.parse('2100-01-01T00:00:00.123Z'),
     ]
 
-    expect(readings).toHaveLength(20)
+    assert.equal(readings.length, 20)
 
     for (const now of readings) {
-      expect({
+      assert.deepEqual({
         field: field(ntpTime(now)),
         now,
-      }).toEqual({
+      }, {
         field: numberWords(now),
         now,
       })
@@ -105,7 +104,7 @@ describe('wallClockOf', () => {
     ],
   ] as [string, bigint, string, string][]) {
     it(`reads an NTP time ${name} as the wall clock it names nearest the one given`, () => {
-      expect(new Date(wallClockOf(ntp, Date.parse(near))).toISOString()).toBe(expected)
+      assert.equal(new Date(wallClockOf(ntp, Date.parse(near))).toISOString(), expected)
     })
   }
 
@@ -132,10 +131,10 @@ describe('wallClockOf', () => {
 
     for (const reading of readings) {
       for (const near of spans.flatMap(span => [reading - span, reading + span])) {
-        expect({
+        assert.deepEqual({
           near,
           read: wallClockOf(BigInt.asUintN(64, ntpTime(reading)), near),
-        }).toEqual({ near, read: reading })
+        }, { near, read: reading })
       }
     }
   })
@@ -143,13 +142,13 @@ describe('wallClockOf', () => {
 
 describe('ntpSpan', () => {
   it('converts a span of a track\'s ticks to NTP units, the fraction divided away', () => {
-    expect([
+    assert.deepEqual([
       ntpSpan(90000n, 90000n),
       ntpSpan(360000n, 90000n),
       ntpSpan(3000n, 90000n),
       ntpSpan(0n, 48000n),
       ntpSpan(1n << 33n, 90000n),
-    ]).toEqual([
+    ], [
       0x100000000n,
       0x400000000n,
       0x8888888n,

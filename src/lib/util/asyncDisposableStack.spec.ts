@@ -1,7 +1,6 @@
+import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-
-import { expect } from 'vitest'
 
 import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { AsyncDisposableStack } from './asyncDisposableStack.js'
@@ -313,7 +312,7 @@ describe('asyncDisposableStack', () => {
     it('disposes registered callbacks in last-in-first-out order, awaiting each before the next', async () => {
       const result = await scenarioHappyLifo(() => new AsyncDisposableStack())
 
-      expect(result.order).toEqual([
+      assert.deepEqual(result.order, [
         'c-start',
         'c-end',
         'b-start',
@@ -321,8 +320,8 @@ describe('asyncDisposableStack', () => {
         'a-start',
         'a-end',
       ])
-      expect(result.disposedBefore).toBe(false)
-      expect(result.disposedAfter).toBe(true)
+      assert.equal(result.disposedBefore, false)
+      assert.equal(result.disposedAfter, true)
     })
 
     it('use() binds the disposal method to the value as its receiver', async () => {
@@ -335,23 +334,23 @@ describe('asyncDisposableStack', () => {
       }
       const stack = new AsyncDisposableStack()
 
-      expect(stack.use(resource)).toBe(resource)
+      assert.equal(stack.use(resource), resource)
 
       await stack.disposeAsync()
 
-      expect(seen).toEqual(['R'])
+      assert.deepEqual(seen, ['R'])
     })
 
     it('use() prefers the async disposal member and captures it at registration time', async () => {
-      expect((await scenarioCaptureThenMutate(() => new AsyncDisposableStack())).order).toEqual(['original-async'])
+      assert.deepEqual((await scenarioCaptureThenMutate(() => new AsyncDisposableStack())).order, ['original-async'])
     })
 
     it('use() accepts a synchronous Disposable', async () => {
-      expect((await scenarioSyncDisposableAccepted(() => new AsyncDisposableStack())).order).toEqual(['sync-only'])
+      assert.deepEqual((await scenarioSyncDisposableAccepted(() => new AsyncDisposableStack())).order, ['sync-only'])
     })
 
     it('use() reads the sync disposal member only where the async one is absent, refuses an async one that is not callable, and awaits no sync return', async () => {
-      expect(await scenarioDisposalMemberChoice(() => new AsyncDisposableStack())).toEqual({
+      assert.deepEqual(await scenarioDisposalMemberChoice(() => new AsyncDisposableStack()), {
         nonCallableAsync: 'TypeError',
         nullAsync: 'accepted',
         order: [
@@ -367,14 +366,14 @@ describe('asyncDisposableStack', () => {
       const stack = new AsyncDisposableStack()
       const nullResult: unknown = stack.use(null)
 
-      expect(nullResult).toBeNull()
+      assert.equal(nullResult, null)
 
       stack.use(undefined)
       stack.defer(() => void order.push('only'))
 
       await stack.disposeAsync()
 
-      expect(order).toEqual(['only'])
+      assert.deepEqual(order, ['only'])
     })
 
     it('adopt() invokes the callback with the value and returns the value unchanged', async () => {
@@ -382,11 +381,11 @@ describe('asyncDisposableStack', () => {
       const value = { id: 'V' }
       const stack = new AsyncDisposableStack()
 
-      expect(stack.adopt(value, adopted => void seen.push(adopted.id))).toBe(value)
+      assert.equal(stack.adopt(value, adopted => void seen.push(adopted.id)), value)
 
       await stack.disposeAsync()
 
-      expect(seen).toEqual(['V'])
+      assert.deepEqual(seen, ['V'])
     })
 
     it('adopt() and defer() await a callback that returns a promise', async () => {
@@ -402,7 +401,7 @@ describe('asyncDisposableStack', () => {
 
       await stack.disposeAsync()
 
-      expect(order).toEqual([
+      assert.deepEqual(order, [
         'defer-start',
         'defer-end',
         'adopt-start:V',
@@ -413,8 +412,8 @@ describe('asyncDisposableStack', () => {
     it('use() throws a TypeError when neither disposal member is callable', async () => {
       const stack = new AsyncDisposableStack()
 
-      expect(() => stack.use({ [Symbol.asyncDispose]: 42 } as unknown as AsyncDisposable)).toThrow(TypeError)
-      expect(() => stack.use({} as unknown as AsyncDisposable)).toThrow(TypeError)
+      assert.throws(() => stack.use({ [Symbol.asyncDispose]: 42 } as unknown as AsyncDisposable), TypeError)
+      assert.throws(() => stack.use({} as unknown as AsyncDisposable), TypeError)
 
       await stack.disposeAsync()
     })
@@ -422,7 +421,7 @@ describe('asyncDisposableStack', () => {
     it('adopt() throws a TypeError when onDisposeAsync is not a function', async () => {
       const stack = new AsyncDisposableStack()
 
-      expect(() => stack.adopt({}, 42 as unknown as (value: object) => void)).toThrow(TypeError)
+      assert.throws(() => stack.adopt({}, 42 as unknown as (value: object) => void), TypeError)
 
       await stack.disposeAsync()
     })
@@ -430,7 +429,7 @@ describe('asyncDisposableStack', () => {
     it('defer() throws a TypeError when the callback is not a function', async () => {
       const stack = new AsyncDisposableStack()
 
-      expect(() => stack.defer(42 as unknown as () => void)).toThrow(TypeError)
+      assert.throws(() => stack.defer(42 as unknown as () => void), TypeError)
 
       await stack.disposeAsync()
     })
@@ -439,17 +438,17 @@ describe('asyncDisposableStack', () => {
       const stack = new AsyncDisposableStack()
       await stack.disposeAsync()
 
-      expect(() => stack.use(null)).toThrow(ReferenceError)
-      expect(() => stack.adopt({}, () => undefined)).toThrow(ReferenceError)
-      expect(() => stack.defer(() => undefined)).toThrow(ReferenceError)
-      expect(() => stack.move()).toThrow(ReferenceError)
+      assert.throws(() => stack.use(null), ReferenceError)
+      assert.throws(() => stack.adopt({}, () => undefined), ReferenceError)
+      assert.throws(() => stack.defer(() => undefined), ReferenceError)
+      assert.throws(() => stack.move(), ReferenceError)
     })
 
     it('use(), adopt(), defer(), and move() throw a ReferenceError while a disposal is still in flight', async () => {
       const result = await scenarioRegisterDuringDisposal(() => new AsyncDisposableStack())
 
-      expect(result.disposedMidFlight).toBe(true)
-      expect(result.rejections).toEqual([
+      assert.equal(result.disposedMidFlight, true)
+      assert.deepEqual(result.rejections, [
         'use:ReferenceError',
         'adopt:ReferenceError',
         'defer:ReferenceError',
@@ -466,13 +465,13 @@ describe('asyncDisposableStack', () => {
 
       const moved = stack.move()
 
-      expect(stack.disposed).toBe(true)
-      expect(moved.disposed).toBe(false)
-      expect(order).toEqual([])
+      assert.equal(stack.disposed, true)
+      assert.equal(moved.disposed, false)
+      assert.deepEqual(order, [])
 
       await moved.disposeAsync()
 
-      expect(order).toEqual(['b', 'a'])
+      assert.deepEqual(order, ['b', 'a'])
     })
 
     it('disposeAsync() is safe to call more than once', async () => {
@@ -486,21 +485,21 @@ describe('asyncDisposableStack', () => {
       await stack.disposeAsync()
       await stack.disposeAsync()
 
-      expect(count).toBe(1)
+      assert.equal(count, 1)
     })
 
     it('a second disposeAsync() during a slow first sweep resolves at once and re-runs nothing', async () => {
       const result = await scenarioConcurrentDisposal(() => new AsyncDisposableStack())
 
-      expect(result.ran).toEqual(['slow-start', 'slow-end'])
-      expect(result.secondSettledFirst).toBe(true)
+      assert.deepEqual(result.ran, ['slow-start', 'slow-end'])
+      assert.equal(result.secondSettledFirst, true)
     })
 
     it('disposeAsync() runs every disposer and rethrows a single failure', async () => {
       const result = await scenarioSingleThrow(() => new AsyncDisposableStack())
 
-      expect(result.order).toEqual(['c', 'b', 'a'])
-      expect(result.thrownMessage).toBe('boom')
+      assert.deepEqual(result.order, ['c', 'b', 'a'])
+      assert.equal(result.thrownMessage, 'boom')
     })
 
     it('disposeAsync() rethrows a single failure with its identity preserved', async () => {
@@ -512,16 +511,16 @@ describe('asyncDisposableStack', () => {
         throw boom
       })
 
-      await expect(stack.disposeAsync()).rejects.toBe(boom)
+      await assert.rejects(stack.disposeAsync(), (reason: unknown) => reason === boom)
     })
 
     it('disposeAsync() chains multiple failures through a SuppressedError', async () => {
       const result = await scenarioMultiThrow(() => new AsyncDisposableStack())
 
-      expect(result.order).toEqual(['c', 'b', 'a'])
-      expect(result.thrownName).toBe('SuppressedError')
-      expect(result.errorMessage).toBe('first')
-      expect(result.suppressedMessage).toBe('second')
+      assert.deepEqual(result.order, ['c', 'b', 'a'])
+      assert.equal(result.thrownName, 'SuppressedError')
+      assert.equal(result.errorMessage, 'first')
+      assert.equal(result.suppressedMessage, 'second')
     })
 
     it('[Symbol.asyncDispose]() delegates to disposeAsync()', async () => {
@@ -534,22 +533,22 @@ describe('asyncDisposableStack', () => {
 
       await stack[Symbol.asyncDispose]()
 
-      expect(disposed).toBe(true)
-      expect(stack.disposed).toBe(true)
+      assert.equal(disposed, true)
+      assert.equal(stack.disposed, true)
     })
 
     it('reports the platform toStringTag', () => {
-      expect(Object.prototype.toString.call(new AsyncDisposableStack())).toBe('[object AsyncDisposableStack]')
+      assert.equal(Object.prototype.toString.call(new AsyncDisposableStack()), '[object AsyncDisposableStack]')
     })
 
     it('disposed transitions from false to true', async () => {
       const stack = new AsyncDisposableStack()
 
-      expect(stack.disposed).toBe(false)
+      assert.equal(stack.disposed, false)
 
       await stack.disposeAsync()
 
-      expect(stack.disposed).toBe(true)
+      assert.equal(stack.disposed, true)
     })
   })
 
@@ -569,7 +568,7 @@ describe('asyncDisposableStack', () => {
       { name: 'a concurrent second disposal', run: scenarioConcurrentDisposal },
     ] as { name: string, run: (makeStack: StackFactory) => Promise<unknown> }[]) {
       it(`${titleValue(name)}`, async () => {
-        expect(await run(() => new AsyncDisposableStack())).toStrictEqual(await run(() => new globalThis.AsyncDisposableStack()))
+        assert.deepEqual(await run(() => new AsyncDisposableStack()), await run(() => new globalThis.AsyncDisposableStack()))
       })
     }
   })

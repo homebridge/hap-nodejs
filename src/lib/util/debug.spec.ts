@@ -1,13 +1,12 @@
 import type { DebugEvent, DebugLineWriter, DebugName } from './debug.js'
 
+import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import process from 'node:process'
-import { beforeEach, describe, it } from 'node:test'
+import { beforeEach, describe, it, mock } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { inspect, promisify } from 'node:util'
-
-import { expect, vi } from 'vitest'
 
 import { afterRow } from '../../test-utils/runner/afterRow.js'
 import { titleValue } from '../../test-utils/runner/titleValue.js'
@@ -150,7 +149,7 @@ beforeEach(() => {
 
 describe('the names', () => {
   it('lists each debug name once, sorted', () => {
-    expect(DEBUG_NAMES).toEqual([
+    assert.deepEqual(DEBUG_NAMES, [
       ...new Set(DEBUG_NAMES),
     ].sort())
   })
@@ -189,15 +188,15 @@ describe('readDebugSetting', () => {
     it(`reads a name as on: ${titleValue(enabled)}, and as listed: ${titleValue(listed)}, under the setting ${titleValue(setting)}`, () => {
       const read = readDebugSetting({ DEBUG: setting })
 
-      expect({
+      assert.deepEqual({
         enabled: read.enabled(NAME),
         listed: read.listed(NAME),
-      }).toEqual({ enabled, listed })
+      }, { enabled, listed })
     })
   }
 
   it('reads each DEBUG_ variable as an option named in camel case, a word for on or off as a boolean, null as itself and any other value as a number', () => {
-    expect(readDebugSetting({
+    assert.deepEqual(readDebugSetting({
       DEBUG: '*',
       DEBUG_BREAK_LENGTH: 'Infinity',
       DEBUG_COLORS: 'no',
@@ -211,7 +210,7 @@ describe('readDebugSetting', () => {
       DEBUG_SORTED: 'off',
       DEBUGGER_DEPTH: '3',
       NODE_DEBUG_DEPTH: '4',
-    }).options).toEqual({
+    }).options, {
       breakLength: Infinity,
       colors: false,
       compact: false,
@@ -223,7 +222,7 @@ describe('readDebugSetting', () => {
       showProxy: true,
       sorted: false,
     })
-    expect(readDebugSetting({ DEBUG: '*' }).options).toEqual({})
+    assert.deepEqual(readDebugSetting({ DEBUG: '*' }).options, {})
   })
 })
 
@@ -238,23 +237,23 @@ describe('inspectInline', () => {
       },
     }
 
-    expect(inspect(value)).toContain('\n')
-    expect(inspectInline(value)).toBe(inspect(value).split('\n').map(line => line.trim()).join(' '))
-    expect(inspectInline(value)).toContain('three: [Object]')
-    expect(inspectInline(value, { colors: true, depth: 0 })).toBe('{ items: [Array], one: [Object] }')
+    assert.ok(inspect(value).includes('\n'))
+    assert.equal(inspectInline(value), inspect(value).split('\n').map(line => line.trim()).join(' '))
+    assert.ok(inspectInline(value).includes('three: [Object]'))
+    assert.equal(inspectInline(value, { colors: true, depth: 0 }), '{ items: [Array], one: [Object] }')
   })
 })
 
 describe('debugLines', () => {
   it('publishes each line as one frozen event of the kind line, its sentence alone beside it, and is enabled exactly while its channel has a subscriber', async () => {
     const debug = await freshLines()
-    const shown = vi.fn(() => 'the value')
+    const shown = mock.fn(() => 'the value')
     const value = { [inspect.custom]: shown }
 
     debug('A line with %o.', value)
 
-    expect(debug.enabled).toBe(false)
-    expect(shown).not.toHaveBeenCalled()
+    assert.equal(debug.enabled, false)
+    assert.equal(shown.mock.callCount(), 0)
 
     const events: unknown[] = []
     const hear = (event: unknown): void => {
@@ -269,13 +268,13 @@ describe('debugLines', () => {
     unsubscribe(SPEC_NAME, hear)
     debug('A line with %o.', value)
 
-    expect(enabled).toBe(true)
-    expect(debug.enabled).toBe(false)
-    expect(shown).toHaveBeenCalledTimes(1)
-    expect(events).toStrictEqual([
+    assert.equal(enabled, true)
+    assert.equal(debug.enabled, false)
+    assert.equal(shown.mock.callCount(), 1)
+    assert.deepEqual(events, [
       { kind: 'line', sentence: 'A line with the value.' },
     ])
-    expect(Object.isFrozen(events[0])).toBe(true)
+    assert.equal(Object.isFrozen(events[0]), true)
   })
 
   it('writes a value as it stands at the call, whatever its caller changes after', async () => {
@@ -286,7 +285,7 @@ describe('debugLines', () => {
     debug('The values are %o.', values)
     values.reverse()
 
-    expect(events.map(({ sentence }) => sentence)).toEqual(['The values are [ 1, 2, 3 ].'])
+    assert.deepEqual(events.map(({ sentence }) => sentence), ['The values are [ 1, 2, 3 ].'])
   })
 
   // The values the letters below are given that are more than a word or a number.
@@ -303,7 +302,7 @@ describe('debugLines', () => {
   }
 
   // Each row is its title, the sentence, and the line's arguments.
-  for (const [title, sentence, ...line] of [
+  const lines: [string, string, unknown, ...unknown[]][] = [
     ['a line with no letter', 'A line.', 'A line.'],
     [
       '%s',
@@ -399,9 +398,11 @@ describe('debugLines', () => {
       'and more',
     ],
     ['a number given first', '42', 42],
-  ] as [string, string, unknown, ...unknown[]][]) {
+  ]
+
+  for (const [title, sentence, ...line] of lines) {
     it(`writes ${title}`, async () => {
-      expect(await sentenceOf(...line)).toBe(sentence)
+      assert.equal(await sentenceOf(...line), sentence)
     })
   }
 
@@ -409,13 +410,13 @@ describe('debugLines', () => {
     setVariable('DEBUG_COLORS', '1')
     setVariable('DEBUG_DEPTH', '0')
 
-    expect(await sentenceOf('It holds %o, %O and', {
+    assert.equal(await sentenceOf('It holds %o, %O and', {
       a: { b: 1 },
     }, {
       c: { d: 2 },
     }, {
       e: { f: 3 },
-    })).toBe('It holds { a: [Object] }, { c: [Object] } and { e: [Object] }')
+    }), 'It holds { a: [Object] }, { c: [Object] } and { e: [Object] }')
   })
 })
 
@@ -434,19 +435,19 @@ describe('attachDebugPrinters', () => {
     const times = [...STEPS, TIER_STEP].map((_step, index, steps) =>
       new Date(START + steps.slice(0, index + 1).reduce((sum, step) => sum + step, 0)).toISOString())
 
-    expect(on.stderr).toBe([
+    assert.equal(on.stderr, [
       ...STEPS.map((step, index) => `${times[index]} HAP-NodeJS:Accessory ${lineAt(step)}\n`),
       `${times.at(-1)} HAP-NodeJS:Camera:Tier ${SENTENCE}\n`,
     ].join(''))
-    expect(JSON.parse(on.stdout)).toEqual({
+    assert.deepEqual(JSON.parse(on.stdout), {
       multiTier: false,
       plain: true,
       registry: ['HAP-NodeJS:Accessory', 'HAP-NodeJS:Camera:Tier'],
       secondCopy: true,
       tier: true,
     })
-    expect(hidden.stderr).toBe(STEPS.map(step => `HAP-NodeJS:Accessory ${lineAt(step)}\n`).join(''))
-    expect(off).toEqual({
+    assert.equal(hidden.stderr, STEPS.map(step => `HAP-NodeJS:Accessory ${lineAt(step)}\n`).join(''))
+    assert.deepEqual(off, {
       stderr: '',
       stdout: JSON.stringify({
         multiTier: false,
@@ -470,12 +471,12 @@ describe('attachDebugPrinters', () => {
       {},
       TERMINAL,
     ],
-  ] as [string, Record<string, string>, string[]][]) {
+  ] satisfies [string, Record<string, string>, string[]][]) {
     it('prints a name in its color with the time since that name\'s last line, in milliseconds below one second and in the longest unit it reaches above, '
       + `${where}`, { timeout: 60000 }, async () => {
       const { stderr } = await run({ DEBUG: 'HAP-NodeJS:Accessory,HAP-NodeJS:Camera:Tier', ...variables }, nodeArguments)
 
-      expect(stderr).toBe([
+      assert.equal(stderr, [
         ...[
           '0ms',
           '999ms',

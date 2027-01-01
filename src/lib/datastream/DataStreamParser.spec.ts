@@ -1,7 +1,6 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { DataStreamParser, DataStreamReader, DataStreamWriter, Float64, Int64 } from './DataStreamParser.js'
 
@@ -9,18 +8,18 @@ describe('DataStreamParser', () => {
   describe('writeNumber Int32 range check', () => {
     it('should encode numbers in Int32 range as Int32, not Int64', () => {
       const writer = new DataStreamWriter()
-      // 100000 is within Int32 range but was previously encoded as Int64
+      // 100000 fits in Int32 and not in Int16, so Int32 is the smallest encoding that holds it
       writer.writeNumber(100000)
       const data = writer.getData()
       const reader = new DataStreamReader(data)
 
       // Tag byte (1) + 4 bytes for Int32 = 5 bytes total
       // If incorrectly encoded as Int64, it would be 1 + 8 = 9 bytes
-      expect(data.length).toBe(5)
+      assert.equal(data.length, 5)
 
       // Verify it decodes back correctly
       const decoded = DataStreamParser.decode(reader)
-      expect(decoded).toBe(100000)
+      assert.equal(decoded, 100000)
     })
 
     it('should encode max Int32 value as Int32', () => {
@@ -29,10 +28,10 @@ describe('DataStreamParser', () => {
       const data = writer.getData()
 
       // 1 tag byte + 4 data bytes = 5
-      expect(data.length).toBe(5)
+      assert.equal(data.length, 5)
 
       const reader = new DataStreamReader(data)
-      expect(DataStreamParser.decode(reader)).toBe(2147483647)
+      assert.equal(DataStreamParser.decode(reader), 2147483647)
     })
 
     it('should encode min Int32 value as Int32', () => {
@@ -41,10 +40,10 @@ describe('DataStreamParser', () => {
       const data = writer.getData()
 
       // 1 tag byte + 4 data bytes = 5
-      expect(data.length).toBe(5)
+      assert.equal(data.length, 5)
 
       const reader = new DataStreamReader(data)
-      expect(DataStreamParser.decode(reader)).toBe(-2147483648)
+      assert.equal(DataStreamParser.decode(reader), -2147483648)
     })
 
     for (const value of [0, 1, 38, 39]) {
@@ -53,8 +52,8 @@ describe('DataStreamParser', () => {
         writer.writeNumber(value)
         const data = writer.getData()
 
-        expect(data).toEqual(Buffer.from([0x08 + value]))
-        expect(DataStreamParser.decode(new DataStreamReader(data))).toBe(value)
+        assert.deepEqual(data, Buffer.from([0x08 + value]))
+        assert.equal(DataStreamParser.decode(new DataStreamReader(data)), value)
       })
     }
 
@@ -71,8 +70,8 @@ describe('DataStreamParser', () => {
         writer.writeNumber(value)
         const data = writer.getData()
 
-        expect(data.length).toBe(9) // 1 tag byte + 8 data bytes
-        expect(DataStreamParser.decode(new DataStreamReader(data))).toBe(value)
+        assert.equal(data.length, 9) // 1 tag byte + 8 data bytes
+        assert.equal(DataStreamParser.decode(new DataStreamReader(data)), value)
       })
     }
 
@@ -80,7 +79,7 @@ describe('DataStreamParser', () => {
       const writer = new DataStreamWriter()
       writer.writeInt64LE(new Int64(-5))
 
-      expect(DataStreamParser.decode(new DataStreamReader(writer.getData()))).toBe(-5)
+      assert.equal(DataStreamParser.decode(new DataStreamReader(writer.getData())), -5)
     })
 
     it('should encode numbers beyond Int32 range as Int64', () => {
@@ -89,10 +88,10 @@ describe('DataStreamParser', () => {
       const data = writer.getData()
 
       // 1 tag byte + 8 data bytes = 9
-      expect(data.length).toBe(9)
+      assert.equal(data.length, 9)
 
       const reader = new DataStreamReader(data)
-      expect(DataStreamParser.decode(reader)).toBe(2147483648)
+      assert.equal(DataStreamParser.decode(reader), 2147483648)
     })
   })
 
@@ -107,10 +106,10 @@ describe('DataStreamParser', () => {
       const first = DataStreamParser.decode(reader)
       const second = DataStreamParser.decode(reader)
 
-      expect(first).toBeCloseTo(3.14)
-      expect(second).toBeCloseTo(2.71)
+      assert.ok(typeof first === 'number' && Math.abs(first - 3.14) < 0.005)
+      assert.ok(typeof second === 'number' && Math.abs(second - 2.71) < 0.005)
       // If the reader index wasn't advancing, both would be 3.14
-      expect(second).not.toBeCloseTo(3.14)
+      assert.ok(Math.abs(second - 3.14) >= 0.005)
     })
   })
 
@@ -124,7 +123,7 @@ describe('DataStreamParser', () => {
 
       const reader = new DataStreamReader(data)
       const decoded = DataStreamParser.decode(reader)
-      expect(decoded).toBe(testString)
+      assert.equal(decoded, testString)
     })
 
     it('should round-trip short strings with multi-byte characters', () => {
@@ -136,7 +135,7 @@ describe('DataStreamParser', () => {
 
       const reader = new DataStreamReader(data)
       const decoded = DataStreamParser.decode(reader)
-      expect(decoded).toBe(testString)
+      assert.equal(decoded, testString)
     })
   })
 
@@ -148,7 +147,7 @@ describe('DataStreamParser', () => {
         DataStreamParser.encode({ packet: data }, writer)
 
         const decoded = DataStreamParser.decode(new DataStreamReader(writer.getData()))
-        expect(decoded).toEqual({ packet: data })
+        assert.deepEqual(decoded, { packet: data })
       })
     }
   })
@@ -190,11 +189,11 @@ describe('DataStreamParser', () => {
       it(`should store the key __proto__ of a dictionary ${how} instead of replacing the prototype`, () => {
         const decoded = DataStreamParser.decode(new DataStreamReader(data)) as Record<string, unknown>
 
-        expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype)
-        expect(decoded.request).toBeUndefined()
-        expect(Object.keys(decoded)).toEqual(['__proto__', 'x'])
-        expect(Object.getOwnPropertyDescriptor(decoded, '__proto__')?.value).toEqual({ request: 'hello' })
-        expect(decoded.x).toBe(1)
+        assert.equal(Object.getPrototypeOf(decoded), Object.prototype)
+        assert.equal(decoded.request, undefined)
+        assert.deepEqual(Object.keys(decoded), ['__proto__', 'x'])
+        assert.deepEqual(Object.getOwnPropertyDescriptor(decoded, '__proto__')?.value, { request: 'hello' })
+        assert.equal(decoded.x, 1)
       })
     }
 
@@ -206,7 +205,7 @@ describe('DataStreamParser', () => {
       const writer = new DataStreamWriter()
       DataStreamParser.encode(DataStreamParser.decode(new DataStreamReader(data)), writer)
 
-      expect(writer.getData()).toEqual(data)
+      assert.deepEqual(writer.getData(), data)
     })
 
     it('should name a key which is not a string by its string form', () => {
@@ -217,7 +216,7 @@ describe('DataStreamParser', () => {
         string('yes'),
       ])
 
-      expect(DataStreamParser.decode(new DataStreamReader(data))).toEqual({ 5: 'five', true: 'yes' })
+      assert.deepEqual(DataStreamParser.decode(new DataStreamReader(data)), { 5: 'five', true: 'yes' })
     })
   })
 
@@ -245,7 +244,7 @@ describe('DataStreamParser', () => {
       ],
     ]) {
       it(`should refuse a terminator ${where}`, () => {
-        expect(() => DataStreamParser.decode(new DataStreamReader(Buffer.from(bytes)))).toThrow('unexpected terminator tag')
+        assert.throws(() => DataStreamParser.decode(new DataStreamReader(Buffer.from(bytes))), (error: Error) => error.message.includes('unexpected terminator tag'))
       })
     }
 
@@ -261,7 +260,7 @@ describe('DataStreamParser', () => {
         0x03,
       ])
 
-      expect(DataStreamParser.decode(new DataStreamReader(data))).toEqual([
+      assert.deepEqual(DataStreamParser.decode(new DataStreamReader(data)), [
         1,
         { x: 2 },
       ])
@@ -295,7 +294,7 @@ describe('DataStreamParser', () => {
       ],
     ] as const) {
       it(`should refuse a message made of deeply nested ${what} with a clear error`, () => {
-        expect(() => DataStreamParser.decode(new DataStreamReader(data))).toThrow('nested more than 32 levels deep')
+        assert.throws(() => DataStreamParser.decode(new DataStreamReader(data)), (error: Error) => error.message.includes('nested more than 32 levels deep'))
       })
     }
 
@@ -306,8 +305,8 @@ describe('DataStreamParser', () => {
           expected = [expected]
         }
 
-        expect(DataStreamParser.decode(new DataStreamReader(nested(32, tag)))).toEqual(expected)
-        expect(() => DataStreamParser.decode(new DataStreamReader(nested(33, tag)))).toThrow('nested more than 32 levels deep')
+        assert.deepEqual(DataStreamParser.decode(new DataStreamReader(nested(32, tag))), expected)
+        assert.throws(() => DataStreamParser.decode(new DataStreamReader(nested(33, tag))), (error: Error) => error.message.includes('nested more than 32 levels deep'))
       })
     }
   })
@@ -325,8 +324,8 @@ describe('DataStreamParser', () => {
         type: 'ipcamera.recording',
         target: 'ipcamera.recording',
       }
-      expect(roundTrip(message)).toEqual(message)
-      expect(roundTrip({ a: true, b: 'same-string', c: 'same-string' })).toEqual({ a: true, b: 'same-string', c: 'same-string' })
+      assert.deepEqual(roundTrip(message), message)
+      assert.deepEqual(roundTrip({ a: true, b: 'same-string', c: 'same-string' }), { a: true, b: 'same-string', c: 'same-string' })
     })
 
     it('should not count values encoded in the tag byte alone when reading a back-reference', () => {
@@ -340,7 +339,7 @@ describe('DataStreamParser', () => {
         0x62,
         0xA1,
       ])
-      expect(DataStreamParser.decode(new DataStreamReader(data))).toEqual({ a: true, b: 'b' })
+      assert.deepEqual(DataStreamParser.decode(new DataStreamReader(data)), { a: true, b: 'b' })
     })
 
     it('should not track the empty string', () => {
@@ -358,11 +357,11 @@ describe('DataStreamParser', () => {
         0x63,
         0xA2,
       ])
-      expect(DataStreamParser.decode(new DataStreamReader(data))).toEqual({ a: '', b: 'x', c: 'x' })
+      assert.deepEqual(DataStreamParser.decode(new DataStreamReader(data)), { a: '', b: 'x', c: 'x' })
 
       const writer = new DataStreamWriter()
       DataStreamParser.encode({ a: '', b: 'x', c: 'x' }, writer)
-      expect(writer.getData()).toEqual(data)
+      assert.deepEqual(writer.getData(), data)
     })
 
     it('should only write back-references up to index 0x20 as a single tag', () => {
@@ -376,8 +375,8 @@ describe('DataStreamParser', () => {
       DataStreamParser.encode(value, writer)
       const data = writer.getData()
 
-      expect(data.filter(byte => byte >= 0xC1 && byte <= 0xCF)).toHaveLength(0)
-      expect(DataStreamParser.decode(new DataStreamReader(data))).toEqual(value)
+      assert.equal(data.filter(byte => byte >= 0xC1 && byte <= 0xCF).length, 0)
+      assert.deepEqual(DataStreamParser.decode(new DataStreamReader(data)), value)
     })
   })
 
@@ -387,8 +386,8 @@ describe('DataStreamParser', () => {
       const holed = [1]
       holed[2] = 3
 
-      expect(() => DataStreamParser.encode(holed, new DataStreamWriter())).toThrow('HDSEncoder: cannot encode undefined')
-      expect(() => DataStreamParser.encode([1, undefined, 3], new DataStreamWriter())).toThrow('HDSEncoder: cannot encode undefined')
+      assert.throws(() => DataStreamParser.encode(holed, new DataStreamWriter()), (error: Error) => error.message.includes('HDSEncoder: cannot encode undefined'))
+      assert.throws(() => DataStreamParser.encode([1, undefined, 3], new DataStreamWriter()), { message: 'HDSEncoder: cannot encode undefined' })
     })
   })
 })

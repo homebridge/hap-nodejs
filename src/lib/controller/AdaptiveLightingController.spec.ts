@@ -1,10 +1,11 @@
 import type { BrightnessAdjustmentMultiplierRange } from './AdaptiveLightingController.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { titleValue } from '../../test-utils/runner/titleValue.js'
@@ -20,6 +21,11 @@ import { AdaptiveLightingController, AdaptiveLightingControllerEvents, AdaptiveL
 
 const EPOCH_MILLIS_2001_01_01 = Date.UTC(2001, 0, 1)
 const HOUR = 3600000
+
+// The private method through which a controller runs its updates, which a row counts.
+interface UpdateScheduling {
+  scheduleNextUpdate: (dryRun?: boolean) => void
+}
 
 interface CurveEntry {
   temperature: number
@@ -163,13 +169,13 @@ describe('AdaptiveLightingController', () => {
 
     await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, start, curve(10)))
     fakeTime.setWall(start + 8.5 * HOUR)
-    expect(controller.getCurrentAdaptiveLightingTransitionPoint()).toBeDefined()
+    assert.notEqual(controller.getCurrentAdaptiveLightingTransitionPoint(), undefined)
 
     // the home hub renews the schedule with a curve which starts now
     await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5, 300)))
 
-    expect(controller.isAdaptiveLightingActive()).toBeTruthy()
-    expect(controller.getCurrentAdaptiveLightingTransitionPoint()?.lowerBound.temperature).toBe(300)
+    assert.ok(controller.isAdaptiveLightingActive())
+    assert.equal(controller.getCurrentAdaptiveLightingTransitionPoint()?.lowerBound.temperature, 300)
     controller.disableAdaptiveLighting()
   })
 
@@ -178,29 +184,55 @@ describe('AdaptiveLightingController', () => {
     await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
 
     // @ts-expect-error: private access
-    expect(controller.updateTimeout.hasRef()).toBe(false)
+    assert.equal(controller.updateTimeout.hasRef(), false)
     fakeTime.advance(60000)
     // @ts-expect-error: private access
-    expect(controller.updateTimeout.hasRef()).toBe(false)
+    assert.equal(controller.updateTimeout.hasRef(), false)
     controller.disableAdaptiveLighting()
+  })
+
+  it('should write the light once and leave one timer for the next update at each of a transition write, an update and a renewal', async () => {
+    const { lightbulb, controller } = createController()
+    const writes = mock.fn()
+
+    lightbulb.getCharacteristic(Characteristic.ColorTemperature).onSet(writes)
+
+    await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
+    assert.equal(writes.mock.callCount(), 1)
+    assert.equal(fakeTime.pending, 1)
+
+    // The update comes when its interval ends and no sooner.
+    fakeTime.advance(59999)
+    assert.equal(writes.mock.callCount(), 1)
+    fakeTime.advance(1)
+    assert.equal(writes.mock.callCount(), 2)
+    assert.equal(fakeTime.pending, 1)
+
+    // The home hub renews the schedule with a curve that starts now.
+    await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
+    assert.equal(writes.mock.callCount(), 3)
+    assert.equal(fakeTime.pending, 1)
+
+    controller.disableAdaptiveLighting()
+    assert.equal(fakeTime.pending, 0)
   })
 
   it('should wait out an update interval longer than a timer can hold instead of updating every millisecond', async () => {
     const { lightbulb, controller } = createController()
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const warn = mock.method(console, 'warn', () => {})
     try {
       // about 49.7 days, past the 2^31 - 1 ms (24.8 days) a node.js timer holds: node fires such a timer after 1 ms
       await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5), uintLE(0xFFFFFFFF, 4)))
-      expect(controller.isAdaptiveLightingActive()).toBeTruthy()
+      assert.ok(controller.isAdaptiveLightingActive())
       // the controller is answered with the interval it sent
-      expect(controller.getAdaptiveLightingUpdateInterval()).toBe(0xFFFFFFFF)
+      assert.equal(controller.getAdaptiveLightingUpdateInterval(), 0xFFFFFFFF)
 
-      const update = vi.spyOn(controller, 'scheduleNextUpdate')
+      const update = mock.method(controller as unknown as UpdateScheduling, 'scheduleNextUpdate')
       fakeTime.advance(100)
 
-      expect(update).not.toHaveBeenCalled()
+      assert.equal(update.mock.callCount(), 0)
     } finally {
-      warn.mockRestore()
+      warn.mock.restore()
       controller.disableAdaptiveLighting()
     }
   })
@@ -209,24 +241,22 @@ describe('AdaptiveLightingController', () => {
     it(`should turn off after a manual color write with the context ${JSON.stringify(context)}`, async () => {
       const { lightbulb, controller } = createController()
       await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
-      expect(controller.isAdaptiveLightingActive()).toBeTruthy()
+      assert.ok(controller.isAdaptiveLightingActive())
 
       // what characteristic.setValue(300, context) does
-      await expect(lightbulb.getCharacteristic(Characteristic.ColorTemperature).handleSetRequest(300, undefined, context))
-        .resolves
-        .toBeUndefined()
+      assert.equal(await lightbulb.getCharacteristic(Characteristic.ColorTemperature).handleSetRequest(300, undefined, context), undefined)
 
-      expect(controller.isAdaptiveLightingActive()).toBeFalsy()
+      assert.ok(!controller.isAdaptiveLightingActive())
     })
   }
 
   it('should keep adaptive lighting on in manual mode and tell no disable at a transition write cut short, answering it as an invalid value with no '
     + 'characteristic warning and one warning of the library\'s', async () => {
     const { accessory, lightbulb, controller, transitionControl } = servedController()
-    const update = vi.fn()
-    const disable = vi.fn()
-    const warning = vi.fn()
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const update = mock.fn()
+    const disable = mock.fn()
+    const warning = mock.fn()
+    const warn = mock.method(console, 'warn', () => {})
 
     controller.on(AdaptiveLightingControllerEvents.UPDATE, update)
     controller.on(AdaptiveLightingControllerEvents.DISABLED, disable)
@@ -236,16 +266,15 @@ describe('AdaptiveLightingController', () => {
     transitionControl.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
 
     try {
-      expect(await hubWrite(accessory, transitionControl, value)).toBe(HAPStatus.SUCCESS)
-      expect(update).toHaveBeenCalledTimes(1)
-      expect(await hubWrite(accessory, transitionControl, Buffer.from(value, 'base64').subarray(0, -1).toString('base64')))
-        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect([
+      assert.equal(await hubWrite(accessory, transitionControl, value), HAPStatus.SUCCESS)
+      assert.equal(update.mock.callCount(), 1)
+      assert.equal(await hubWrite(accessory, transitionControl, Buffer.from(value, 'base64').subarray(0, -1).toString('base64')), HAPStatus.INVALID_VALUE_IN_REQUEST)
+      assert.deepEqual([
         controller.isAdaptiveLightingActive(),
-        disable.mock.calls,
-        warning.mock.calls,
-        warn.mock.calls,
-      ]).toEqual([
+        callArguments(disable),
+        callArguments(warning),
+        callArguments(warn),
+      ], [
         true,
         [],
         [],
@@ -256,7 +285,7 @@ describe('AdaptiveLightingController', () => {
         ],
       ])
     } finally {
-      warn.mockRestore()
+      warn.mock.restore()
       controller.disableAdaptiveLighting()
     }
   })
@@ -264,9 +293,9 @@ describe('AdaptiveLightingController', () => {
   it('should keep adaptive lighting on in manual mode and tell no disable at a transition write whose Characteristic IID entry is empty, answering it as '
     + 'an invalid value with no characteristic warning and one warning of the library\'s', async () => {
     const { accessory, lightbulb, controller, transitionControl } = servedController()
-    const disable = vi.fn()
-    const warning = vi.fn()
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const disable = mock.fn()
+    const warning = mock.fn()
+    const warn = mock.method(console, 'warn', () => {})
 
     controller.on(AdaptiveLightingControllerEvents.DISABLED, disable)
 
@@ -275,15 +304,17 @@ describe('AdaptiveLightingController', () => {
     transitionControl.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
 
     try {
-      expect(await hubWrite(accessory, transitionControl, value)).toBe(HAPStatus.SUCCESS)
-      expect(await hubWrite(accessory, transitionControl, withEmptyEntry(Buffer.from(value, 'base64'), [0x02, 0x01, 0x01]).toString('base64')))
-        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect([
+      assert.equal(await hubWrite(accessory, transitionControl, value), HAPStatus.SUCCESS)
+      assert.equal(
+        await hubWrite(accessory, transitionControl, withEmptyEntry(Buffer.from(value, 'base64'), [0x02, 0x01, 0x01]).toString('base64')),
+        HAPStatus.INVALID_VALUE_IN_REQUEST,
+      )
+      assert.deepEqual([
         controller.isAdaptiveLightingActive(),
-        disable.mock.calls,
-        warning.mock.calls,
-        warn.mock.calls,
-      ]).toEqual([
+        callArguments(disable),
+        callArguments(warning),
+        callArguments(warn),
+      ], [
         true,
         [],
         [],
@@ -294,7 +325,7 @@ describe('AdaptiveLightingController', () => {
         ],
       ])
     } finally {
-      warn.mockRestore()
+      warn.mock.restore()
       controller.disableAdaptiveLighting()
     }
   })
@@ -317,20 +348,22 @@ describe('AdaptiveLightingController', () => {
   ] as [string, (value: string) => string][]) {
     it(`should answer a transition write in base64 ${how} as an invalid value, with the running schedule as it stood, no update told and one warning`, async () => {
       const { accessory, lightbulb, controller, transitionControl } = servedController()
-      const update = vi.fn()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const update = mock.fn()
+      const warn = mock.method(console, 'warn', () => {})
       const start = Date.now()
 
       try {
-        expect(await hubWrite(accessory, transitionControl, buildUpdateTransition(lightbulb, start, curve(5)))).toBe(HAPStatus.SUCCESS)
+        assert.equal(await hubWrite(accessory, transitionControl, buildUpdateTransition(lightbulb, start, curve(5))), HAPStatus.SUCCESS)
         controller.on(AdaptiveLightingControllerEvents.UPDATE, update)
-        expect(await hubWrite(accessory, transitionControl, rewritten(buildUpdateTransition(lightbulb, start + HOUR, curve(5), uintLE(60000, 4)))))
-          .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        expect([
+        assert.equal(
+          await hubWrite(accessory, transitionControl, rewritten(buildUpdateTransition(lightbulb, start + HOUR, curve(5), uintLE(60000, 4)))),
+          HAPStatus.INVALID_VALUE_IN_REQUEST,
+        )
+        assert.deepEqual([
           controller.getAdaptiveLightingStartTimeOfTransition(),
-          update.mock.calls,
-          warn.mock.calls,
-        ]).toEqual([
+          callArguments(update),
+          callArguments(warn),
+        ], [
           start,
           [],
           [
@@ -340,7 +373,7 @@ describe('AdaptiveLightingController', () => {
           ],
         ])
       } finally {
-        warn.mockRestore()
+        warn.mock.restore()
         controller.disableAdaptiveLighting()
       }
     })
@@ -348,8 +381,8 @@ describe('AdaptiveLightingController', () => {
 
   it('should keep the listeners of the plugin when the controller is removed', () => {
     const { controller } = createController(AdaptiveLightingControllerMode.MANUAL)
-    const update = vi.fn()
-    const disable = vi.fn()
+    const update = mock.fn()
+    const disable = mock.fn()
     controller.on(AdaptiveLightingControllerEvents.UPDATE, update)
     controller.on(AdaptiveLightingControllerEvents.DISABLED, disable)
 
@@ -357,12 +390,12 @@ describe('AdaptiveLightingController', () => {
     controller.handleFactoryReset()
     controller.handleControllerRemoved()
 
-    expect(controller.listenerCount(AdaptiveLightingControllerEvents.UPDATE)).toBe(1)
-    expect(controller.listenerCount(AdaptiveLightingControllerEvents.DISABLED)).toBe(1)
+    assert.equal(controller.listenerCount(AdaptiveLightingControllerEvents.UPDATE), 1)
+    assert.equal(controller.listenerCount(AdaptiveLightingControllerEvents.DISABLED), 1)
   })
 
   it('should tell a throwing disable listener with the transition associated and still turn adaptive lighting off at its accessory\'s removal', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const error = mock.method(console, 'error', () => {})
     const accessory = new Accessory('Light', uuid.generate('adaptive lighting removal'))
     const lightbulb = accessory.addService(Service.Lightbulb, 'Light')
 
@@ -385,12 +418,12 @@ describe('AdaptiveLightingController', () => {
       throw new Error('The plugin failed to take the disable.')
     })
 
-    expect(controller.isAdaptiveLightingActive()).toBe(true)
-    expect(() => accessory.removeController(controller)).not.toThrow()
-    expect(heard).toEqual([true])
-    expect(controller.isAdaptiveLightingActive()).toBe(false)
-    expect(lightbulb.testCharacteristic(Characteristic.CharacteristicValueTransitionControl)).toBe(false)
-    expect(error).toHaveBeenCalledOnce()
+    assert.equal(controller.isAdaptiveLightingActive(), true)
+    assert.doesNotThrow(() => accessory.removeController(controller))
+    assert.deepEqual(heard, [true])
+    assert.equal(controller.isAdaptiveLightingActive(), false)
+    assert.equal(lightbulb.testCharacteristic(Characteristic.CharacteristicValueTransitionControl), false)
+    assert.equal(error.mock.callCount(), 1)
   })
 
   it('should take off the change listeners it put on the lightbulb in automatic mode when adaptive lighting is disabled', async () => {
@@ -414,10 +447,10 @@ describe('AdaptiveLightingController', () => {
 
     controller.disableAdaptiveLighting()
 
-    expect([
+    assert.deepEqual([
       running.map((count, index) => count > start[index]),
       counts(),
-    ]).toEqual([
+    ], [
       [true, true, true, true],
       start,
     ])
@@ -426,19 +459,20 @@ describe('AdaptiveLightingController', () => {
   for (const mode of [AdaptiveLightingControllerMode.AUTOMATIC, AdaptiveLightingControllerMode.MANUAL]) {
     it(`should refuse a curve of a single entry and keep the running transition in mode ${mode}`, async () => {
       const { lightbulb, controller } = createController(mode)
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const warn = mock.method(console, 'warn', () => {})
       try {
         await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(3)))
         const running = controller.getAdaptiveLightingTransitionCurve()
 
-        await expect(writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(1))))
-          .rejects
-          .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        expect(controller.isAdaptiveLightingActive()).toBe(true)
-        expect(controller.getAdaptiveLightingTransitionCurve()).toBe(running)
-        expect(warn).not.toHaveBeenCalled()
+        await assert.rejects(
+          writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(1))),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+        )
+        assert.equal(controller.isAdaptiveLightingActive(), true)
+        assert.equal(controller.getAdaptiveLightingTransitionCurve(), running)
+        assert.equal(warn.mock.callCount(), 0)
       } finally {
-        warn.mockRestore()
+        warn.mock.restore()
         controller.disableAdaptiveLighting()
       }
     })
@@ -476,18 +510,18 @@ describe('AdaptiveLightingController', () => {
     ]) {
       it(`should read ${titleValue(name)} by its real length`, async () => {
         const { lightbulb, controller } = createController()
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+        const warn = mock.method(console, 'warn', () => {})
         try {
           await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5), updateInterval, notify))
 
-          expect(warn).not.toHaveBeenCalled()
-          expect(controller.isAdaptiveLightingActive()).toBeTruthy()
-          expect([
+          assert.equal(warn.mock.callCount(), 0)
+          assert.ok(controller.isAdaptiveLightingActive())
+          assert.deepEqual([
             controller.getAdaptiveLightingUpdateInterval(),
             controller.getAdaptiveLightingNotifyIntervalThreshold(),
-          ]).toEqual(expected)
+          ], expected)
         } finally {
-          warn.mockRestore()
+          warn.mock.restore()
           controller.disableAdaptiveLighting()
         }
       })
@@ -503,17 +537,18 @@ describe('AdaptiveLightingController', () => {
       await writeTransitionControl(lightbulb,
         buildUpdateTransition(lightbulb, Date.now(), entries, variableUIntLE(120000), variableUIntLE(600000), { variableUIntLE }))
 
+      const points = controller.getAdaptiveLightingTransitionCurve()
+
       // A curve holds each point's duration on the point before it.
-      expect(controller.getAdaptiveLightingTransitionCurve()).toMatchObject([
-        { transitionTime: 0, duration: 1800000 },
-        { transitionTime: HOUR },
-      ])
-      expect([
+      assert.equal(points.length, 2)
+      assert.partialDeepStrictEqual(points[0], { transitionTime: 0, duration: 1800000 })
+      assert.equal(points[1].transitionTime, HOUR)
+      assert.deepEqual([
         controller.getAdaptiveLightingUpdateInterval(),
         controller.getAdaptiveLightingNotifyIntervalThreshold(),
         controller.serialize()?.activeTransition.iid,
         controller.serialize()?.activeTransition.brightnessCharacteristicIID,
-      ]).toEqual([
+      ], [
         120000,
         600000,
         lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid,
@@ -522,7 +557,7 @@ describe('AdaptiveLightingController', () => {
 
       const read = tlv.encode(0x01, tlv.encode(0x01, variableUIntLE(lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!)))
 
-      await expect(writeTransitionControl(lightbulb, read.toString('base64'))).resolves.toEqual(expect.stringMatching(/./))
+      assert.match(await writeTransitionControl(lightbulb, read.toString('base64')) as string, /./)
       controller.disableAdaptiveLighting()
     })
   })
@@ -572,12 +607,12 @@ describe('AdaptiveLightingController', () => {
         fakeTime.setWall(start)
         await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, start, curve(5), undefined, undefined, writers))
 
-        expect(controller.getAdaptiveLightingBrightnessMultiplierRange()).toEqual(multiplierRange)
-        expect(controller.getAdaptiveLightingStartTimeOfTransition()).toBe(start)
+        assert.deepEqual(controller.getAdaptiveLightingBrightnessMultiplierRange(), multiplierRange)
+        assert.equal(controller.getAdaptiveLightingStartTimeOfTransition(), start)
 
         const read = tlv.encode(0x01, tlv.encode(0x01, tlv.writeVariableUIntLE(lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!)))
 
-        await expect(writeTransitionControl(lightbulb, read.toString('base64'))).resolves.toEqual(expect.stringMatching(/./))
+        assert.match(await writeTransitionControl(lightbulb, read.toString('base64')) as string, /./)
         controller.disableAdaptiveLighting()
       })
     }
@@ -592,11 +627,9 @@ describe('AdaptiveLightingController', () => {
       fakeTime.setWall(start - 10 * 60000)
       await fakeTime.advanceAsync(61000) // the next scheduled update
 
-      expect(controller.isAdaptiveLightingActive()).toBeTruthy()
-      expect(controller.getCurrentAdaptiveLightingTransitionPoint()?.lowerBound.temperature).toBe(200)
-      await expect(lightbulb.getCharacteristic(Characteristic.CharacteristicValueTransitionControl).handleGetRequest())
-        .resolves
-        .toEqual(expect.any(String))
+      assert.ok(controller.isAdaptiveLightingActive())
+      assert.equal(controller.getCurrentAdaptiveLightingTransitionPoint()?.lowerBound.temperature, 200)
+      assert.equal(typeof await lightbulb.getCharacteristic(Characteristic.CharacteristicValueTransitionControl).handleGetRequest(), 'string')
       controller.disableAdaptiveLighting()
     })
 
@@ -607,7 +640,7 @@ describe('AdaptiveLightingController', () => {
 
       await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), entries))
 
-      expect(controller.isAdaptiveLightingActive()).toBeTruthy()
+      assert.ok(controller.isAdaptiveLightingActive())
       controller.disableAdaptiveLighting()
     })
   })
@@ -615,41 +648,41 @@ describe('AdaptiveLightingController', () => {
   describe('control point errors', () => {
     it('should reject a read for another characteristic without disabling adaptive lighting', async () => {
       const { lightbulb, controller } = createController()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const warn = mock.method(console, 'warn', () => {})
       try {
         await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
 
         const brightnessIID = lightbulb.getCharacteristic(Characteristic.Brightness).iid!
         const read = tlv.encode(0x01, tlv.encode(0x01, tlv.writeVariableUIntLE(brightnessIID))).toString('base64')
 
-        await expect(writeTransitionControl(lightbulb, read)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        expect(controller.isAdaptiveLightingActive()).toBeTruthy()
+        await assert.rejects(writeTransitionControl(lightbulb, read), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
+        assert.ok(controller.isAdaptiveLightingActive())
       } finally {
-        warn.mockRestore()
+        warn.mock.restore()
         controller.disableAdaptiveLighting()
       }
     })
 
     it('should name the light in the warning and keep the raw value out of it', async () => {
       const { lightbulb, controller } = createController()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const warn = mock.method(console, 'warn', () => {})
       try {
         // A throw of the library's own in the write's apply step, past a value it read whole.
         const value = buildUpdateTransition(lightbulb, Date.now(), curve(5))
 
-        vi.spyOn(controller as unknown as { handleActiveTransitionUpdated: () => void }, 'handleActiveTransitionUpdated').mockImplementation(() => {
+        mock.method(controller as unknown as { handleActiveTransitionUpdated: () => void }, 'handleActiveTransitionUpdated', () => {
           throw new Error('The transition could not be applied.')
         })
-        await expect(writeTransitionControl(lightbulb, value)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await assert.rejects(writeTransitionControl(lightbulb, value), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
 
-        const messages = warn.mock.calls.map(call => String(call[0]))
-        expect(messages.length).toBeGreaterThan(0)
+        const messages = callArguments(warn).map(call => String(call[0]))
+        assert.ok(messages.length > 0)
         for (const message of messages) {
-          expect(message.startsWith('[Light]')).toBeTruthy()
-          expect(message).not.toContain(value)
+          assert.ok(message.startsWith('[Light]'))
+          assert.ok(!message.includes(value))
         }
       } finally {
-        warn.mockRestore()
+        warn.mock.restore()
       }
     })
   })
@@ -675,9 +708,9 @@ describe('AdaptiveLightingController', () => {
 
       await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), entries))
 
-      expect(controller.isAdaptiveLightingActive()).toBeTruthy()
+      assert.ok(controller.isAdaptiveLightingActive())
       // 300 mired at the upper bound, adjusted by -0.5 * 50% brightness
-      expect(lightbulb.getCharacteristic(Characteristic.ColorTemperature).value).toBe(275)
+      assert.equal(lightbulb.getCharacteristic(Characteristic.ColorTemperature).value, 275)
       controller.disableAdaptiveLighting()
     })
 
@@ -686,31 +719,31 @@ describe('AdaptiveLightingController', () => {
       await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
 
       lightbulb.getCharacteristic(Characteristic.Brightness).value = Number.NaN
-      expect(() => fakeTime.advance(60000)).not.toThrow()
-      expect(controller.isAdaptiveLightingActive()).toBeTruthy()
+      assert.doesNotThrow(() => fakeTime.advance(60000))
+      assert.ok(controller.isAdaptiveLightingActive())
       // @ts-expect-error: private access
-      expect(controller.updateTimeout.hasRef()).toBe(false)
+      assert.equal(controller.updateTimeout.hasRef(), false)
 
       // the update loop keeps running once the brightness is a number again
       lightbulb.getCharacteristic(Characteristic.Brightness).value = 100
       fakeTime.advance(60000)
-      expect(lightbulb.getCharacteristic(Characteristic.ColorTemperature).value).toBe(150)
+      assert.equal(lightbulb.getCharacteristic(Characteristic.ColorTemperature).value, 150)
       controller.disableAdaptiveLighting()
     })
 
     it('should not schedule updates more often than once per second', async () => {
       const { lightbulb, controller } = createController()
-      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+      const setTimeoutSpy = mock.method(globalThis, 'setTimeout')
       try {
         await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5), 0))
 
-        const delays = setTimeoutSpy.mock.calls.map(call => call[1])
-        expect(delays.length).toBeGreaterThan(0)
+        const delays = callArguments(setTimeoutSpy).map(call => call[1])
+        assert.ok(delays.length > 0)
         for (const delay of delays) {
-          expect(delay).toBeGreaterThanOrEqual(1000)
+          assert.ok(delay! >= 1000)
         }
       } finally {
-        setTimeoutSpy.mockRestore()
+        setTimeoutSpy.mock.restore()
         controller.disableAdaptiveLighting()
       }
     })
@@ -737,10 +770,10 @@ describe('AdaptiveLightingController', () => {
       fakeTime.setWall(start + HOUR)
 
       try {
-        expect(() => fakeTime.advance(60000)).not.toThrow()
-        expect(warnings).toEqual([WARNING])
+        assert.doesNotThrow(() => fakeTime.advance(60000))
+        assert.deepEqual(warnings, [WARNING])
         // @ts-expect-error: private access
-        expect(controller.updateTimeout).toBeDefined()
+        assert.notEqual(controller.updateTimeout, undefined)
       } finally {
         controller.disableAdaptiveLighting()
       }
@@ -763,16 +796,16 @@ describe('AdaptiveLightingController', () => {
       })
       accessory.on(AccessoryEventTypes.CHARACTERISTIC_WARNING, ({ message }) => warnings.push(message))
 
-      expect(() => accessory.configureController(controller)).not.toThrow()
+      assert.doesNotThrow(() => accessory.configureController(controller))
 
       const transitionControl = lightbulb.getCharacteristic(Characteristic.CharacteristicValueTransitionControl)
 
-      expect(warnings).toEqual([WARNING])
+      assert.deepEqual(warnings, [WARNING])
       // @ts-expect-error: private access
-      expect(Object.values(accessory.controllers).map(context => context.controller)).toEqual([controller])
+      assert.deepEqual(Object.values(accessory.controllers).map(context => context.controller), [controller])
       // @ts-expect-error: private access
-      expect(transitionControl.getHandler).toBeDefined()
-      await expect(transitionControl.handleGetRequest()).resolves.toBe('')
+      assert.notEqual(transitionControl.getHandler, undefined)
+      assert.equal(await transitionControl.handleGetRequest(), '')
     })
   })
 })

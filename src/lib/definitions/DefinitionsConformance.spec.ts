@@ -1,9 +1,8 @@
 import type { WithUUID } from '../../types.js'
 import type { CharacteristicProps } from '../Characteristic.js'
 
-import { describe, it } from 'node:test'
-
-import { expect, vi } from 'vitest'
+import assert from 'node:assert/strict'
+import { describe, it, mock } from 'node:test'
 
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { Access, Characteristic, CharacteristicEventTypes, Formats, Perms } from '../Characteristic.js'
@@ -464,16 +463,16 @@ describe('definitionsConformance', () => {
       it(`${row.displayName}`, () => {
         const characteristic = new row.type()
 
-        expect(row.type.UUID).toBe(row.UUID)
-        expect(characteristic.displayName).toBe(row.displayName)
-        expect(characteristic.props.format).toBe(row.format)
-        expect(new Set(characteristic.props.perms)).toEqual(new Set(row.perms))
-        expect(characteristic.props.adminOnlyAccess).toEqual(row.adminOnlyAccess)
-        expect(characteristic.props.transient).toBe(row.transient)
-        expect(characteristic.props.sensitive).toBe(row.sensitive)
-        expect(characteristic.props.minValue).toBe(row.minValue)
-        expect(characteristic.props.maxValue).toBe(row.maxValue)
-        expect(characteristic.props.minStep).toBe(row.minStep)
+        assert.equal(row.type.UUID, row.UUID)
+        assert.equal(characteristic.displayName, row.displayName)
+        assert.equal(characteristic.props.format, row.format)
+        assert.deepEqual(new Set(characteristic.props.perms), new Set(row.perms))
+        assert.deepEqual(characteristic.props.adminOnlyAccess, row.adminOnlyAccess)
+        assert.equal(characteristic.props.transient, row.transient)
+        assert.equal(characteristic.props.sensitive, row.sensitive)
+        assert.equal(characteristic.props.minValue, row.minValue)
+        assert.equal(characteristic.props.maxValue, row.maxValue)
+        assert.equal(characteristic.props.minStep, row.minStep)
       })
     }
   })
@@ -489,7 +488,7 @@ describe('definitionsConformance', () => {
 
     it('marks exactly the write response characteristics answered for the writer alone, Setup Endpoints, Buffer Activity Command, Camera Key, Camera Client '
       + 'Certificate and Camera Recording Publishing Point transient', () => {
-      expect(named(props => props.transient)).toEqual([
+      assert.deepEqual(named(props => props.transient), [
         'AccessCodeControlPoint',
         'BufferActivityCommand',
         'BufferEventCommand',
@@ -516,7 +515,7 @@ describe('definitionsConformance', () => {
     })
 
     it('marks exactly the types Apple\'s metadata marks admin-only, Button Event and Target Control List admin-only', () => {
-      expect(named(props => props.adminOnlyAccess !== undefined)).toEqual([
+      assert.deepEqual(named(props => props.adminOnlyAccess !== undefined), [
         'BufferActivityCommand',
         'BufferEventCommand',
         'BufferUploadCommand',
@@ -542,7 +541,7 @@ describe('definitionsConformance', () => {
     })
 
     it('marks exactly the characteristics whose values carry keys or credentials sensitive', () => {
-      expect(named(props => props.sensitive)).toEqual([
+      assert.deepEqual(named(props => props.sensitive), [
         'AccessCodeControlPoint',
         'CameraClientCertificate',
         'CameraKey',
@@ -559,7 +558,7 @@ describe('definitionsConformance', () => {
     // Characteristic Value Transition Control and Target Control List answer a read with the accessory's own state, and the rest have no published definition
     // of what a read answers, which is why each of them keeps its value for a read.
     it('leaves the transient flag off exactly the write response characteristics whose reads answer state or have no published definition', () => {
-      expect(named(props => props.perms.includes(Perms.WRITE_RESPONSE) && !props.transient)).toEqual([
+      assert.deepEqual(named(props => props.perms.includes(Perms.WRITE_RESPONSE) && !props.transient), [
         'AVCStreamNegotiation',
         'AVCStreamingControl',
         'AVCViewerRegistration',
@@ -599,21 +598,21 @@ describe('definitionsConformance', () => {
       it(`keeps a write to ${type.name} and its answer for the writer alone`, async () => {
         const characteristic = new type()
         const writer = buildEmitterConnection()
-        const change = vi.fn()
+        const change = mock.fn()
         characteristic.on(CharacteristicEventTypes.CHANGE, change)
 
-        await expect(characteristic.handleSetRequest('AQEC', writer)).resolves.toBeUndefined()
-        expect(characteristic.value).toBe('')
+        assert.equal(await characteristic.handleSetRequest('AQEC', writer), undefined)
+        assert.equal(characteristic.value, '')
 
         characteristic.onSet(() => 'AQEB')
 
-        await expect(characteristic.handleSetRequest('AQEC', writer)).resolves.toBe('AQEB')
-        expect(characteristic.value).toBe('')
-        expect(Characteristic.serialize(characteristic).value).toBeNull()
-        expect(change).not.toHaveBeenCalled()
-        expect(characteristic.props.perms.includes(Perms.PAIRED_READ)
+        assert.equal(await characteristic.handleSetRequest('AQEC', writer), 'AQEB')
+        assert.equal(characteristic.value, '')
+        assert.equal(Characteristic.serialize(characteristic).value, null)
+        assert.equal(change.mock.callCount(), 0)
+        assert.deepEqual(characteristic.props.perms.includes(Perms.PAIRED_READ)
           ? [await characteristic.handleGetRequest(writer), await characteristic.handleGetRequest(buildEmitterConnection())]
-          : []).toEqual(reads)
+          : [], reads)
       })
     }
   })
@@ -623,31 +622,32 @@ describe('definitionsConformance', () => {
       it(`${row.name}`, () => {
         const service = new row.type()
 
-        expect(row.type.UUID).toBe(row.UUID)
-        expect(new Set(service.characteristics.map(characteristic => characteristic.UUID)))
-          .toEqual(new Set(row.required.map(title => CHARACTERISTIC_UUIDS[title])))
-        expect(new Set(service.optionalCharacteristics.map(characteristic => characteristic.UUID)))
-          .toEqual(new Set(row.optional.map(title => CHARACTERISTIC_UUIDS[title])))
+        assert.equal(row.type.UUID, row.UUID)
+        assert.deepEqual(new Set(service.characteristics.map(characteristic => characteristic.UUID)), new Set(row.required.map(title => CHARACTERISTIC_UUIDS[title])))
+        assert.deepEqual(
+          new Set(service.optionalCharacteristics.map(characteristic => characteristic.UUID)),
+          new Set(row.optional.map(title => CHARACTERISTIC_UUIDS[title])),
+        )
       })
     }
   })
 
   describe('class namespaces', () => {
     it('gives the Camera Capabilities service and characteristic their own class names', () => {
-      expect(Service.CameraCapabilities.UUID).toBe('00008010-0000-1000-8000-0026BB765291')
-      expect(Characteristic.CameraCapabilitiesData.UUID).toBe('00008011-0000-1000-8000-0026BB765291')
-      expect(new Characteristic.CameraCapabilitiesData().displayName).toBe('Camera Capabilities')
+      assert.equal(Service.CameraCapabilities.UUID, '00008010-0000-1000-8000-0026BB765291')
+      assert.equal(Characteristic.CameraCapabilitiesData.UUID, '00008011-0000-1000-8000-0026BB765291')
+      assert.equal(new Characteristic.CameraCapabilitiesData().displayName, 'Camera Capabilities')
     })
 
     it('defines no characteristic UUID twice', () => {
       const characteristics = definitionsOf(Characteristic, Characteristic)
 
-      expect(characteristics.get('CameraCapabilitiesData')).toBe('00008011-0000-1000-8000-0026BB765291')
-      expect(sharedUUIDs(characteristics)).toEqual([])
+      assert.equal(characteristics.get('CameraCapabilitiesData'), '00008011-0000-1000-8000-0026BB765291')
+      assert.deepEqual(sharedUUIDs(characteristics), [])
     })
 
     it('shares a service UUID only between Speaker and TelevisionSpeaker', () => {
-      expect(sharedUUIDs(definitionsOf(Service, Service))).toEqual([
+      assert.deepEqual(sharedUUIDs(definitionsOf(Service, Service)), [
         ['Speaker', 'TelevisionSpeaker'],
       ])
     })
@@ -656,8 +656,8 @@ describe('definitionsConformance', () => {
       const services = definitionsOf(Service, Service)
       const characteristics = definitionsOf(Characteristic, Characteristic)
 
-      expect(services.get('CameraCapabilities')).toBe('00008010-0000-1000-8000-0026BB765291')
-      expect(Array.from(characteristics.keys()).filter(name => services.has(name))).toEqual([])
+      assert.equal(services.get('CameraCapabilities'), '00008010-0000-1000-8000-0026BB765291')
+      assert.deepEqual(Array.from(characteristics.keys()).filter(name => services.has(name)), [])
     })
 
     it('walks every class the definitions export, and declares no static without one', () => {
@@ -666,11 +666,11 @@ describe('definitionsConformance', () => {
         .map(([name]) => name)
         .sort()
 
-      expect(Array.from(definitionsOf(Characteristic, Characteristic).keys()).sort()).toEqual(exported(Characteristic))
-      expect(Array.from(definitionsOf(Service, Service).keys()).sort()).toEqual(exported(Service))
+      assert.deepEqual(Array.from(definitionsOf(Characteristic, Characteristic).keys()).sort(), exported(Characteristic))
+      assert.deepEqual(Array.from(definitionsOf(Service, Service).keys()).sort(), exported(Service))
       // A declared static compiles to a class field holding undefined until its definition assigns it, which means an undefined entry is a static with no class.
-      expect(Object.entries(Characteristic).filter(([, value]) => value === undefined).map(([name]) => name)).toEqual([])
-      expect(Object.entries(Service).filter(([, value]) => value === undefined).map(([name]) => name)).toEqual([])
+      assert.deepEqual(Object.entries(Characteristic).filter(([, value]) => value === undefined).map(([name]) => name), [])
+      assert.deepEqual(Object.entries(Service).filter(([, value]) => value === undefined).map(([name]) => name), [])
     })
   })
 })

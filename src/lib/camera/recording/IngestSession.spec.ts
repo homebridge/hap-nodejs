@@ -3,16 +3,15 @@ import type { AddressInfo, Socket } from 'node:net'
 
 import type { IngestSessionOptions } from './IngestSession.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { createPrivateKey, X509Certificate } from 'node:crypto'
 import { getEventListeners } from 'node:events'
 import http2 from 'node:http2'
 import net from 'node:net'
 import process from 'node:process'
-import { describe, it } from 'node:test'
+import { describe, it, mock as nodeMock } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-
-import { expect, vi } from 'vitest'
 
 import { INGEST_CERTIFICATES, MockIngestServer } from '../../../test-utils/MockIngestServer.js'
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
@@ -110,13 +109,13 @@ describe('ingestSession', () => {
       await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
       await session.finish()
 
-      expect(mock.requests).toHaveLength(1)
-      expect(mock.requests[0].method).toBe('PUT')
-      expect(mock.requests[0].path).toBe('/point/session_1/index.m3u8')
-      expect(mock.requests[0].headers['content-type']).toBe(PLAYLIST_TYPE)
-      expect(mock.requests[0].headers['content-length']).toBe(String(BODY.length))
-      expect(mock.requests[0].headers['user-agent']).toBe(USER_AGENT)
-      expect(mock.requests[0].body).toEqual(BODY)
+      assert.equal(mock.requests.length, 1)
+      assert.equal(mock.requests[0].method, 'PUT')
+      assert.equal(mock.requests[0].path, '/point/session_1/index.m3u8')
+      assert.equal(mock.requests[0].headers['content-type'], PLAYLIST_TYPE)
+      assert.equal(mock.requests[0].headers['content-length'], String(BODY.length))
+      assert.equal(mock.requests[0].headers['user-agent'], USER_AGENT)
+      assert.deepEqual(mock.requests[0].body, BODY)
     })
 
     it('sends the next object of a window of one only after the publishing point answered the last', async () => {
@@ -143,8 +142,8 @@ describe('ingestSession', () => {
       await session.put('clip/second.m4s', SEGMENT_TYPE, BODY).then(() => order.push('second put resolved'))
       await session.finish()
 
-      expect(order.slice(0, 2)).toEqual(['received /point/clip/first.m4s', 'answered first'])
-      expect(order.slice(2).sort()).toEqual(['received /point/clip/second.m4s', 'second put resolved'])
+      assert.deepEqual(order.slice(0, 2), ['received /point/clip/first.m4s', 'answered first'])
+      assert.deepEqual(order.slice(2).sort(), ['received /point/clip/second.m4s', 'second put resolved'])
     })
 
     it('sends the next object of a window of two while the last one\'s answer is held', async () => {
@@ -162,8 +161,8 @@ describe('ingestSession', () => {
       await session.put('clip/first.m4s', SEGMENT_TYPE, BODY)
       await session.put('clip/second.m4s', SEGMENT_TYPE, BODY)
 
-      await waitFor(() => expect(mock.requests).toHaveLength(2))
-      expect(mock.requests.map(request => request.path)).toEqual(['/point/clip/first.m4s', '/point/clip/second.m4s'])
+      await waitFor(() => assert.equal(mock.requests.length, 2))
+      assert.deepEqual(mock.requests.map(request => request.path), ['/point/clip/first.m4s', '/point/clip/second.m4s'])
     })
 
     it('completes a slow but moving upload that lasts well past its response bound', async () => {
@@ -178,8 +177,8 @@ describe('ingestSession', () => {
       await session.put('clip/segment_1.m4s', SEGMENT_TYPE, segment)
       await session.finish()
 
-      expect(performance.now() - started).toBeGreaterThan(2 * RESPONSE_TIMEOUT)
-      expect(mock.requests[0].body).toEqual(segment)
+      assert.ok((performance.now() - started) > (2 * RESPONSE_TIMEOUT))
+      assert.deepEqual(mock.requests[0].body, segment)
     })
 
     it('gives back the slot of a request refused as it is made, and the next object is sent', async () => {
@@ -189,12 +188,12 @@ describe('ingestSession', () => {
       // A content type given as an array is a header HTTP/2 refuses as the request is made.
       const refused = await rejectionOf(session.put('clip/first.m4s', [SEGMENT_TYPE, PLAYLIST_TYPE] as unknown as string, BODY))
 
-      expect(refused).toBeInstanceOf(Error)
+      assert.ok(refused instanceof Error)
 
       await session.put('clip/second.m4s', SEGMENT_TYPE, BODY)
       await session.finish()
 
-      expect(mock.requests.map(request => request.path)).toEqual(['/point/clip/second.m4s'])
+      assert.deepEqual(mock.requests.map(request => request.path), ['/point/clip/second.m4s'])
     })
 
     it('sends an object\'s extra headers on its request alone, beside the session\'s own, which they do not replace', async () => {
@@ -208,12 +207,12 @@ describe('ingestSession', () => {
       await session.put('clip/segment_1002.m4s', SEGMENT_TYPE, BODY)
       await session.finish()
 
-      expect(mock.requests.map(({ headers }) => headers['x-extinf-duration'])).toEqual(['4.00000', undefined])
+      assert.deepEqual(mock.requests.map(({ headers }) => headers['x-extinf-duration']), ['4.00000', undefined])
 
       for (const { headers } of mock.requests) {
-        expect(headers['content-type']).toBe(SEGMENT_TYPE)
-        expect(headers['content-length']).toBe(String(BODY.length))
-        expect(headers['user-agent']).toBe(USER_AGENT)
+        assert.equal(headers['content-type'], SEGMENT_TYPE)
+        assert.equal(headers['content-length'], String(BODY.length))
+        assert.equal(headers['user-agent'], USER_AGENT)
       }
     })
   })
@@ -228,8 +227,8 @@ describe('ingestSession', () => {
         ],
       })))
 
-      expect(error).toBeInstanceOf(IngestError)
-      expect((error as IngestError).cmafError).toBe(CMAFError.CERT_CONNECTION_FAILURE)
+      assert.ok(error instanceof IngestError)
+      assert.equal((error as IngestError).cmafError, CMAFError.CERT_CONNECTION_FAILURE)
     })
 
     it('refuses a publishing point whose certificate does not name the host connected to', async () => {
@@ -237,8 +236,8 @@ describe('ingestSession', () => {
 
       const error = await rejectionOf(IngestSession.open(sessionOptions(mock.url.replace('localhost', '127.0.0.1'))))
 
-      expect(error).toBeInstanceOf(IngestError)
-      expect((error as IngestError).cmafError).toBe(CMAFError.CERT_CONNECTION_FAILURE)
+      assert.ok(error instanceof IngestError)
+      assert.equal((error as IngestError).cmafError, CMAFError.CERT_CONNECTION_FAILURE)
     })
 
     it('fails on a publishing point that refuses the client certificate, and succeeds where none is required', async () => {
@@ -254,15 +253,15 @@ describe('ingestSession', () => {
         await session.finish()
       })())
 
-      expect(error).toBeInstanceOf(IngestError)
-      expect([CMAFError.CERT_CONNECTION_FAILURE, CMAFError.CONNECTION_FAILED]).toContain((error as IngestError).cmafError)
+      assert.ok(error instanceof IngestError)
+      assert.ok((error.cmafError === CMAFError.CERT_CONNECTION_FAILURE) || (error.cmafError === CMAFError.CONNECTION_FAILED))
 
       await using session = await IngestSession.open(sessionOptions(lenient.url))
 
       await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
       await session.finish()
 
-      expect(lenient.requests).toHaveLength(1)
+      assert.equal(lenient.requests.length, 1)
     })
 
     it('trusts exactly the CAs the hub named, in their order, with nothing that changes how the chain is verified', async () => {
@@ -270,22 +269,22 @@ describe('ingestSession', () => {
         der(INGEST_CERTIFICATES.serverCA),
         der(INGEST_CERTIFICATES.strangerCA),
       ]
-      const connect = vi.spyOn(http2, 'connect')
+      const connect = nodeMock.method(http2, 'connect')
 
       await using mock = await MockIngestServer.start()
       await using session = await IngestSession.open(sessionOptions(mock.url, { serverCAs }))
 
-      const options = connect.mock.calls[0][1] as SecureClientSessionOptions
+      const options = connect.mock.calls[0].arguments[1] as SecureClientSessionOptions
 
-      connect.mockRestore()
+      connect.mock.restore()
 
-      expect(options.ca).toEqual([
+      assert.deepEqual(options.ca, [
         new X509Certificate(INGEST_CERTIFICATES.serverCA).toString(),
         new X509Certificate(INGEST_CERTIFICATES.strangerCA).toString(),
       ])
-      expect(options).not.toHaveProperty('rejectUnauthorized')
-      expect(options).not.toHaveProperty('checkServerIdentity')
-      expect(options).not.toHaveProperty('secureContext')
+      assert.ok(!('rejectUnauthorized' in options))
+      assert.ok(!('checkServerIdentity' in options))
+      assert.ok(!('secureContext' in options))
 
       await session.finish()
     })
@@ -316,9 +315,9 @@ describe('ingestSession', () => {
 
         const error = await rejectionOf(session.finish())
 
-        expect(error).toBeInstanceOf(IngestError)
-        expect((error as IngestError).cmafError).toBe(cmafError)
-        expect((error as IngestError).status).toBe(status)
+        assert.ok(error instanceof IngestError)
+        assert.equal((error as IngestError).cmafError, cmafError)
+        assert.equal((error as IngestError).status, status)
       })
     }
 
@@ -333,9 +332,9 @@ describe('ingestSession', () => {
 
       const error = await rejectionOf(session.finish())
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.UNKNOWN)
-      expect((error as IngestError).status).toBe(307)
-      expect(elsewhere.requests).toEqual([])
+      assert.equal((error as IngestError).cmafError, CMAFError.UNKNOWN)
+      assert.equal((error as IngestError).status, 307)
+      assert.deepEqual(elsewhere.requests, [])
     })
 
     it('keeps the first 4 KiB of a refusal\'s body', async () => {
@@ -351,7 +350,7 @@ describe('ingestSession', () => {
 
       const error = await rejectionOf(session.finish())
 
-      expect((error as IngestError).body).toBe('x'.repeat(4096))
+      assert.equal((error as IngestError).body, 'x'.repeat(4096))
     })
 
     it('asks for a retry when the publishing point refuses the stream', async () => {
@@ -364,7 +363,7 @@ describe('ingestSession', () => {
 
       const error = await rejectionOf(session.finish())
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.REQUIRES_RETRY)
+      assert.equal((error as IngestError).cmafError, CMAFError.REQUIRES_RETRY)
     })
 
     it('fails the connection when the publishing point sends GOAWAY while an answer is held', async () => {
@@ -374,12 +373,12 @@ describe('ingestSession', () => {
       await using session = await IngestSession.open(sessionOptions(mock.url))
 
       await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
-      await waitFor(() => expect(mock.requests).toHaveLength(1))
+      await waitFor(() => assert.equal(mock.requests.length, 1))
       mock.goaway()
 
       const error = await rejectionOf(session.finish())
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.CONNECTION_FAILED)
+      assert.equal((error as IngestError).cmafError, CMAFError.CONNECTION_FAILED)
     })
 
     it('finishes a session the publishing point ends with GOAWAY once every object is answered, and fails a later put', async () => {
@@ -388,20 +387,20 @@ describe('ingestSession', () => {
 
       const object = await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
 
-      await expect(object.answer).resolves.toBe(201)
+      assert.equal(await object.answer, 201)
       mock.goaway()
 
       // The mock keeps its side of a session the client closed, and the client's held failure is what says the GOAWAY arrived.
       await waitFor(() => {
         // @ts-expect-error: private access
-        expect(session.failure).toBeDefined()
+        assert.notEqual(session.failure, undefined)
       })
 
       const failure = await rejectionOf(session.put('clip/segment_1001.m4s', SEGMENT_TYPE, BODY))
 
-      expect((failure as IngestError).cmafError).toBe(CMAFError.CONNECTION_FAILED)
-      await expect(session.finish()).resolves.toBeUndefined()
-      expect(mock.requests).toHaveLength(1)
+      assert.equal((failure as IngestError).cmafError, CMAFError.CONNECTION_FAILED)
+      assert.equal(await session.finish(), undefined)
+      assert.equal(mock.requests.length, 1)
     })
 
     it('never reads a GOAWAY with an answer held as an idle end, which means finish called once it arrived still rejects', async () => {
@@ -412,15 +411,15 @@ describe('ingestSession', () => {
 
       const object = await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
 
-      await waitFor(() => expect(mock.requests).toHaveLength(1))
+      await waitFor(() => assert.equal(mock.requests.length, 1))
       mock.goaway()
       await waitFor(() => {
         // @ts-expect-error: private access
-        expect(session.failure).toBeDefined()
+        assert.notEqual(session.failure, undefined)
       })
 
-      await expect(object.answer).resolves.toBeUndefined()
-      expect((await rejectionOf(session.finish()) as IngestError).cmafError).toBe(CMAFError.CONNECTION_FAILED)
+      assert.equal(await object.answer, undefined)
+      assert.equal((await rejectionOf(session.finish()) as IngestError).cmafError, CMAFError.CONNECTION_FAILED)
     })
 
     it('never reads a cancel by the caller\'s signal or by disposal as an idle end, which means finish rejects after either', async () => {
@@ -431,14 +430,14 @@ describe('ingestSession', () => {
       await (await signaled.put(PLAYLIST, PLAYLIST_TYPE, BODY)).answer
       controller.abort()
 
-      expect((await rejectionOf(signaled.finish()) as IngestError).cmafError).toBe(CMAFError.CANCELED)
+      assert.equal((await rejectionOf(signaled.finish()) as IngestError).cmafError, CMAFError.CANCELED)
 
       const disposed = await IngestSession.open(sessionOptions(mock.url))
 
       await (await disposed.put(PLAYLIST, PLAYLIST_TYPE, BODY)).answer
       await disposed[Symbol.asyncDispose]()
 
-      expect((await rejectionOf(disposed.finish()) as IngestError).cmafError).toBe(CMAFError.CANCELED)
+      assert.equal((await rejectionOf(disposed.finish()) as IngestError).cmafError, CMAFError.CANCELED)
     })
 
     it('holds the first failure and hands it to every later call without sending again', async () => {
@@ -451,10 +450,10 @@ describe('ingestSession', () => {
 
       const failure = await rejectionOf(session.put('clip/second.m4s', SEGMENT_TYPE, BODY))
 
-      expect((failure as IngestError).cmafError).toBe(CMAFError.HTTP_BAD_REQUEST)
-      await expect(session.put('clip/third.m4s', SEGMENT_TYPE, BODY)).rejects.toBe(failure)
-      await expect(session.finish()).rejects.toBe(failure)
-      expect(mock.requests.map(request => request.path)).toEqual(['/point/clip/first.m4s'])
+      assert.equal((failure as IngestError).cmafError, CMAFError.HTTP_BAD_REQUEST)
+      await assert.rejects(session.put('clip/third.m4s', SEGMENT_TYPE, BODY), (reason: unknown) => reason === failure)
+      await assert.rejects(session.finish(), (reason: unknown) => reason === failure)
+      assert.deepEqual(mock.requests.map(request => request.path), ['/point/clip/first.m4s'])
     })
 
     for (const status of [201, 208]) {
@@ -466,7 +465,7 @@ describe('ingestSession', () => {
 
         const object = await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
 
-        await expect(object.answer).resolves.toBe(status)
+        assert.equal(await object.answer, status)
         await session.finish()
       })
     }
@@ -490,9 +489,9 @@ describe('ingestSession', () => {
         const first = await session.put('clip/first.m4s', SEGMENT_TYPE, BODY)
         const second = await session.put('clip/second.m4s', SEGMENT_TYPE, BODY)
 
-        await expect(second.answer).resolves.toBeUndefined()
-        await expect(first.answer).resolves.toBeUndefined()
-        expect((await rejectionOf(session.finish()) as IngestError).cmafError).toBe(CMAFError.HTTP_BAD_REQUEST)
+        assert.equal(await second.answer, undefined)
+        assert.equal(await first.answer, undefined)
+        assert.equal((await rejectionOf(session.finish()) as IngestError).cmafError, CMAFError.HTTP_BAD_REQUEST)
 
         // A held answer no caller reads, ended by the session's disposal.
         await using held = await MockIngestServer.start({
@@ -501,14 +500,14 @@ describe('ingestSession', () => {
         const disposed = await IngestSession.open(sessionOptions(held.url))
 
         await disposed.put(PLAYLIST, PLAYLIST_TYPE, BODY)
-        await waitFor(() => expect(held.requests).toHaveLength(1))
+        await waitFor(() => assert.equal(held.requests.length, 1))
         await disposed[Symbol.asyncDispose]()
         await delay(50)
       } finally {
         process.off('unhandledRejection', onUnhandled)
       }
 
-      expect(unhandled).toEqual([])
+      assert.deepEqual(unhandled, [])
     })
   })
 
@@ -518,7 +517,7 @@ describe('ingestSession', () => {
 
       const error = await rejectionOf(IngestSession.open(sessionOptions(`https://127.0.0.1:${listener.port}/point/`, { connectTimeout: 50 })))
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.TIMEOUT)
+      assert.equal((error as IngestError).cmafError, CMAFError.TIMEOUT)
     })
 
     it('bounds a request whose answer never comes', async () => {
@@ -531,7 +530,7 @@ describe('ingestSession', () => {
 
       const error = await rejectionOf(session.finish())
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.NO_RESPONSE)
+      assert.equal((error as IngestError).cmafError, CMAFError.NO_RESPONSE)
     })
 
     it('cancels an object in flight when the caller\'s signal aborts', async () => {
@@ -547,7 +546,7 @@ describe('ingestSession', () => {
 
       const error = await rejectionOf(session.finish())
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.CANCELED)
+      assert.equal((error as IngestError).cmafError, CMAFError.CANCELED)
     })
 
     it('refuses the first object once the caller\'s signal aborted after the session opened', async () => {
@@ -560,8 +559,8 @@ describe('ingestSession', () => {
 
       const error = await rejectionOf(session.put(PLAYLIST, PLAYLIST_TYPE, BODY))
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.CANCELED)
-      expect(mock.requests).toEqual([])
+      assert.equal((error as IngestError).cmafError, CMAFError.CANCELED)
+      assert.deepEqual(mock.requests, [])
     })
 
     it('cancels a put waiting on the window when the session is disposed', async () => {
@@ -576,19 +575,19 @@ describe('ingestSession', () => {
 
       await session[Symbol.asyncDispose]()
 
-      expect(((await waiting) as IngestError).cmafError).toBe(CMAFError.CANCELED)
+      assert.equal(((await waiting) as IngestError).cmafError, CMAFError.CANCELED)
     })
 
     it('fails the connection to a closed port', async () => {
       const error = await rejectionOf(IngestSession.open(sessionOptions(`https://127.0.0.1:${await closedPort()}/point/`)))
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.CONNECTION_FAILED)
+      assert.equal((error as IngestError).cmafError, CMAFError.CONNECTION_FAILED)
     })
 
     it('fails with Cannot Find Host for a host whose name does not resolve', async () => {
       const error = await rejectionOf(IngestSession.open(sessionOptions('https://ingest.invalid/point/')))
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.CANNOT_FIND_HOST)
+      assert.equal((error as IngestError).cmafError, CMAFError.CANNOT_FIND_HOST)
     })
 
     it('fails with Cannot Certify for a key the client certificate does not certify', async () => {
@@ -598,7 +597,7 @@ describe('ingestSession', () => {
         privateKey: createPrivateKey(INGEST_CERTIFICATES.strangerKey),
       })))
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.CANNOT_CERTIFY)
+      assert.equal((error as IngestError).cmafError, CMAFError.CANNOT_CERTIFY)
     })
 
     it('fails a put on a session destroyed before its own event says so, sending nothing', async () => {
@@ -614,9 +613,9 @@ describe('ingestSession', () => {
 
       await delay(100)
 
-      expect(error).toBeInstanceOf(IngestError)
-      expect((error as IngestError).cmafError).toBe(CMAFError.CONNECTION_FAILED)
-      expect(mock.requests).toEqual([])
+      assert.ok(error instanceof IngestError)
+      assert.equal((error as IngestError).cmafError, CMAFError.CONNECTION_FAILED)
+      assert.deepEqual(mock.requests, [])
     })
 
     it('reads an abort in the same turn as a put that took a free slot, sending nothing', async () => {
@@ -629,12 +628,12 @@ describe('ingestSession', () => {
 
       controller.abort()
 
-      expect(((await put) as IngestError).cmafError).toBe(CMAFError.CANCELED)
-      expect(((await rejectionOf(session.finish())) as IngestError).cmafError).toBe(CMAFError.CANCELED)
+      assert.equal(((await put) as IngestError).cmafError, CMAFError.CANCELED)
+      assert.equal(((await rejectionOf(session.finish())) as IngestError).cmafError, CMAFError.CANCELED)
 
       await delay(200)
 
-      expect(mock.requests).toEqual([])
+      assert.deepEqual(mock.requests, [])
     })
 
     it('reads a disposal in the same turn as a put that took a free slot, sending nothing', async () => {
@@ -649,9 +648,9 @@ describe('ingestSession', () => {
 
       await delay(200)
 
-      expect(error).toBeInstanceOf(IngestError)
-      expect((error as IngestError).cmafError).toBe(CMAFError.CANCELED)
-      expect(mock.requests).toEqual([])
+      assert.ok(error instanceof IngestError)
+      assert.equal((error as IngestError).cmafError, CMAFError.CANCELED)
+      assert.deepEqual(mock.requests, [])
     })
 
     it('reads the caller\'s abort during the connect wait as a cancel, not a timeout', async () => {
@@ -667,7 +666,7 @@ describe('ingestSession', () => {
       await delay(50)
       controller.abort()
 
-      expect(((await opening) as IngestError).cmafError).toBe(CMAFError.CANCELED)
+      assert.equal(((await opening) as IngestError).cmafError, CMAFError.CANCELED)
     })
 
     it('refuses to open with a signal already aborted', async () => {
@@ -676,7 +675,7 @@ describe('ingestSession', () => {
       const signal = AbortSignal.abort()
       const error = await rejectionOf(IngestSession.open(sessionOptions(mock.url, { signal })))
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.CANCELED)
+      assert.equal((error as IngestError).cmafError, CMAFError.CANCELED)
     })
 
     it('times out a connect bound shorter than the handshake and leaves no session open at the publishing point', async () => {
@@ -684,18 +683,18 @@ describe('ingestSession', () => {
 
       const error = await rejectionOf(IngestSession.open(sessionOptions(mock.url, { connectTimeout: 1 })))
 
-      expect((error as IngestError).cmafError).toBe(CMAFError.TIMEOUT)
+      assert.equal((error as IngestError).cmafError, CMAFError.TIMEOUT)
 
       await delay(300)
 
-      expect(mock.openSessions).toBe(0)
+      assert.equal(mock.openSessions, 0)
     })
   })
 
   describe('refusals and disposal', () => {
     for (const [what, overrides] of Object.entries(REFUSED_OPTIONS)) {
       it(`refuses ${what}`, async () => {
-        await expect(IngestSession.open(sessionOptions('https://localhost/point/', overrides))).rejects.toThrow(TypeError)
+        await assert.rejects(IngestSession.open(sessionOptions('https://localhost/point/', overrides)), TypeError)
       })
     }
 
@@ -704,12 +703,12 @@ describe('ingestSession', () => {
       await using session = await IngestSession.open(sessionOptions(mock.url))
 
       for (const path of ['../x', '/x', 'a//b', 'a/./b', '']) {
-        await expect(session.put(path, SEGMENT_TYPE, BODY)).rejects.toThrow(TypeError)
+        await assert.rejects(session.put(path, SEGMENT_TYPE, BODY), TypeError)
       }
 
       await session.finish()
-      await expect(session.put(PLAYLIST, PLAYLIST_TYPE, BODY)).rejects.toThrow(TypeError)
-      expect(mock.requests).toEqual([])
+      await assert.rejects(session.put(PLAYLIST, PLAYLIST_TYPE, BODY), TypeError)
+      assert.deepEqual(mock.requests, [])
     })
 
     it('closes its session on disposal, and a second disposal does nothing', async () => {
@@ -719,10 +718,10 @@ describe('ingestSession', () => {
 
       await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
       await session.finish()
-      await waitFor(() => expect(mock.openSessions).toBe(1))
+      await waitFor(() => assert.equal(mock.openSessions, 1))
       await session[Symbol.asyncDispose]()
-      await waitFor(() => expect(mock.openSessions).toBe(0))
-      await expect(session[Symbol.asyncDispose]()).resolves.toBeUndefined()
+      await waitFor(() => assert.equal(mock.openSessions, 0))
+      assert.equal(await session[Symbol.asyncDispose](), undefined)
     })
 
     it('holds one abort listener on the caller\'s signal while open and none after disposal', async () => {
@@ -732,11 +731,11 @@ describe('ingestSession', () => {
 
       const session = await IngestSession.open(sessionOptions(mock.url, { signal: controller.signal }))
 
-      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1)
+      assert.equal(getEventListeners(controller.signal, 'abort').length, 1)
 
       await session[Symbol.asyncDispose]()
 
-      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+      assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
     })
 
     it('closes at once on disposal after an abort cancelled the stream whose answer was held', async () => {
@@ -751,14 +750,14 @@ describe('ingestSession', () => {
       await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
       controller.abort()
 
-      expect(((await rejectionOf(session.finish())) as IngestError).cmafError).toBe(CMAFError.CANCELED)
+      assert.equal(((await rejectionOf(session.finish())) as IngestError).cmafError, CMAFError.CANCELED)
 
       const started = performance.now()
 
       await session[Symbol.asyncDispose]()
 
       // Disposal asks the session to close and waits for it up to CLOSE_TIMEOUT. A close that is never asked for takes the whole bound.
-      expect(performance.now() - started).toBeLessThan(1000)
+      assert.ok((performance.now() - started) < 1000)
     })
   })
 
@@ -773,7 +772,7 @@ describe('ingestSession', () => {
       })
 
       // A host with no IPv6 loopback refuses the address itself, and there no listener can hold it.
-      expect(['EADDRINUSE', 'EADDRNOTAVAIL']).toContain(refusal)
+      assert.ok((refusal === 'EADDRINUSE') || (refusal === 'EADDRNOTAVAIL'))
     })
   })
 })

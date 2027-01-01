@@ -1,12 +1,14 @@
+import type { Mock } from 'node:test'
+
 import type { DataStreamConnection } from '../datastream/index.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type { CameraControllerLegacyOptions, CameraControllerOptions, CameraControllerServiceMap, CameraControllerState, PrepareStreamCallback } from './index.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import {
   buildMockConnection,
   buildSetupEndpointsTlv,
@@ -21,6 +23,7 @@ import {
   savedMapOf,
 } from '../../test-utils/cameraFixtures.js'
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
+import { onlyArgument } from '../../test-utils/onlyArgument.js'
 import { settle } from '../../test-utils/settle.js'
 import { Accessory } from '../Accessory.js'
 import { decodeSetupEndpointsResponse, SetupEndpointsStatus } from '../camera/capabilities/setupEndpoints.js'
@@ -58,11 +61,11 @@ function configured(options: CameraControllerOptions = legacyOptions()): CameraC
   return controller
 }
 
-function fakeConnection(): DataStreamConnection & { sendResponse: ReturnType<typeof vi.fn> } {
+function fakeConnection(): DataStreamConnection & { sendResponse: Mock<(...args: any[]) => any> } {
   return {
     remoteAddress: 'test',
-    sendResponse: vi.fn(),
-  } as unknown as DataStreamConnection & { sendResponse: ReturnType<typeof vi.fn> }
+    sendResponse: mock.fn(),
+  } as unknown as DataStreamConnection & { sendResponse: Mock<(...args: any[]) => any> }
 }
 
 const OPEN_MESSAGE = {
@@ -72,7 +75,7 @@ const OPEN_MESSAGE = {
   reason: 'test',
 }
 
-function openRecording(controller: CameraController): ReturnType<typeof vi.fn> {
+function openRecording(controller: CameraController): Mock<(...args: any[]) => any> {
   const connection = fakeConnection()
   // @ts-expect-error: private access
   controller.recordingManagement!.handleDataSendOpen(connection, 7, OPEN_MESSAGE)
@@ -125,22 +128,39 @@ function legacyLayoutWithoutRecordingActive(camera: CameraController): CameraCon
 async function recordAndAcknowledge(controller: CameraController): Promise<void> {
   const connection = {
     remoteAddress: 'test',
-    on: vi.fn(),
-    removeListener: vi.fn(),
-    addProtocolHandler: vi.fn().mockReturnValue(true),
-    removeProtocolHandler: vi.fn(),
-    sendResponse: vi.fn(),
-    sendEvent: vi.fn(() => true),
+    on: mock.fn<(...args: any[]) => any>(),
+    removeListener: mock.fn<(...args: any[]) => any>(),
+    addProtocolHandler: mock.fn<(...args: any[]) => any>(() => true),
+    removeProtocolHandler: mock.fn<(...args: any[]) => any>(),
+    sendResponse: mock.fn<(...args: any[]) => any>(),
+    sendEvent: mock.fn<(...args: any[]) => any>(() => true),
   }
   // @ts-expect-error: private access
   controller.recordingManagement!.handleDataSendOpen(connection, 7, OPEN_MESSAGE)
   await settle()
-  connection.addProtocolHandler.mock.calls[0][1].eventHandler[Topics.ACK]({ streamId: OPEN_MESSAGE.streamId, endOfStream: true })
+  connection.addProtocolHandler.mock.calls[0].arguments[1].eventHandler[Topics.ACK]({ streamId: OPEN_MESSAGE.streamId, endOfStream: true })
+}
+
+// Lists what a delegate hears of its recording in the order it is told, each call as it begins by its name and what it was handed. The delegate's own method then runs.
+function recordingCalls(delegate: MockDelegate): unknown[][] {
+  const calls: unknown[][] = []
+
+  for (const name of ['updateRecordingConfiguration', 'updateRecordingActive', 'handleRecordingStreamRequest'] as const) {
+    const method: (...handed: unknown[]) => unknown = delegate[name].bind(delegate)
+
+    mock.method(delegate as Record<typeof name, typeof method>, name, (...handed: unknown[]) => {
+      calls.push([name, ...handed])
+
+      return method(...handed)
+    })
+  }
+
+  return calls
 }
 
 // The delegate answers each stream preparation at once with its ports, SSRCs, keys and salts. A Setup Endpoints write on a camera's stream holds an answer.
 function answerPreparations(): void {
-  vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(((_request: unknown, callback: PrepareStreamCallback) => {
+  mock.method(MockDelegate.prototype, 'prepareStream', ((_request: unknown, callback: PrepareStreamCallback) => {
     callback(undefined, {
       video: {
         port: 51010,
@@ -158,8 +178,8 @@ function answerPreparations(): void {
   }) as () => void)
 }
 
-// A delegate handler that is async and rejects, as a plugin's async implementation of a handler the contract types as returning nothing does. It stays a plain
-// function, because a Vitest mock observes the promise its implementation returns, which means it takes the rejection a plugin would leave unhandled.
+// A delegate handler that is async and rejects, as a plugin's async implementation of a handler the contract types as returning nothing does. It leaves its
+// rejection to whoever called it, as a plugin's does.
 function rejectsWith(message: string): () => Promise<never> {
   return async () => {
     throw new Error(message)
@@ -167,7 +187,7 @@ function rejectsWith(message: string): () => Promise<never> {
 }
 
 afterEach(() => {
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 describe('camera controller characterization', () => {
@@ -177,34 +197,34 @@ describe('camera controller characterization', () => {
       const copy = { ...saved }
       const camera = new CameraController(legacyOptions())
 
-      expect(camera.initWithServices(saved)).toBeUndefined()
+      assert.equal(camera.initWithServices(saved), undefined)
 
       camera.configureServices()
       camera.setMicrophoneMuted(true)
       camera.setSpeakerMuted(true)
 
-      expect(saved).toEqual(copy)
-      expect(camera.streamManagements[0].getService()).toBe(copy.streamManagement0)
-      expect(camera.streamManagements[1].getService()).toBe(copy.streamManagement1)
-      expect(camera.recordingManagement!.recordingManagementService).toBe(copy.cameraEventRecordingManagement)
-      expect(camera.motionService).toBe(copy.motionService)
-      expect(camera.occupancyService).toBe(copy.occupancyService)
-      expect(copy.microphone!.getCharacteristic(Characteristic.Mute).value).toBe(true)
-      expect(copy.speaker!.getCharacteristic(Characteristic.Mute).value).toBe(true)
+      assert.deepEqual(saved, copy)
+      assert.equal(camera.streamManagements[0].getService(), copy.streamManagement0)
+      assert.equal(camera.streamManagements[1].getService(), copy.streamManagement1)
+      assert.equal(camera.recordingManagement!.recordingManagementService, copy.cameraEventRecordingManagement)
+      assert.equal(camera.motionService, copy.motionService)
+      assert.equal(camera.occupancyService, copy.occupancyService)
+      assert.equal(copy.microphone!.getCharacteristic(Characteristic.Mute).value, true)
+      assert.equal(copy.speaker!.getCharacteristic(Characteristic.Mute).value, true)
     })
 
     it('creates and inserts a stream service the saved map lacks', () => {
       const saved = savedMapOf(new CameraController(legacyOptions({ cameraStreamCount: 1 })))
 
-      expect(new CameraController(legacyOptions({ cameraStreamCount: 2 })).initWithServices(saved)).toBe(saved)
-      expect(saved.streamManagement1!.subtype).toBe('1')
+      assert.equal(new CameraController(legacyOptions({ cameraStreamCount: 2 })).initWithServices(saved), saved)
+      assert.equal(saved.streamManagement1!.subtype, '1')
     })
 
     it('deletes a saved stream service past the stream count', () => {
       const saved = savedMapOf(new CameraController(legacyOptions({ cameraStreamCount: 3 })))
 
-      expect(new CameraController(legacyOptions({ cameraStreamCount: 2 })).initWithServices(saved)).toBe(saved)
-      expect(saved).not.toHaveProperty('streamManagement2')
+      assert.equal(new CameraController(legacyOptions({ cameraStreamCount: 2 })).initWithServices(saved), saved)
+      assert.ok(!('streamManagement2' in saved))
     })
 
     it('deletes every saved stream at or past the stream count whatever gap the saved indexes leave, with a count of one and with none', () => {
@@ -219,9 +239,9 @@ describe('camera controller characterization', () => {
       const one = gapped()
       const first = one.streamManagement0
 
-      expect(new CameraController(legacyOptions({ cameraStreamCount: 1 })).initWithServices(one)).toBe(one)
-      expect(streamKeys(one)).toEqual(['streamManagement0'])
-      expect(one.streamManagement0).toBe(first)
+      assert.equal(new CameraController(legacyOptions({ cameraStreamCount: 1 })).initWithServices(one), one)
+      assert.deepEqual(streamKeys(one), ['streamManagement0'])
+      assert.equal(one.streamManagement0, first)
 
       // A camera with the camera capabilities block runs no legacy stream.
       const none = gapped()
@@ -230,8 +250,8 @@ describe('camera controller characterization', () => {
         streaming: idleStreaming(),
       }))
 
-      expect(block.initWithServices(none)).toBe(none)
-      expect(streamKeys(none)).toEqual([])
+      assert.equal(block.initWithServices(none), none)
+      assert.deepEqual(streamKeys(none), [])
 
       block.handleControllerRemoved()
     })
@@ -243,20 +263,20 @@ describe('camera controller characterization', () => {
       }
       const saved = savedMapOf(new CameraController(legacyOptions({ streamingOptions: silent })))
 
-      expect(new CameraController(legacyOptions()).initWithServices(saved)).toBe(saved)
-      expect(saved.microphone!.getCharacteristic(Characteristic.Volume).value).toBe(100)
-      expect(saved.speaker).toBeInstanceOf(Service.Speaker)
+      assert.equal(new CameraController(legacyOptions()).initWithServices(saved), saved)
+      assert.equal(saved.microphone!.getCharacteristic(Characteristic.Volume).value, 100)
+      assert.ok(saved.speaker instanceof Service.Speaker)
 
-      expect(new CameraController(legacyOptions({ streamingOptions: silent })).initWithServices(saved)).toBe(saved)
-      expect(saved).not.toHaveProperty('microphone')
-      expect(saved).not.toHaveProperty('speaker')
+      assert.equal(new CameraController(legacyOptions({ streamingOptions: silent })).initWithServices(saved), saved)
+      assert.ok(!('microphone' in saved))
+      assert.ok(!('speaker' in saved))
     })
 
     it('inserts each service a saved map lacks in the order of the reconcile', () => {
       const saved: CameraControllerServiceMap = {}
 
-      expect(new CameraController(legacyOptions()).initWithServices(saved)).toBe(saved)
-      expect(Object.keys(saved)).toEqual([
+      assert.equal(new CameraController(legacyOptions()).initWithServices(saved), saved)
+      assert.deepEqual(Object.keys(saved), [
         'streamManagement0',
         'streamManagement1',
         'microphone',
@@ -272,9 +292,9 @@ describe('camera controller characterization', () => {
     it('deletes the microphone and speaker when it restores in legacy mode', () => {
       const saved = savedMapOf(new CameraController(legacyOptions()))
 
-      expect(new CameraController(legacyOptions(), true).initWithServices(saved)).toBe(saved)
-      expect(saved).not.toHaveProperty('microphone')
-      expect(saved).not.toHaveProperty('speaker')
+      assert.equal(new CameraController(legacyOptions(), true).initWithServices(saved), saved)
+      assert.ok(!('microphone' in saved))
+      assert.ok(!('speaker' in saved))
     })
 
     it('rebuilds every recording service when one is missing', () => {
@@ -282,18 +302,18 @@ describe('camera controller characterization', () => {
       const recordingService = saved.cameraEventRecordingManagement
       delete saved.dataStreamTransportManagement
 
-      expect(new CameraController(legacyOptions()).initWithServices(saved)).toBe(saved)
-      expect(saved.cameraEventRecordingManagement).not.toBe(recordingService)
-      expect(saved.dataStreamTransportManagement).toBeDefined()
+      assert.equal(new CameraController(legacyOptions()).initWithServices(saved), saved)
+      assert.notEqual(saved.cameraEventRecordingManagement, recordingService)
+      assert.notEqual(saved.dataStreamTransportManagement, undefined)
     })
 
     it('deletes the recording services when recording goes', () => {
       const saved = savedMapOf(new CameraController(legacyOptions()))
 
-      expect(new CameraController(legacyOptions({ recording: undefined })).initWithServices(saved)).toBe(saved)
-      expect(saved).not.toHaveProperty('cameraEventRecordingManagement')
-      expect(saved).not.toHaveProperty('cameraOperatingMode')
-      expect(saved).not.toHaveProperty('dataStreamTransportManagement')
+      assert.equal(new CameraController(legacyOptions({ recording: undefined })).initWithServices(saved), saved)
+      assert.ok(!('cameraEventRecordingManagement' in saved))
+      assert.ok(!('cameraOperatingMode' in saved))
+      assert.ok(!('dataStreamTransportManagement' in saved))
     })
 
     it('deletes every recording service of a camera with the block restored with recording false, those under the block\'s keys by the sweep, and '
@@ -315,12 +335,12 @@ describe('camera controller characterization', () => {
       const off = block(false)
       const again = block()
 
-      expect(keys.filter(key => saved[key] !== undefined)).toEqual(keys)
-      expect(off.initWithServices(saved)).toBe(saved)
-      expect(Object.keys(saved).filter(key => keys.includes(key))).toEqual([])
-      expect(Object.keys(saved)).toEqual(kept)
-      expect(again.initWithServices(saved)).toBe(saved)
-      expect(keys.filter(key => saved[key] !== undefined)).toEqual(keys)
+      assert.deepEqual(keys.filter(key => saved[key] !== undefined), keys)
+      assert.equal(off.initWithServices(saved), saved)
+      assert.deepEqual(Object.keys(saved).filter(key => keys.includes(key)), [])
+      assert.deepEqual(Object.keys(saved), kept)
+      assert.equal(again.initWithServices(saved), saved)
+      assert.deepEqual(keys.filter(key => saved[key] !== undefined), keys)
 
       for (const camera of [recorder, off, again]) {
         camera.handleControllerRemoved()
@@ -331,12 +351,12 @@ describe('camera controller characterization', () => {
       const saved = savedMapOf(new CameraController(legacyOptions({ sensors: undefined })))
       const camera = new CameraController(legacyOptions())
 
-      expect(camera.initWithServices(saved)).toBe(saved)
-      expect(saved.motionService).toBe(camera.motionService)
-      expect(saved.occupancyService).toBe(camera.occupancyService)
-      expect(camera.motionService!.getCharacteristic(Characteristic.StatusActive).value).toBe(true)
-      expect(camera.recordingManagement!.recordingManagementService.linkedServices).toContain(camera.motionService)
-      expect(camera.recordingManagement!.recordingManagementService.linkedServices).toContain(camera.occupancyService)
+      assert.equal(camera.initWithServices(saved), saved)
+      assert.equal(saved.motionService, camera.motionService)
+      assert.equal(saved.occupancyService, camera.occupancyService)
+      assert.equal(camera.motionService!.getCharacteristic(Characteristic.StatusActive).value, true)
+      assert.ok(camera.recordingManagement!.recordingManagementService.linkedServices.includes(camera.motionService!))
+      assert.ok(camera.recordingManagement!.recordingManagementService.linkedServices.includes(camera.occupancyService!))
 
       // A cached accessory whose camera ran with no sensors gains the sensors its camera creates at the restore.
       const first = new Accessory('Camera', uuid.generate('camera-characterization-created-sensor'))
@@ -345,8 +365,8 @@ describe('camera controller characterization', () => {
       const sensing = new CameraController(legacyOptions())
       restored.configureController(sensing)
 
-      expect(restored.services).toContain(sensing.motionService)
-      expect(restored.services).toContain(sensing.occupancyService)
+      assert.ok(restored.services.includes(sensing.motionService!))
+      assert.ok(restored.services.includes(sensing.occupancyService!))
     })
 
     it('unlinks and deletes a saved sensor an external service replaces', () => {
@@ -357,11 +377,11 @@ describe('camera controller characterization', () => {
         sensors: { motion: external, occupancy: true },
       }))
 
-      expect(camera.initWithServices(saved)).toBe(saved)
-      expect(saved).not.toHaveProperty('motionService')
-      expect(camera.motionService).toBe(external)
-      expect(camera.recordingManagement!.recordingManagementService.linkedServices).toContain(external)
-      expect(camera.recordingManagement!.recordingManagementService.linkedServices).not.toContain(savedMotion)
+      assert.equal(camera.initWithServices(saved), saved)
+      assert.ok(!('motionService' in saved))
+      assert.equal(camera.motionService, external)
+      assert.ok(camera.recordingManagement!.recordingManagementService.linkedServices.includes(external))
+      assert.ok(!camera.recordingManagement!.recordingManagementService.linkedServices.includes(savedMotion!))
     })
 
     it('deletes a saved sensor its option leaves out', () => {
@@ -372,11 +392,11 @@ describe('camera controller characterization', () => {
         sensors: { motion: true },
       }))
 
-      expect(camera.initWithServices(saved)).toBe(saved)
-      expect(saved).not.toHaveProperty('occupancyService')
-      expect(saved.motionService).toBe(savedMotion)
-      expect(camera.motionService).toBe(savedMotion)
-      expect(camera.recordingManagement!.recordingManagementService.linkedServices).not.toContain(savedOccupancy)
+      assert.equal(camera.initWithServices(saved), saved)
+      assert.ok(!('occupancyService' in saved))
+      assert.equal(saved.motionService, savedMotion)
+      assert.equal(camera.motionService, savedMotion)
+      assert.ok(!camera.recordingManagement!.recordingManagementService.linkedServices.includes(savedOccupancy!))
     })
 
     it('deletes a doorbell key on a camera and keeps a key it does not know', () => {
@@ -385,9 +405,9 @@ describe('camera controller characterization', () => {
       saved.doorbell = new Service.Doorbell('Doorbell', '')
       saved.someOtherKey = other
 
-      expect(new CameraController(legacyOptions()).initWithServices(saved)).toBe(saved)
-      expect(saved).not.toHaveProperty('doorbell')
-      expect(saved.someOtherKey).toBe(other)
+      assert.equal(new CameraController(legacyOptions()).initWithServices(saved), saved)
+      assert.ok(!('doorbell' in saved))
+      assert.equal(saved.someOtherKey, other)
     })
   })
 
@@ -397,18 +417,18 @@ describe('camera controller characterization', () => {
       const savedDoorbell = saved.doorbell
       const doorbell = new DoorbellController(legacyOptions())
 
-      expect(doorbell.initWithServices(saved)).toBeUndefined()
-      expect(saved.doorbell).toBe(savedDoorbell)
-      expect(savedDoorbell!.isPrimaryService).toBe(true)
+      assert.equal(doorbell.initWithServices(saved), undefined)
+      assert.equal(saved.doorbell, savedDoorbell)
+      assert.equal(savedDoorbell!.isPrimaryService, true)
       // @ts-expect-error: private access
-      expect(doorbell.recordingManagement!.eventTriggerOptions).toBe(3)
+      assert.equal(doorbell.recordingManagement!.eventTriggerOptions, 3)
     })
 
     it('creates and inserts a doorbell a camera map lacks', () => {
       const saved = savedMapOf(new CameraController(legacyOptions()))
 
-      expect(new DoorbellController(legacyOptions()).initWithServices(saved)).toBe(saved)
-      expect(saved.doorbell).toBeInstanceOf(Service.Doorbell)
+      assert.equal(new DoorbellController(legacyOptions()).initWithServices(saved), saved)
+      assert.ok(saved.doorbell instanceof Service.Doorbell)
     })
 
     it('deletes a saved doorbell an external service replaces', () => {
@@ -419,9 +439,9 @@ describe('camera controller characterization', () => {
         externalDoorbellService: external,
       })
 
-      expect(doorbell.initWithServices(saved)).toBe(saved)
-      expect(saved).not.toHaveProperty('doorbell')
-      expect(external.isPrimaryService).toBe(true)
+      assert.equal(doorbell.initWithServices(saved), saved)
+      assert.ok(!('doorbell' in saved))
+      assert.equal(external.isPrimaryService, true)
     })
   })
 
@@ -435,21 +455,26 @@ describe('camera controller characterization', () => {
       await stream.service.getCharacteristic(Characteristic.SetupEndpoints).handleSetRequest(buildSetupEndpointsTlv(), connection)
       stream.service.updateCharacteristic(Characteristic.Active, false)
 
-      await expect(stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleGetRequest())
-        .rejects
-        .toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      await expect(stream.service.getCharacteristic(Characteristic.SetupEndpoints).handleGetRequest(connection))
-        .rejects
-        .toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      await expect(stream.service.getCharacteristic(Characteristic.SetupEndpoints).handleGetRequest())
-        .rejects
-        .toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      await expect(stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleSetRequest('AAAA'))
-        .rejects
-        .toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      await expect(stream.service.getCharacteristic(Characteristic.SetupEndpoints).handleSetRequest('AAAA', {} as HAPConnection))
-        .rejects
-        .toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      await assert.rejects(
+        stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleGetRequest(),
+        (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+      )
+      await assert.rejects(
+        stream.service.getCharacteristic(Characteristic.SetupEndpoints).handleGetRequest(connection),
+        (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+      )
+      await assert.rejects(
+        stream.service.getCharacteristic(Characteristic.SetupEndpoints).handleGetRequest(),
+        (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+      )
+      await assert.rejects(
+        stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleSetRequest('AAAA'),
+        (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+      )
+      await assert.rejects(
+        stream.service.getCharacteristic(Characteristic.SetupEndpoints).handleSetRequest('AAAA', {} as HAPConnection),
+        (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+      )
     })
 
     it('refuses every stream\'s reads and writes while the camera is off, and answers its reads once the camera is back on', async () => {
@@ -462,14 +487,14 @@ describe('camera controller characterization', () => {
         stream.selectedConfiguration = 'selected'
         operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
 
-        await expect(selected.handleGetRequest()).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-        await expect(setupEndpoints.handleGetRequest()).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-        await expect(setupEndpoints.handleSetRequest('AAAA', {} as HAPConnection)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        await assert.rejects(selected.handleGetRequest(), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        await assert.rejects(setupEndpoints.handleGetRequest(), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        await assert.rejects(setupEndpoints.handleSetRequest('AAAA', {} as HAPConnection), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
         operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, true)
 
-        await expect(selected.handleGetRequest()).resolves.toBe('selected')
-        await expect(setupEndpoints.handleGetRequest()).resolves.toBe(SETUP_ENDPOINTS_ERROR)
+        assert.equal(await selected.handleGetRequest(), 'selected')
+        assert.equal(await setupEndpoints.handleGetRequest(), SETUP_ENDPOINTS_ERROR)
       }
     })
 
@@ -481,15 +506,15 @@ describe('camera controller characterization', () => {
       answerPreparations()
       await setupEndpoints.handleSetRequest(buildSetupEndpointsTlv(), connection)
 
-      expect(decodeSetupEndpointsResponse(await setupEndpoints.handleGetRequest(connection) as string).status).toBe(SetupEndpointsStatus.SUCCESS)
+      assert.equal(decodeSetupEndpointsResponse(await setupEndpoints.handleGetRequest(connection) as string).status, SetupEndpointsStatus.SUCCESS)
 
       operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
 
-      await expect(setupEndpoints.handleGetRequest(connection)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      await assert.rejects(setupEndpoints.handleGetRequest(connection), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
       operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, true)
 
-      await expect(setupEndpoints.handleGetRequest(connection)).resolves.toBe(SETUP_ENDPOINTS_ERROR)
+      assert.equal(await setupEndpoints.handleGetRequest(connection), SETUP_ENDPOINTS_ERROR)
     })
 
     it('serves a stream and parses its write on a camera without recording', async () => {
@@ -497,17 +522,18 @@ describe('camera controller characterization', () => {
       const stream = camera.streamManagements[0]
       stream.selectedConfiguration = 'selected'
 
-      await expect(stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleGetRequest()).resolves.toBe('selected')
-      await expect(stream.service.getCharacteristic(Characteristic.SetupEndpoints).handleSetRequest('AAAA', {} as HAPConnection))
-        .rejects
-        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      assert.equal(await stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleGetRequest(), 'selected')
+      await assert.rejects(
+        stream.service.getCharacteristic(Characteristic.SetupEndpoints).handleSetRequest('AAAA', {} as HAPConnection),
+        (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST,
+      )
     })
 
     it('serves a snapshot while one stream of two is on', async () => {
       const camera = configured()
       camera.streamManagements[0].service.updateCharacteristic(Characteristic.Active, false)
 
-      await expect(camera.handleSnapshotRequest(100, 100, 'test')).resolves.toBeDefined()
+      assert.notEqual(await camera.handleSnapshotRequest(100, 100, 'test'), undefined)
     })
 
     it('refuses a recording open in the order of its checks', async () => {
@@ -517,14 +543,20 @@ describe('camera controller characterization', () => {
 
       // @ts-expect-error: private access
       recording.handleDataSendOpen(connection, 7, { ...OPEN_MESSAGE, target: 'accessory' })
-      expect(connection.sendResponse).toHaveBeenLastCalledWith(...refusal(HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE))
+      assert.deepEqual(connection.sendResponse.mock.calls.at(-1)?.arguments, [
+        ...refusal(HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE),
+      ])
 
-      expect(openRecording(camera)).toHaveBeenLastCalledWith(...refusal(HDSProtocolSpecificErrorReason.NOT_ALLOWED))
+      assert.deepEqual(openRecording(camera).mock.calls.at(-1)?.arguments, [
+        ...refusal(HDSProtocolSpecificErrorReason.NOT_ALLOWED),
+      ])
 
       recording.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(true)
       await settle()
       recording.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
-      expect(openRecording(camera)).toHaveBeenLastCalledWith(...refusal(HDSProtocolSpecificErrorReason.NOT_ALLOWED))
+      assert.deepEqual(openRecording(camera).mock.calls.at(-1)?.arguments, [
+        ...refusal(HDSProtocolSpecificErrorReason.NOT_ALLOWED),
+      ])
 
       recording.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, true)
       const busy = {
@@ -533,11 +565,15 @@ describe('camera controller characterization', () => {
       }
       // @ts-expect-error: private access
       recording.recordingStreams.set(undefined, busy)
-      expect(openRecording(camera)).toHaveBeenLastCalledWith(...refusal(HDSProtocolSpecificErrorReason.BUSY))
+      assert.deepEqual(openRecording(camera).mock.calls.at(-1)?.arguments, [
+        ...refusal(HDSProtocolSpecificErrorReason.BUSY),
+      ])
 
       // @ts-expect-error: private access
       recording.recordingStreams.delete(undefined)
-      expect(openRecording(camera)).toHaveBeenLastCalledWith(...refusal(HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION))
+      assert.deepEqual(openRecording(camera).mock.calls.at(-1)?.arguments, [
+        ...refusal(HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION),
+      ])
     })
   })
 
@@ -553,7 +589,7 @@ describe('camera controller characterization', () => {
     function answering(handler: MockDelegate['handleSnapshotRequest']): CameraController {
       const delegate = new MockDelegate()
 
-      vi.spyOn(delegate, 'handleSnapshotRequest').mockImplementation(handler)
+      mock.method(delegate, 'handleSnapshotRequest', handler)
 
       return configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
     }
@@ -564,7 +600,7 @@ describe('camera controller characterization', () => {
         fake: ['setTimeout'],
       })
 
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const snapshot = answering(() => undefined).handleSnapshotRequest(100, 100, 'test')
       const outcomes: unknown[] = []
 
@@ -574,46 +610,48 @@ describe('camera controller characterization', () => {
 
       await fakeTime.advanceAsync(7999)
 
-      expect(warn).not.toHaveBeenCalled()
+      assert.equal(warn.mock.callCount(), 0)
 
       await fakeTime.advanceAsync(1)
 
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(callArguments(warn), [
         [SLOW],
       ])
 
       await fakeTime.advanceAsync(16999)
 
-      expect(outcomes).toEqual([])
+      assert.deepEqual(outcomes, [])
 
       await fakeTime.advanceAsync(1)
 
-      expect(outcomes).toEqual([HAPStatus.OPERATION_TIMED_OUT])
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(outcomes, [HAPStatus.OPERATION_TIMED_OUT])
+      assert.deepEqual(callArguments(warn), [
         [SLOW],
         [SILENT],
       ])
     })
 
     it('fails a snapshot whose handler answers an empty picture with a communication failure, warning once', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const camera = answering((_request, callback) => callback(undefined, Buffer.alloc(0)))
 
-      await expect(camera.handleSnapshotRequest(100, 100, 'test')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      await assert.rejects(camera.handleSnapshotRequest(100, 100, 'test'), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
 
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(callArguments(warn), [
         ['[test] Snapshot request handler provided empty image buffer!'],
       ])
     })
 
     it('answers a snapshot whose handler calls back a status with that status, and one whose handler calls back an error with a communication failure',
       async () => {
-        await expect(answering((_request, callback) => callback(HAPStatus.RESOURCE_BUSY)).handleSnapshotRequest(100, 100, 'test'))
-          .rejects
-          .toBe(HAPStatus.RESOURCE_BUSY)
-        await expect(answering((_request, callback) => callback(new Error('The camera has no picture.'))).handleSnapshotRequest(100, 100, 'test'))
-          .rejects
-          .toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await assert.rejects(
+          answering((_request, callback) => callback(HAPStatus.RESOURCE_BUSY)).handleSnapshotRequest(100, 100, 'test'),
+          (reason: unknown) => reason === HAPStatus.RESOURCE_BUSY,
+        )
+        await assert.rejects(
+          answering((_request, callback) => callback(new Error('The camera has no picture.'))).handleSnapshotRequest(100, 100, 'test'),
+          (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+        )
       })
 
     it('fails a snapshot at once whose async handler rejects before it answers, with the status its HapStatusError names or a communication failure and '
@@ -622,8 +660,8 @@ describe('camera controller characterization', () => {
         fake: ['setTimeout'],
       })
 
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const busy = answering(async () => {
         throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
       })
@@ -639,24 +677,25 @@ describe('camera controller characterization', () => {
 
       await settle()
 
-      expect(outcomes).toEqual([HAPStatus.RESOURCE_BUSY, HAPStatus.SERVICE_COMMUNICATION_FAILURE])
-      expect(fakeTime.pending).toBe(timers)
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringMatching(/^\[test\] Unhandled error thrown inside snapshot request handler: HapStatusError: HAP Status Error: -70403\n/),
-        ],
-        [
-          expect.stringMatching(/^\[test\] Unhandled error thrown inside snapshot request handler: Error: The camera has no picture\./),
-        ],
+      assert.deepEqual(outcomes, [HAPStatus.RESOURCE_BUSY, HAPStatus.SERVICE_COMMUNICATION_FAILURE])
+      assert.equal(fakeTime.pending, timers)
+
+      const [refused, failed] = callArguments(warn).map(([line]) => line)
+
+      assert.deepEqual(callArguments(warn), [
+        [refused],
+        [failed],
       ])
-      expect(error).not.toHaveBeenCalled()
+      assert.match(refused, /^\[test\] Unhandled error thrown inside snapshot request handler: HapStatusError: HAP Status Error: -70403\n/)
+      assert.match(failed, /^\[test\] Unhandled error thrown inside snapshot request handler: Error: The camera has no picture\./)
+      assert.equal(error.mock.callCount(), 0)
     })
   })
 
   describe('operating-mode side effects', () => {
     it('reports recording active to the delegate once per change', async () => {
       const delegate = new MockDelegate()
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const active = mock.method(delegate, 'updateRecordingActive')
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const characteristic = camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
 
@@ -665,7 +704,7 @@ describe('camera controller characterization', () => {
       characteristic.setValue(true)
       await settle()
 
-      expect(active.mock.calls).toEqual([
+      assert.deepEqual(callArguments(active), [
         [true],
       ])
     })
@@ -673,22 +712,22 @@ describe('camera controller characterization', () => {
     it('mirrors the camera state onto the sensors and closes a recording at a write that moves it, and at none that leaves it as it stands', () => {
       const camera = configured()
       const recording = camera.recordingManagement!
-      const close = vi.fn()
+      const close = mock.fn()
       const stream = { close }
       // @ts-expect-error: private access
       recording.recordingStreams.set(undefined, stream)
-      const statusActive = vi.fn()
+      const statusActive = mock.fn()
       camera.motionService!.getCharacteristic(Characteristic.StatusActive).on(CharacteristicEventTypes.CHANGE, statusActive)
 
       recording.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
       recording.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
 
-      expect(camera.motionService!.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
-      expect(camera.occupancyService!.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
-      expect(close.mock.calls).toEqual([
+      assert.equal(camera.motionService!.getCharacteristic(Characteristic.StatusActive).value, false)
+      assert.equal(camera.occupancyService!.getCharacteristic(Characteristic.StatusActive).value, false)
+      assert.deepEqual(callArguments(close), [
         [HDSProtocolSpecificErrorReason.NOT_ALLOWED],
       ])
-      expect(statusActive).toHaveBeenCalledOnce()
+      assert.equal(statusActive.mock.callCount(), 1)
     })
 
     it('mirrors the camera state onto the sensors of a camera with the block that records nothing, at a change, a restore and a factory reset', () => {
@@ -727,8 +766,8 @@ describe('camera controller characterization', () => {
       camera.handleFactoryReset()
       read.push(states())
 
-      expect(camera.recordingManagement).toBeUndefined()
-      expect(read).toEqual([
+      assert.equal(camera.recordingManagement, undefined)
+      assert.deepEqual(read, [
         [false, false],
         [true, true],
         [true, true],
@@ -743,7 +782,7 @@ describe('camera controller characterization', () => {
     it('reports a state change for each write of an operating-mode characteristic', () => {
       const camera = configured()
       const recording = camera.recordingManagement!
-      const stateChange = vi.fn()
+      const stateChange = mock.fn()
       camera.setupStateChangeDelegate(stateChange)
 
       recording.recordingManagementService.updateCharacteristic(Characteristic.Active, true)
@@ -753,7 +792,7 @@ describe('camera controller characterization', () => {
       recording.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
       camera.streamManagements[0].service.updateCharacteristic(Characteristic.Active, false)
 
-      expect(stateChange).toHaveBeenCalledTimes(6)
+      assert.equal(stateChange.mock.callCount(), 6)
     })
 
     it('adds an active flag a saved stream service lacks', () => {
@@ -763,7 +802,7 @@ describe('camera controller characterization', () => {
 
       new CameraController(legacyOptions()).initWithServices(saved)
 
-      expect(stream.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+      assert.equal(stream.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
     })
   })
 
@@ -771,18 +810,19 @@ describe('camera controller characterization', () => {
     it('serializes every stream and the operating mode beside the recording state', () => {
       const state = configured().serialize()!
 
-      expect(state.streamManagements).toEqual([
+      assert.deepEqual(state.streamManagements, [
         { id: 0, active: true },
         { id: 1, active: true },
       ])
-      expect(state.recordingManagement).toEqual({
-        configurationHash: {
-          algorithm: 'sha256',
-          hash: expect.any(String),
-        },
+
+      const { hash } = state.recordingManagement!.configurationHash
+
+      assert.deepEqual(state.recordingManagement, {
+        configurationHash: { algorithm: 'sha256', hash },
         selectedConfiguration: undefined,
       })
-      expect(state.operatingMode).toEqual({
+      assert.equal(typeof hash, 'string')
+      assert.deepEqual(state.operatingMode, {
         recordingActive: false,
         recordingAudioActive: false,
         eventSnapshotsActive: true,
@@ -792,7 +832,7 @@ describe('camera controller characterization', () => {
     })
 
     it('writes no operating mode for a camera without recording', () => {
-      expect(configured(legacyOptions({ recording: undefined })).serialize()!.operatingMode).toBeUndefined()
+      assert.equal(configured(legacyOptions({ recording: undefined })).serialize()!.operatingMode, undefined)
     })
 
     it('restores the operating-mode slice over the legacy fields', () => {
@@ -812,14 +852,13 @@ describe('camera controller characterization', () => {
 
       camera.deserialize(state)
 
-      expect(operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value).toBe(Characteristic.HomeKitCameraActive.OFF)
-      expect(operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value).toBe(0)
+      assert.equal(operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value, Characteristic.HomeKitCameraActive.OFF)
+      assert.equal(operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value, 0)
     })
 
     it('tells the delegate the configuration before recording active when it restores the legacy layout', () => {
       const delegate = new MockDelegate()
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const calls = recordingCalls(delegate)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
 
       camera.deserialize({
@@ -835,18 +874,16 @@ describe('camera controller characterization', () => {
         },
       })
 
-      expect(configuration).toHaveBeenCalledTimes(1)
-      expect(configuration).toHaveBeenCalledWith(expect.objectContaining({ prebufferLength: 4000 }))
-      expect(active.mock.calls).toEqual([
-        [true],
+      assert.deepEqual(calls, [
+        ['updateRecordingConfiguration', calls[0]?.[1]],
+        ['updateRecordingActive', true],
       ])
-      expect(configuration.mock.invocationCallOrder[0]).toBeLessThan(active.mock.invocationCallOrder[0])
+      assert.partialDeepStrictEqual(calls[0][1], { prebufferLength: 4000 })
     })
 
     it('tells the delegate the configuration before recording active when it restores the operating-mode slice', () => {
       const delegate = new MockDelegate()
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const calls = recordingCalls(delegate)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
 
       camera.deserialize({
@@ -864,18 +901,17 @@ describe('camera controller characterization', () => {
         },
       })
 
-      expect(configuration).toHaveBeenCalledTimes(1)
-      expect(configuration).toHaveBeenCalledWith(expect.objectContaining({ prebufferLength: 4000 }))
-      expect(active.mock.calls).toEqual([
-        [true],
+      assert.deepEqual(calls, [
+        ['updateRecordingConfiguration', calls[0]?.[1]],
+        ['updateRecordingActive', true],
       ])
-      expect(configuration.mock.invocationCallOrder[0]).toBeLessThan(active.mock.invocationCallOrder[0])
+      assert.partialDeepStrictEqual(calls[0][1], { prebufferLength: 4000 })
     })
 
     it('turns recording off over an adopted active camera and tells the delegate the configuration alone when it restores the legacy layout', () => {
       const delegate = new MockDelegate()
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const configuration = mock.method(delegate, 'updateRecordingConfiguration')
+      const active = mock.method(delegate, 'updateRecordingActive')
       const camera = adoptedActiveCamera(delegate)
       const state = legacyLayoutWithoutRecordingActive(camera)
       state.recordingManagement = {
@@ -885,15 +921,15 @@ describe('camera controller characterization', () => {
 
       camera.deserialize(state)
 
-      expect(configuration).toHaveBeenCalledTimes(1)
-      expect(active).not.toHaveBeenCalled()
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+      assert.equal(configuration.mock.callCount(), 1)
+      assert.equal(active.mock.callCount(), 0)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
     })
 
     it('turns recording off over an adopted active camera and tells the delegate the configuration alone when it restores the operating-mode slice', () => {
       const delegate = new MockDelegate()
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const configuration = mock.method(delegate, 'updateRecordingConfiguration')
+      const active = mock.method(delegate, 'updateRecordingActive')
       const camera = adoptedActiveCamera(delegate)
       const state = camera.serialize()!
       state.recordingManagement = {
@@ -907,15 +943,14 @@ describe('camera controller characterization', () => {
 
       camera.deserialize(state)
 
-      expect(configuration).toHaveBeenCalledTimes(1)
-      expect(active).not.toHaveBeenCalled()
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+      assert.equal(configuration.mock.callCount(), 1)
+      assert.equal(active.mock.callCount(), 0)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
     })
 
     it('tells the delegate recording off after the configuration when it restores the legacy layout over a plugin update turning recording on', () => {
       const delegate = new MockDelegate()
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const calls = recordingCalls(delegate)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       camera.recordingManagement!.recordingManagementService.updateCharacteristic(Characteristic.Active, true)
       const state = legacyLayoutWithoutRecordingActive(camera)
@@ -926,19 +961,17 @@ describe('camera controller characterization', () => {
 
       camera.deserialize(state)
 
-      expect(configuration).toHaveBeenCalledTimes(1)
-      expect(active.mock.calls).toEqual([
-        [true],
-        [false],
+      assert.deepEqual(calls, [
+        ['updateRecordingActive', true],
+        ['updateRecordingConfiguration', calls[1]?.[1]],
+        ['updateRecordingActive', false],
       ])
-      expect(configuration.mock.invocationCallOrder[0]).toBeLessThan(active.mock.invocationCallOrder[1])
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
     })
 
     it('tells the delegate recording off after the configuration when it restores the operating-mode slice over a plugin update turning recording on', () => {
       const delegate = new MockDelegate()
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const calls = recordingCalls(delegate)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       camera.recordingManagement!.recordingManagementService.updateCharacteristic(Characteristic.Active, true)
       const state = camera.serialize()!
@@ -953,19 +986,18 @@ describe('camera controller characterization', () => {
 
       camera.deserialize(state)
 
-      expect(configuration).toHaveBeenCalledTimes(1)
-      expect(active.mock.calls).toEqual([
-        [true],
-        [false],
+      assert.deepEqual(calls, [
+        ['updateRecordingActive', true],
+        ['updateRecordingConfiguration', calls[1]?.[1]],
+        ['updateRecordingActive', false],
       ])
-      expect(configuration.mock.invocationCallOrder[0]).toBeLessThan(active.mock.invocationCallOrder[1])
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
     })
 
     it('tells the delegate recording active once when it restores the operating-mode slice over a plugin update turning recording on', () => {
       const delegate = new MockDelegate()
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const configuration = mock.method(delegate, 'updateRecordingConfiguration')
+      const active = mock.method(delegate, 'updateRecordingActive')
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       camera.recordingManagement!.recordingManagementService.updateCharacteristic(Characteristic.Active, true)
       const state = camera.serialize()!
@@ -976,20 +1008,20 @@ describe('camera controller characterization', () => {
 
       camera.deserialize(state)
 
-      expect(configuration).toHaveBeenCalledTimes(1)
-      expect(active.mock.calls).toEqual([
+      assert.equal(configuration.mock.callCount(), 1)
+      assert.deepEqual(callArguments(active), [
         [true],
       ])
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
     })
 
     it('tells the delegate recording active past a configuration replay that throws, and logs the throw, when it restores the operating-mode slice', () => {
       const delegate = new MockDelegate()
-      vi.spyOn(delegate, 'updateRecordingConfiguration').mockImplementation(() => {
+      mock.method(delegate, 'updateRecordingConfiguration', () => {
         throw new Error('The delegate failed to configure.')
       })
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const active = mock.method(delegate, 'updateRecordingActive')
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const state = camera.serialize()!
       state.recordingManagement = {
@@ -1003,22 +1035,20 @@ describe('camera controller characterization', () => {
 
       camera.deserialize(state)
 
-      expect(active.mock.calls).toEqual([
+      assert.deepEqual(callArguments(active), [
         [true],
       ])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('Failed to properly initialize CameraRecordingDelegate from persistent storage: Error: The delegate failed to configure.'),
-        ],
-      ])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('Failed to properly initialize CameraRecordingDelegate from persistent storage: Error: The delegate failed to configure.'))
     })
 
     it('logs a delegate that throws at the report and keeps the restore when it restores the operating-mode slice', () => {
       const delegate = new MockDelegate()
-      const active = vi.spyOn(delegate, 'updateRecordingActive').mockImplementation(() => {
+      const active = mock.method(delegate, 'updateRecordingActive', () => {
         throw new Error('The delegate failed to update recording active.')
       })
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const state = camera.serialize()!
       state.recordingManagement = {
@@ -1032,48 +1062,45 @@ describe('camera controller characterization', () => {
 
       camera.deserialize(state)
 
-      expect(active).toHaveBeenCalledTimes(1)
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraRecordingDelegate failed to update state after a restore: Error: The delegate failed to update recording active.'),
-        ],
-      ])
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+      assert.equal(active.mock.callCount(), 1)
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraRecordingDelegate failed to update state after a restore: Error: The delegate failed to update recording active.'))
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
     })
 
     it('tells the delegate the configuration alone for a legacy layout without recording active, and recording active at the first recording', async () => {
       const delegate = new MockDelegate()
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
-      const request = vi.spyOn(delegate, 'handleRecordingStreamRequest')
+      const calls = recordingCalls(delegate)
       const camera = adoptedActiveCamera(delegate)
 
       camera.deserialize(legacyLayoutWithoutRecordingActive(camera))
 
-      expect(configuration).toHaveBeenCalledTimes(1)
-      expect(active).not.toHaveBeenCalled()
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+      assert.deepEqual(calls, [
+        ['updateRecordingConfiguration', calls[0]?.[1]],
+      ])
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
 
       await recordAndAcknowledge(camera)
 
-      expect(active.mock.calls).toEqual([
-        [true],
+      assert.deepEqual(calls, [
+        ['updateRecordingConfiguration', calls[0]?.[1]],
+        ['updateRecordingActive', true],
+        ['handleRecordingStreamRequest', OPEN_MESSAGE.streamId, calls[2]?.[2]],
       ])
-      expect(configuration.mock.invocationCallOrder[0]).toBeLessThan(active.mock.invocationCallOrder[0])
-      expect(active.mock.invocationCallOrder[0]).toBeLessThan(request.mock.invocationCallOrder[0])
     })
 
     it('reports no recording state for a legacy layout without recording active over a camera with recording off', () => {
       const delegate = new MockDelegate()
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const configuration = mock.method(delegate, 'updateRecordingConfiguration')
+      const active = mock.method(delegate, 'updateRecordingActive')
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
 
       camera.deserialize(legacyLayoutWithoutRecordingActive(camera))
 
-      expect(configuration).toHaveBeenCalledTimes(1)
-      expect(active).not.toHaveBeenCalled()
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+      assert.equal(configuration.mock.callCount(), 1)
+      assert.equal(active.mock.callCount(), 0)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
     })
 
     it('restores every other operating-mode field and mirrors the camera state onto the sensors from a legacy layout without recording active', () => {
@@ -1090,12 +1117,12 @@ describe('camera controller characterization', () => {
 
       camera.deserialize(state)
 
-      expect(recording.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value).toBe(Characteristic.RecordingAudioActive.ENABLE)
-      expect(recording.operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value).toBe(Characteristic.EventSnapshotsActive.DISABLE)
-      expect(recording.operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).value).toBe(Characteristic.PeriodicSnapshotsActive.DISABLE)
-      expect(recording.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value).toBe(Characteristic.HomeKitCameraActive.OFF)
-      expect(camera.motionService!.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
-      expect(camera.occupancyService!.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
+      assert.equal(recording.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value, Characteristic.RecordingAudioActive.ENABLE)
+      assert.equal(recording.operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value, Characteristic.EventSnapshotsActive.DISABLE)
+      assert.equal(recording.operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).value, Characteristic.PeriodicSnapshotsActive.DISABLE)
+      assert.equal(recording.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value, Characteristic.HomeKitCameraActive.OFF)
+      assert.equal(camera.motionService!.getCharacteristic(Characteristic.StatusActive).value, false)
+      assert.equal(camera.occupancyService!.getCharacteristic(Characteristic.StatusActive).value, false)
     })
 
     it('restores the camera off beside every other field at its default and mirrors it onto the sensors from a legacy layout without recording active', () => {
@@ -1109,25 +1136,25 @@ describe('camera controller characterization', () => {
 
       camera.deserialize(state)
 
-      expect(recording.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value).toBe(Characteristic.RecordingAudioActive.DISABLE)
-      expect(recording.operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value).toBe(Characteristic.EventSnapshotsActive.ENABLE)
-      expect(recording.operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).value).toBe(Characteristic.PeriodicSnapshotsActive.ENABLE)
-      expect(recording.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value).toBe(Characteristic.HomeKitCameraActive.OFF)
-      expect(camera.motionService!.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
-      expect(camera.occupancyService!.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
+      assert.equal(recording.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value, Characteristic.RecordingAudioActive.DISABLE)
+      assert.equal(recording.operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value, Characteristic.EventSnapshotsActive.ENABLE)
+      assert.equal(recording.operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).value, Characteristic.PeriodicSnapshotsActive.ENABLE)
+      assert.equal(recording.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value, Characteristic.HomeKitCameraActive.OFF)
+      assert.equal(camera.motionService!.getCharacteristic(Characteristic.StatusActive).value, false)
+      assert.equal(camera.occupancyService!.getCharacteristic(Characteristic.StatusActive).value, false)
     })
 
     it('fires a change for every value a restore writes, unchanged values included', () => {
       const camera = configured()
-      const homeKitCameraActive = vi.fn()
-      const statusActive = vi.fn()
+      const homeKitCameraActive = mock.fn()
+      const statusActive = mock.fn()
       camera.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).on(CharacteristicEventTypes.CHANGE, homeKitCameraActive)
       camera.motionService!.getCharacteristic(Characteristic.StatusActive).on(CharacteristicEventTypes.CHANGE, statusActive)
 
       camera.deserialize(camera.serialize()!)
 
-      expect(homeKitCameraActive).toHaveBeenCalledTimes(1)
-      expect(statusActive).toHaveBeenCalledTimes(1)
+      assert.equal(homeKitCameraActive.mock.callCount(), 1)
+      assert.equal(statusActive.mock.callCount(), 1)
     })
 
     it('forces every stream on when saved recording state meets a camera without recording', () => {
@@ -1136,15 +1163,15 @@ describe('camera controller characterization', () => {
         stream.service.updateCharacteristic(Characteristic.Active, false)
       }
       const camera = configured(legacyOptions({ recording: undefined }))
-      const stateChange = vi.fn()
+      const stateChange = mock.fn()
       camera.setupStateChangeDelegate(stateChange)
 
       camera.deserialize(recordingCamera.serialize()!)
 
       for (const stream of camera.streamManagements) {
-        expect(stream.service.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+        assert.equal(stream.service.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
       }
-      expect(stateChange).toHaveBeenCalled()
+      assert.ok(stateChange.mock.callCount() > 0)
     })
 
     it('drops the saves a camera restore requests and saves its layout at the next change', () => {
@@ -1176,14 +1203,14 @@ describe('camera controller characterization', () => {
       ])
 
       // @ts-expect-error: private access
-      expect(storage.controllerData.camera.data).toEqual(record)
+      assert.deepEqual(storage.controllerData.camera.data, record)
 
       controller.recordingManagement!.operatingModeService.updateCharacteristic(Characteristic.EventSnapshotsActive, true)
 
       // @ts-expect-error: private access
-      expect(storage.controllerData.camera.data).toEqual(controller.serialize())
+      assert.deepEqual(storage.controllerData.camera.data, controller.serialize())
       // @ts-expect-error: private access
-      expect(storage.controllerData.camera.data.operatingMode).toEqual({
+      assert.deepEqual(storage.controllerData.camera.data.operatingMode, {
         recordingActive: false,
         recordingAudioActive: true,
         eventSnapshotsActive: true,
@@ -1191,12 +1218,14 @@ describe('camera controller characterization', () => {
         periodicSnapshotsActive: true,
       })
       // @ts-expect-error: private access
-      expect(storage.controllerData.camera.data.recordingManagement).toEqual({
-        configurationHash: {
-          algorithm: 'sha256',
-          hash: expect.any(String),
-        },
+      const { recordingManagement } = storage.controllerData.camera.data
+      const { hash } = recordingManagement.configurationHash
+
+      assert.deepEqual(recordingManagement, {
+        configurationHash: { algorithm: 'sha256', hash },
+        selectedConfiguration: undefined,
       })
+      assert.equal(typeof hash, 'string')
     })
 
     // The state a camera switched off with a recording configuration selected stores.
@@ -1212,7 +1241,7 @@ describe('camera controller characterization', () => {
 
     // What a camera stores once its accessory's storage has restored the given state over it, as the disk holds that state, and the warnings the restore printed.
     function restoredOver(data: unknown): { state: CameraControllerState, warnings: unknown[][] } {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const storage = new ControllerStorage(new Accessory('Camera', uuid.generate('camera-characterization-partial')))
       const camera = configured()
       storage.trackController(camera)
@@ -1229,7 +1258,7 @@ describe('camera controller characterization', () => {
 
       return {
         state: camera.serialize()!,
-        warnings: warn.mock.calls,
+        warnings: callArguments(warn),
       }
     }
 
@@ -1266,10 +1295,10 @@ describe('camera controller characterization', () => {
           streamManagements,
         })
 
-        expect(warnings).toEqual([])
-        expect(state.operatingMode!.homeKitCameraActive).toBe(false)
-        expect(state.recordingManagement!.selectedConfiguration).toBe(SELECTED_CONFIGURATION)
-        expect(state.streamManagements.map(stream => stream.active)).toEqual(active)
+        assert.deepEqual(warnings, [])
+        assert.equal(state.operatingMode!.homeKitCameraActive, false)
+        assert.equal(state.recordingManagement!.selectedConfiguration, SELECTED_CONFIGURATION)
+        assert.deepEqual(state.streamManagements.map(stream => stream.active), active)
       })
     }
 
@@ -1305,15 +1334,15 @@ describe('camera controller characterization', () => {
           },
         })
 
-        expect(warnings).toEqual([])
-        expect(state.operatingMode!.homeKitCameraActive).toBe(false)
-        expect(state.recordingManagement!.selectedConfiguration).toBeUndefined()
+        assert.deepEqual(warnings, [])
+        assert.equal(state.operatingMode!.homeKitCameraActive, false)
+        assert.equal(state.recordingManagement!.selectedConfiguration, undefined)
       })
     }
 
     // A write of this text is refused as one that is not canonical base64, and a restore reads it as it was stored.
     it('restores a stored selected configuration in base64 without its padding, its recording left on', () => {
-      const configuration = vi.spyOn(MockDelegate.prototype, 'updateRecordingConfiguration')
+      const configuration = mock.method(MockDelegate.prototype, 'updateRecordingConfiguration')
       const selectedConfiguration = SELECTED_CONFIGURATION.replace(/=+$/, '')
       const stored = storedState()
       const { state, warnings } = restoredOver({
@@ -1322,21 +1351,18 @@ describe('camera controller characterization', () => {
         recordingManagement: { ...stored.recordingManagement!, selectedConfiguration },
       })
 
-      expect(warnings).toEqual([])
-      expect(state.operatingMode!.recordingActive).toBe(true)
-      expect(state.recordingManagement!.selectedConfiguration).toBe(selectedConfiguration)
-      expect(configuration.mock.calls).toEqual([
-        [
-          expect.objectContaining({ prebufferLength: 4000 }),
-        ],
-      ])
+      assert.deepEqual(warnings, [])
+      assert.equal(state.operatingMode!.recordingActive, true)
+      assert.equal(state.recordingManagement!.selectedConfiguration, selectedConfiguration)
+
+      assert.partialDeepStrictEqual(onlyArgument(configuration), { prebufferLength: 4000 })
     })
   })
 
   describe('reset and unpair', () => {
     it('turns recording off for a restart and the recording gate after a factory reset', async () => {
       const delegate = new MockDelegate()
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const active = mock.method(delegate, 'updateRecordingActive')
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const characteristic = camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
 
@@ -1344,14 +1370,16 @@ describe('camera controller characterization', () => {
       await settle()
       camera.handleFactoryReset()
 
-      expect(characteristic.value).toBe(Characteristic.Active.INACTIVE)
-      expect(restartedRecordingActive(camera)).toBe(Characteristic.Active.INACTIVE)
-      expect(openRecording(camera)).toHaveBeenLastCalledWith(...refusal(HDSProtocolSpecificErrorReason.NOT_ALLOWED))
+      assert.equal(characteristic.value, Characteristic.Active.INACTIVE)
+      assert.equal(restartedRecordingActive(camera), Characteristic.Active.INACTIVE)
+      assert.deepEqual(openRecording(camera).mock.calls.at(-1)?.arguments, [
+        ...refusal(HDSProtocolSpecificErrorReason.NOT_ALLOWED),
+      ])
 
       characteristic.setValue(true)
       await settle()
 
-      expect(active.mock.calls).toEqual([
+      assert.deepEqual(callArguments(active), [
         [true],
         [false],
         [true],
@@ -1360,49 +1388,51 @@ describe('camera controller characterization', () => {
 
     it('fires a change for every value a factory reset writes, unchanged values included', () => {
       const camera = configured()
-      const homeKitCameraActive = vi.fn()
-      const motionStatus = vi.fn()
-      const occupancyStatus = vi.fn()
+      const homeKitCameraActive = mock.fn()
+      const motionStatus = mock.fn()
+      const occupancyStatus = mock.fn()
       camera.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).on(CharacteristicEventTypes.CHANGE, homeKitCameraActive)
       camera.motionService!.getCharacteristic(Characteristic.StatusActive).on(CharacteristicEventTypes.CHANGE, motionStatus)
       camera.occupancyService!.getCharacteristic(Characteristic.StatusActive).on(CharacteristicEventTypes.CHANGE, occupancyStatus)
 
       camera.handleFactoryReset()
 
-      expect(homeKitCameraActive).toHaveBeenCalledTimes(1)
-      expect(motionStatus).toHaveBeenCalledTimes(1)
-      expect(occupancyStatus).toHaveBeenCalledTimes(1)
+      assert.equal(homeKitCameraActive.mock.callCount(), 1)
+      assert.equal(motionStatus.mock.callCount(), 1)
+      assert.equal(occupancyStatus.mock.callCount(), 1)
     })
 
     it('turns recording on for a restart, the recording gate and the delegate after a plugin update', () => {
       const delegate = new MockDelegate()
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const active = mock.method(delegate, 'updateRecordingActive')
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
 
       camera.recordingManagement!.recordingManagementService.updateCharacteristic(Characteristic.Active, true)
 
-      expect(restartedRecordingActive(camera)).toBe(Characteristic.Active.ACTIVE)
-      expect(openRecording(camera)).toHaveBeenLastCalledWith(...refusal(HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION))
-      expect(active.mock.calls).toEqual([
+      assert.equal(restartedRecordingActive(camera), Characteristic.Active.ACTIVE)
+      assert.deepEqual(openRecording(camera).mock.calls.at(-1)?.arguments, [
+        ...refusal(HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION),
+      ])
+      assert.deepEqual(callArguments(active), [
         [true],
       ])
     })
 
     it('reads recording on for a restart and the recording gate when it adopts an active recording service', () => {
       const delegate = new MockDelegate()
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const active = mock.method(delegate, 'updateRecordingActive')
       const camera = adoptedActiveCamera(delegate)
 
-      expect(restartedRecordingActive(camera)).toBe(Characteristic.Active.ACTIVE)
-      expect(openRecording(camera)).toHaveBeenLastCalledWith(...refusal(HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION))
-      expect(active).not.toHaveBeenCalled()
+      assert.equal(restartedRecordingActive(camera), Characteristic.Active.ACTIVE)
+      assert.deepEqual(openRecording(camera).mock.calls.at(-1)?.arguments, [
+        ...refusal(HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION),
+      ])
+      assert.equal(active.mock.callCount(), 0)
     })
 
     it('tells the delegate recording active once at the first recording when it adopts an active recording service', async () => {
       const delegate = new MockDelegate()
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
-      const request = vi.spyOn(delegate, 'handleRecordingStreamRequest')
+      const calls = recordingCalls(delegate)
       const camera = adoptedActiveCamera(delegate)
       camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
       await settle()
@@ -1410,21 +1440,21 @@ describe('camera controller characterization', () => {
       await recordAndAcknowledge(camera)
       await recordAndAcknowledge(camera)
 
-      expect(active.mock.calls).toEqual([
-        [true],
+      assert.deepEqual(calls, [
+        ['updateRecordingConfiguration', calls[0]?.[1]],
+        ['updateRecordingActive', true],
+        ['handleRecordingStreamRequest', OPEN_MESSAGE.streamId, calls[2]?.[2]],
+        ['handleRecordingStreamRequest', OPEN_MESSAGE.streamId, calls[3]?.[2]],
       ])
-      expect(request).toHaveBeenCalledTimes(2)
-      expect(configuration.mock.invocationCallOrder[0]).toBeLessThan(active.mock.invocationCallOrder[0])
-      expect(active.mock.invocationCallOrder[0]).toBeLessThan(request.mock.invocationCallOrder[0])
     })
 
     it('tells a throwing delegate recording active once, logs its throw and lets each recording through', async () => {
       const delegate = new MockDelegate()
-      const active = vi.spyOn(delegate, 'updateRecordingActive').mockImplementation(() => {
+      const active = mock.method(delegate, 'updateRecordingActive', () => {
         throw new Error('The delegate failed to update recording active.')
       })
-      const request = vi.spyOn(delegate, 'handleRecordingStreamRequest')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const request = mock.method(delegate, 'handleRecordingStreamRequest')
+      const error = mock.method(console, 'error', () => undefined)
       const camera = adoptedActiveCamera(delegate)
       camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
       await settle()
@@ -1432,13 +1462,11 @@ describe('camera controller characterization', () => {
       await recordAndAcknowledge(camera)
       await recordAndAcknowledge(camera)
 
-      expect(active).toHaveBeenCalledTimes(1)
-      expect(request).toHaveBeenCalledTimes(2)
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraRecordingDelegate failed to update state before a recording request: Error: The delegate failed to update recording active.'),
-        ],
-      ])
+      assert.equal(active.mock.callCount(), 1)
+      assert.equal(request.mock.callCount(), 2)
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraRecordingDelegate failed to update state before a recording request: Error: The delegate failed to update recording active.'))
     })
 
     it('resets the operating mode and purges the record when the last pairing goes', () => {
@@ -1452,11 +1480,11 @@ describe('camera controller characterization', () => {
       // @ts-expect-error: private access
       accessory.handleAccessoryUnpairedForControllers()
 
-      expect(operatingMode.getCharacteristic(Characteristic.HomeKitCameraActive).value).toBe(Characteristic.HomeKitCameraActive.ON)
-      expect(operatingMode.getCharacteristic(Characteristic.EventSnapshotsActive).value).toBe(1)
-      expect(camera.motionService!.getCharacteristic(Characteristic.StatusActive).value).toBe(true)
+      assert.equal(operatingMode.getCharacteristic(Characteristic.HomeKitCameraActive).value, Characteristic.HomeKitCameraActive.ON)
+      assert.equal(operatingMode.getCharacteristic(Characteristic.EventSnapshotsActive).value, 1)
+      assert.equal(camera.motionService!.getCharacteristic(Characteristic.StatusActive).value, true)
       // @ts-expect-error: private access
-      expect(accessory.controllerStorage.controllerData.camera).toBeUndefined()
+      assert.equal(accessory.controllerStorage.controllerData.camera, undefined)
     })
 
     it('leaves no listener of a stream the camera removed, a read of its selected configuration reaching the characteristic alone', async () => {
@@ -1469,9 +1497,11 @@ describe('camera controller characterization', () => {
       accessory.removeController(camera)
       stream.selectedConfiguration = 'selected'
 
-      await expect(selected.handleGetRequest()).resolves.toBe(selected.value)
-      expect(selected.value).not.toBe('selected')
-      expect([CharacteristicEventTypes.GET, CharacteristicEventTypes.SET].map(event => selected.listenerCount(event))).toEqual([0, 0])
+      const { value } = selected
+
+      assert.equal(await selected.handleGetRequest(), value)
+      assert.notEqual(selected.value, 'selected')
+      assert.deepEqual([CharacteristicEventTypes.GET, CharacteristicEventTypes.SET].map(event => selected.listenerCount(event)), [0, 0])
     })
 
     it('keeps the record purged while a removed camera resets', () => {
@@ -1481,16 +1511,16 @@ describe('camera controller characterization', () => {
 
       camera.recordingManagement!.operatingModeService.updateCharacteristic(Characteristic.EventSnapshotsActive, false)
       // @ts-expect-error: private access
-      expect(accessory.controllerStorage.controllerData.camera).toBeDefined()
+      assert.notEqual(accessory.controllerStorage.controllerData.camera, undefined)
 
       accessory.removeController(camera)
 
       // @ts-expect-error: private access
-      expect(accessory.controllerStorage.controllerData.camera).toBeUndefined()
+      assert.equal(accessory.controllerStorage.controllerData.camera, undefined)
     })
 
     it('resets and saves a camera whose stored state fails to restore', () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const accessory = new Accessory('Camera', uuid.generate('camera-characterization-unreadable'))
       const storage = new ControllerStorage(accessory)
       const controller = configured()
@@ -1505,11 +1535,13 @@ describe('camera controller characterization', () => {
         },
       ])
 
-      expect(warn).toHaveBeenCalledTimes(1)
-      expect(controller.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value)
-        .toBe(Characteristic.HomeKitCameraActive.ON)
+      assert.equal(warn.mock.callCount(), 1)
+      assert.equal(
+        controller.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value,
+        Characteristic.HomeKitCameraActive.ON,
+      )
       // @ts-expect-error: private access
-      expect(storage.controllerData.camera.data).toEqual(controller.serialize())
+      assert.deepEqual(storage.controllerData.camera.data, controller.serialize())
     })
 
     it('comes back with recording when the same instance is configured again', () => {
@@ -1521,9 +1553,9 @@ describe('camera controller characterization', () => {
 
       second.configureController(camera)
 
-      expect(camera.recordingManagement).toBeDefined()
-      expect(camera.streamManagements).toHaveLength(2)
-      expect(camera.serialize()!.operatingMode).toBeDefined()
+      assert.notEqual(camera.recordingManagement, undefined)
+      assert.equal(camera.streamManagements.length, 2)
+      assert.notEqual(camera.serialize()!.operatingMode, undefined)
     })
 
     it('builds a new motion sensor when the same instance is configured again, holding none between its removal and the second configure', () => {
@@ -1534,14 +1566,14 @@ describe('camera controller characterization', () => {
 
       first.removeController(camera)
 
-      expect(camera.motionService).toBeUndefined()
+      assert.equal(camera.motionService, undefined)
 
       const second = new Accessory('Second', uuid.generate('camera-characterization-second'))
       second.configureController(camera)
 
-      expect(sensor).toBeDefined()
-      expect(camera.motionService).toBeDefined()
-      expect(camera.motionService).not.toBe(sensor)
+      assert.notEqual(sensor, undefined)
+      assert.notEqual(camera.motionService, undefined)
+      assert.notEqual(camera.motionService, sensor)
     })
 
     it('fires a change on Mute at each call of the plugin\'s setter and no mute event, and leaves Mute muted at a factory reset that unmutes the field, on a '
@@ -1561,13 +1593,13 @@ describe('camera controller characterization', () => {
       camera.setMicrophoneMuted(true)
       camera.handleFactoryReset()
 
-      expect(heard).toEqual([
+      assert.deepEqual(heard, [
         'change true',
         'change true',
       ])
-      expect(mute.value).toBe(true)
+      assert.equal(mute.value, true)
       // @ts-expect-error: private access
-      expect(camera.microphoneMuted).toBe(false)
+      assert.equal(camera.microphoneMuted, false)
     })
   })
 
@@ -1590,104 +1622,103 @@ describe('camera controller characterization', () => {
     it('logs a delegate that rejects at a write of Active and keeps the write', async () => {
       const delegate = new MockDelegate()
       delegate.updateRecordingActive = rejectsWith('The delegate failed to update recording active.')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const characteristic = camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
 
       characteristic.setValue(true)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraRecordingDelegate failed to update state at a write of Active: Error: The delegate failed to update recording active.'),
-        ],
-      ])
-      expect(characteristic.value).toBe(Characteristic.Active.ACTIVE)
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraRecordingDelegate failed to update state at a write of Active: Error: The delegate failed to update recording active.'))
+      assert.equal(characteristic.value, Characteristic.Active.ACTIVE)
     })
 
     it('logs a delegate that rejects without a reason at a write of Active and keeps the write', async () => {
       const delegate = new MockDelegate()
       // eslint-disable-next-line prefer-promise-reject-errors -- a plugin rejecting with no reason
       delegate.updateRecordingActive = () => Promise.reject()
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const characteristic = camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
 
       characteristic.setValue(true)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
+      assert.deepEqual(unhandled, [])
+      assert.deepEqual(callArguments(error), [
         ['CameraRecordingDelegate failed to update state at a write of Active: undefined'],
       ])
-      expect(characteristic.value).toBe(Characteristic.Active.ACTIVE)
+      assert.equal(characteristic.value, Characteristic.Active.ACTIVE)
     })
 
     it('answers a write of Active whose delegate throws with a communication failure and stores a retry that reaches the delegate', async () => {
       const delegate = new MockDelegate()
-      const active = vi.spyOn(delegate, 'updateRecordingActive').mockImplementationOnce(() => {
+      const active = mock.method(delegate, 'updateRecordingActive')
+      active.mock.mockImplementationOnce(() => {
         throw new Error('The delegate failed to update recording active.')
       })
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const characteristic = camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
 
-      await expect(characteristic.handleSetRequest(Characteristic.Active.ACTIVE)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.value).toBe(Characteristic.Active.INACTIVE)
+      await assert.rejects(characteristic.handleSetRequest(Characteristic.Active.ACTIVE), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(characteristic.value, Characteristic.Active.INACTIVE)
 
-      await expect(characteristic.handleSetRequest(Characteristic.Active.ACTIVE)).resolves.toBeUndefined()
+      assert.equal(await characteristic.handleSetRequest(Characteristic.Active.ACTIVE), undefined)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([])
-      expect(active.mock.calls).toEqual([
+      assert.deepEqual(unhandled, [])
+      assert.deepEqual(callArguments(error), [])
+      assert.deepEqual(callArguments(active), [
         [true],
         [true],
       ])
-      expect(characteristic.value).toBe(Characteristic.Active.ACTIVE)
+      assert.equal(characteristic.value, Characteristic.Active.ACTIVE)
     })
 
     it('answers a write turning Active off whose delegate throws with a communication failure and stores a retry that reaches the delegate', async () => {
       const delegate = new MockDelegate()
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const active = mock.method(delegate, 'updateRecordingActive')
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const characteristic = camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
       await characteristic.handleSetRequest(Characteristic.Active.ACTIVE)
-      active.mockImplementationOnce(() => {
+      active.mock.mockImplementationOnce(() => {
         throw new Error('The delegate failed to update recording active.')
       })
 
-      await expect(characteristic.handleSetRequest(Characteristic.Active.INACTIVE)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.value).toBe(Characteristic.Active.ACTIVE)
+      await assert.rejects(characteristic.handleSetRequest(Characteristic.Active.INACTIVE), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(characteristic.value, Characteristic.Active.ACTIVE)
 
-      await expect(characteristic.handleSetRequest(Characteristic.Active.INACTIVE)).resolves.toBeUndefined()
+      assert.equal(await characteristic.handleSetRequest(Characteristic.Active.INACTIVE), undefined)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([])
-      expect(active.mock.calls).toEqual([
+      assert.deepEqual(unhandled, [])
+      assert.deepEqual(callArguments(error), [])
+      assert.deepEqual(callArguments(active), [
         [true],
         [false],
         [false],
       ])
-      expect(characteristic.value).toBe(Characteristic.Active.INACTIVE)
+      assert.equal(characteristic.value, Characteristic.Active.INACTIVE)
     })
 
     it('tells a delegate that writes Active from inside its call at a write of Active once', async () => {
       const delegate = new MockDelegate()
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const service = camera.recordingManagement!.recordingManagementService
-      const active = vi.spyOn(delegate, 'updateRecordingActive').mockImplementation(() => {
+      const active = mock.method(delegate, 'updateRecordingActive', () => {
         service.updateCharacteristic(Characteristic.Active, true)
       })
 
-      await expect(service.getCharacteristic(Characteristic.Active).handleSetRequest(Characteristic.Active.ACTIVE)).resolves.toBeUndefined()
+      assert.equal(await service.getCharacteristic(Characteristic.Active).handleSetRequest(Characteristic.Active.ACTIVE), undefined)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(active.mock.calls).toEqual([
+      assert.deepEqual(unhandled, [])
+      assert.deepEqual(callArguments(active), [
         [true],
       ])
     })
@@ -1695,27 +1726,25 @@ describe('camera controller characterization', () => {
     it('logs a delegate that rejects at a plugin update of Active and keeps the update', async () => {
       const delegate = new MockDelegate()
       delegate.updateRecordingActive = rejectsWith('The delegate failed to update recording active.')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const characteristic = camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
 
       camera.recordingManagement!.recordingManagementService.updateCharacteristic(Characteristic.Active, true)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraRecordingDelegate failed to update state after an update of Active: Error: The delegate failed to update recording active.'),
-        ],
-      ])
-      expect(characteristic.value).toBe(Characteristic.Active.ACTIVE)
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraRecordingDelegate failed to update state after an update of Active: Error: The delegate failed to update recording active.'))
+      assert.equal(characteristic.value, Characteristic.Active.ACTIVE)
     })
 
     it('logs a delegate that rejects before the first recording request and lets the recording through', async () => {
       const delegate = new MockDelegate()
       delegate.updateRecordingActive = rejectsWith('The delegate failed to update recording active.')
-      const request = vi.spyOn(delegate, 'handleRecordingStreamRequest')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const request = mock.method(delegate, 'handleRecordingStreamRequest')
+      const error = mock.method(console, 'error', () => undefined)
       const camera = adoptedActiveCamera(delegate)
       camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
       await settle()
@@ -1723,20 +1752,18 @@ describe('camera controller characterization', () => {
       await recordAndAcknowledge(camera)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraRecordingDelegate failed to update state before a recording request: Error: The delegate failed to update recording active.'),
-        ],
-      ])
-      expect(request).toHaveBeenCalledTimes(1)
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraRecordingDelegate failed to update state before a recording request: Error: The delegate failed to update recording active.'))
+      assert.equal(request.mock.callCount(), 1)
     })
 
     it('logs a delegate that rejects at the report of a restore and keeps the restore', async () => {
       const delegate = new MockDelegate()
       delegate.updateRecordingActive = rejectsWith('The delegate failed to update recording active.')
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const configuration = mock.method(delegate, 'updateRecordingConfiguration')
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const state = camera.serialize()!
       state.recordingManagement = {
@@ -1751,84 +1778,81 @@ describe('camera controller characterization', () => {
       camera.deserialize(state)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraRecordingDelegate failed to update state after a restore: Error: The delegate failed to update recording active.'),
-        ],
-      ])
-      expect(configuration).toHaveBeenCalledTimes(1)
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraRecordingDelegate failed to update state after a restore: Error: The delegate failed to update recording active.'))
+      assert.equal(configuration.mock.callCount(), 1)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
     })
 
     it('logs a delegate that rejects at a write of the selected configuration and saves the configuration', async () => {
       const delegate = new MockDelegate()
       delegate.updateRecordingConfiguration = rejectsWith('The delegate failed to configure.')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
-      const stateChange = vi.fn()
+      const stateChange = mock.fn()
       camera.setupStateChangeDelegate(stateChange)
 
       camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining(
-            'CameraRecordingDelegate failed to update state at a write of the selected recording configuration: Error: The delegate failed to configure.',
-          ),
-        ],
-      ])
-      expect(stateChange).toHaveBeenCalledTimes(1)
-      expect(camera.serialize()!.recordingManagement!.selectedConfiguration).toBe(SELECTED_CONFIGURATION)
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes(
+        'CameraRecordingDelegate failed to update state at a write of the selected recording configuration: Error: The delegate failed to configure.',
+      ))
+      assert.equal(stateChange.mock.callCount(), 1)
+      assert.equal(camera.serialize()!.recordingManagement!.selectedConfiguration, SELECTED_CONFIGURATION)
     })
 
     it('answers a write of the selected configuration whose delegate throws with a communication failure and saves a retry that reaches the delegate', async () => {
       const delegate = new MockDelegate()
-      const configure = vi.spyOn(delegate, 'updateRecordingConfiguration').mockImplementationOnce(() => {
+      const configure = mock.method(delegate, 'updateRecordingConfiguration')
+      configure.mock.mockImplementationOnce(() => {
         throw new Error('The delegate failed to configure.')
       })
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const characteristic = camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
-      const stateChange = vi.fn()
+      const stateChange = mock.fn()
       camera.setupStateChangeDelegate(stateChange)
 
-      await expect(characteristic.handleSetRequest(SELECTED_CONFIGURATION)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(stateChange).not.toHaveBeenCalled()
-      expect(camera.serialize()!.recordingManagement!.selectedConfiguration).toBeUndefined()
+      await assert.rejects(characteristic.handleSetRequest(SELECTED_CONFIGURATION), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(stateChange.mock.callCount(), 0)
+      assert.equal(camera.serialize()!.recordingManagement!.selectedConfiguration, undefined)
 
-      await expect(characteristic.handleSetRequest(SELECTED_CONFIGURATION)).resolves.toBeUndefined()
+      assert.equal(await characteristic.handleSetRequest(SELECTED_CONFIGURATION), undefined)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([])
-      expect(configure).toHaveBeenCalledTimes(2)
-      expect(stateChange).toHaveBeenCalledTimes(1)
-      expect(camera.serialize()!.recordingManagement!.selectedConfiguration).toBe(SELECTED_CONFIGURATION)
+      assert.deepEqual(unhandled, [])
+      assert.deepEqual(callArguments(error), [])
+      assert.equal(configure.mock.callCount(), 2)
+      assert.equal(stateChange.mock.callCount(), 1)
+      assert.equal(camera.serialize()!.recordingManagement!.selectedConfiguration, SELECTED_CONFIGURATION)
     })
 
     it('tells a delegate that writes the selected configuration from inside its call at a write of it once', async () => {
       const delegate = new MockDelegate()
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const service = camera.recordingManagement!.recordingManagementService
-      const configure = vi.spyOn(delegate, 'updateRecordingConfiguration').mockImplementation(() => {
+      const configure = mock.method(delegate, 'updateRecordingConfiguration', () => {
         service.setCharacteristic(Characteristic.SelectedCameraRecordingConfiguration, SELECTED_CONFIGURATION)
       })
 
-      await expect(service.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).handleSetRequest(SELECTED_CONFIGURATION)).resolves.toBeUndefined()
+      assert.equal(await service.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).handleSetRequest(SELECTED_CONFIGURATION), undefined)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(configure).toHaveBeenCalledTimes(1)
+      assert.deepEqual(unhandled, [])
+      assert.equal(configure.mock.callCount(), 1)
     })
 
     it('logs a delegate that rejects at the configuration replay of a restore and reports recording active', async () => {
       const delegate = new MockDelegate()
       delegate.updateRecordingConfiguration = rejectsWith('The delegate failed to configure.')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const active = mock.method(delegate, 'updateRecordingActive')
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
       const state = camera.serialize()!
       state.recordingManagement = {
@@ -1843,80 +1867,74 @@ describe('camera controller characterization', () => {
       camera.deserialize(state)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('Failed to properly initialize CameraRecordingDelegate from persistent storage: Error: The delegate failed to configure.'),
-        ],
-      ])
-      expect(active.mock.calls).toEqual([
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('Failed to properly initialize CameraRecordingDelegate from persistent storage: Error: The delegate failed to configure.'))
+      assert.deepEqual(callArguments(active), [
         [true],
       ])
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.ACTIVE)
     })
 
     it('logs a delegate that rejects at the recording report of a factory reset and completes the reset', async () => {
       const delegate = new MockDelegate()
       delegate.updateRecordingActive = rejectsWith('The delegate failed to update recording active.')
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const configuration = mock.method(delegate, 'updateRecordingConfiguration')
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
 
       camera.handleFactoryReset()
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraRecordingDelegate failed to update state after handleFactoryReset: Error: The delegate failed to update recording active.'),
-        ],
-      ])
-      expect(configuration.mock.calls).toEqual([
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraRecordingDelegate failed to update state after handleFactoryReset: Error: The delegate failed to update recording active.'))
+      assert.deepEqual(callArguments(configuration), [
         [undefined],
       ])
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
     })
 
     it('logs a delegate that rejects at the configuration report of a factory reset and completes the reset', async () => {
       const delegate = new MockDelegate()
       delegate.updateRecordingConfiguration = rejectsWith('The delegate failed to configure.')
-      const active = vi.spyOn(delegate, 'updateRecordingActive')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const active = mock.method(delegate, 'updateRecordingActive')
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
 
       camera.handleFactoryReset()
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraRecordingDelegate failed to update state after handleFactoryReset: Error: The delegate failed to configure.'),
-        ],
-      ])
-      expect(active.mock.calls).toEqual([
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraRecordingDelegate failed to update state after handleFactoryReset: Error: The delegate failed to configure.'))
+      assert.deepEqual(callArguments(active), [
         [false],
       ])
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
     })
 
     it('logs a delegate that throws a symbol at the recording report of a factory reset and completes the reset', () => {
       const delegate = new MockDelegate()
-      vi.spyOn(delegate, 'updateRecordingActive').mockImplementation(() => {
+      mock.method(delegate, 'updateRecordingActive', () => {
         throw Symbol('The delegate failed to update recording active.')
       })
-      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const configuration = mock.method(delegate, 'updateRecordingConfiguration')
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
 
       camera.handleFactoryReset()
 
-      expect(error.mock.calls).toEqual([
+      assert.deepEqual(callArguments(error), [
         ['CameraRecordingDelegate failed to update state after handleFactoryReset: Symbol(The delegate failed to update recording active.)'],
       ])
-      expect(configuration.mock.calls).toEqual([
+      assert.deepEqual(callArguments(configuration), [
         [undefined],
       ])
-      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+      assert.equal(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value, Characteristic.Active.INACTIVE)
     })
 
     it('logs a recording request that throws without an error and frees the camera for the next', async () => {
@@ -1925,18 +1943,18 @@ describe('camera controller characterization', () => {
         // eslint-disable-next-line no-throw-literal -- a plugin throwing something that is not an Error
         throw undefined
       }
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = adoptedActiveCamera(delegate)
       camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
       await settle()
       const connection = {
         remoteAddress: 'test',
-        on: vi.fn(),
-        removeListener: vi.fn(),
-        addProtocolHandler: vi.fn().mockReturnValue(true),
-        removeProtocolHandler: vi.fn(),
-        sendResponse: vi.fn(),
-        sendEvent: vi.fn(() => true),
+        on: mock.fn(),
+        removeListener: mock.fn(),
+        addProtocolHandler: mock.fn(() => true),
+        removeProtocolHandler: mock.fn(),
+        sendResponse: mock.fn(),
+        sendEvent: mock.fn(() => true),
         isConsideredClosed: () => false,
       }
 
@@ -1944,19 +1962,19 @@ describe('camera controller characterization', () => {
       camera.recordingManagement!.handleDataSendOpen(connection, 7, OPEN_MESSAGE)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
+      assert.deepEqual(unhandled, [])
+      assert.deepEqual(callArguments(error), [
         ['[HDS test] Encountered unexpected error for recording stream 1: undefined'],
       ])
       // @ts-expect-error: private access
-      expect(camera.recordingManagement!.recordingStreams.size).toBe(0)
+      assert.equal(camera.recordingManagement!.recordingStreams.size, 0)
     })
 
     it('logs a delegate that rejects when the hub acknowledges a recording and frees the camera for the next', async () => {
       const delegate = Object.assign(new MockDelegate(), {
         acknowledgeStream: rejectsWith('The delegate failed to acknowledge the recording.'),
       })
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = adoptedActiveCamera(delegate)
       camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
       await settle()
@@ -1964,14 +1982,12 @@ describe('camera controller characterization', () => {
       await recordAndAcknowledge(camera)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('[HDS test] CameraRecordingDelegate failed to handle closing the stream 1: Error: The delegate failed to acknowledge the recording.'),
-        ],
-      ])
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('[HDS test] CameraRecordingDelegate failed to handle closing the stream 1: Error: The delegate failed to acknowledge the recording.'))
       // @ts-expect-error: private access
-      expect(camera.recordingManagement!.recordingStreams.size).toBe(0)
+      assert.equal(camera.recordingManagement!.recordingStreams.size, 0)
     })
 
     it('logs a delegate that rejects after it answers a snapshot request and keeps the answer', async () => {
@@ -1980,116 +1996,105 @@ describe('camera controller characterization', () => {
         callback(undefined, MOCK_IMAGE)
         throw new Error('The delegate failed to publish the snapshot.')
       }
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
 
-      await expect(camera.handleSnapshotRequest(100, 100, 'test')).resolves.toBe(MOCK_IMAGE)
+      assert.equal(await camera.handleSnapshotRequest(100, 100, 'test'), MOCK_IMAGE)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('[test] Unhandled error thrown inside snapshot request handler: Error: The delegate failed to publish the snapshot.'),
-        ],
-      ])
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('[test] Unhandled error thrown inside snapshot request handler: Error: The delegate failed to publish the snapshot.'))
     })
 
     it('answers a snapshot request whose delegate throws with a communication failure', async () => {
       const delegate = new MockDelegate()
-      vi.spyOn(delegate, 'handleSnapshotRequest').mockImplementation(() => {
+      mock.method(delegate, 'handleSnapshotRequest', () => {
         throw new Error('The delegate failed to take a snapshot.')
       })
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const camera = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
 
-      await expect(camera.handleSnapshotRequest(100, 100, 'test')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      await assert.rejects(camera.handleSnapshotRequest(100, 100, 'test'), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringContaining('[test] Unhandled error thrown inside snapshot request handler: Error: The delegate failed to take a snapshot.'),
-        ],
-      ])
-      expect(error.mock.calls).toEqual([])
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(warn)
+      assert.ok(line.includes('[test] Unhandled error thrown inside snapshot request handler: Error: The delegate failed to take a snapshot.'))
+      assert.deepEqual(callArguments(error), [])
     })
 
     it('answers and logs a delegate that rejects at a stream preparation', async () => {
       const delegate = new MockDelegate()
       delegate.prepareStream = rejectsWith('The delegate failed to prepare the stream.')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const stream = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate)).streamManagements[0]
-      const callback = vi.fn()
+      const callback = mock.fn()
 
       // @ts-expect-error: private access
       stream.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, buildMockConnection())
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraStreamingDelegate failed to prepare a stream: Error: The delegate failed to prepare the stream.'),
-        ],
-      ])
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toEqual(new Error('The delegate failed to prepare the stream.'))
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraStreamingDelegate failed to prepare a stream: Error: The delegate failed to prepare the stream.'))
+      assert.equal(callback.mock.callCount(), 1)
+      assert.deepEqual(callback.mock.calls[0].arguments[0], new Error('The delegate failed to prepare the stream.'))
       // The stream is free again, its status 0 being StreamingStatus.AVAILABLE.
-      expect(stream.streamStatus).toBe(0)
+      assert.equal(stream.streamStatus, 0)
     })
 
     it('answers and logs a delegate that rejects at a stream request that ends a session', async () => {
       const delegate = new MockDelegate()
       delegate.handleStreamRequest = rejectsWith('The delegate failed to stop the stream.')
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const stream = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate)).streamManagements[0]
       stream.sessionIdentifier = SESSION_ID
 
-      await expect(stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleSetRequest(END_SESSION))
-        .rejects
-        .toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      await assert.rejects(
+        stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleSetRequest(END_SESSION),
+        (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+      )
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraStreamingDelegate failed to handle a stop stream request: Error: The delegate failed to stop the stream.'),
-        ],
-      ])
-      expect(stream.sessionIdentifier).toBeUndefined()
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraStreamingDelegate failed to handle a stop stream request: Error: The delegate failed to stop the stream.'))
+      assert.equal(stream.sessionIdentifier, undefined)
     })
 
     it('answers a write whose stream request throws with a communication failure', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const stream = configured().streamManagements[0]
       stream.sessionIdentifier = SESSION_ID
 
-      await expect(stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleSetRequest(END_SESSION))
-        .rejects
-        .toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      await assert.rejects(
+        stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleSetRequest(END_SESSION),
+        (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+      )
       await settle()
 
-      expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraStreamingDelegate failed to handle a stop stream request: Error: Unsupported!'),
-        ],
-      ])
-      expect(stream.sessionIdentifier).toBeUndefined()
+      assert.deepEqual(unhandled, [])
+
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraStreamingDelegate failed to handle a stop stream request: Error: Unsupported!'))
+      assert.equal(stream.sessionIdentifier, undefined)
     })
 
     it('logs a delegate that throws at the stream request a closed connection sends', () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const stream = configured().streamManagements[0]
 
       // @ts-expect-error: private access
-      expect(() => stream.activeConnectionClosedListener()).not.toThrow()
+      assert.doesNotThrow(() => stream.activeConnectionClosedListener())
 
-      expect(error.mock.calls).toEqual([
-        [
-          expect.stringContaining('CameraStreamingDelegate failed to handle a stop stream request: Error: Unsupported!'),
-        ],
-      ])
+      const line = onlyArgument(error)
+      assert.ok(line.includes('CameraStreamingDelegate failed to handle a stop stream request: Error: Unsupported!'))
     })
   })
 })

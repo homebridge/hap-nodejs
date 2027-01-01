@@ -1,4 +1,4 @@
-import type { Mock } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { ScriptedTierDelegate } from '../../test-utils/cameraFixtures.js'
 import type { SampleFixture } from '../../test-utils/mp4Fixtures.js'
@@ -6,11 +6,11 @@ import type { TierStream } from './StreamingOptions.js'
 import type { TierLoss } from './TierStandingJoin.js'
 import type { Tier, TierHolder } from './TierTable.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { afterEach, beforeEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import { disposableFor, disposedOf, FIRST_VIDEO_SENSOR, pendingStart, scriptedTierDelegate, streamsOf, tierSetOf } from '../../test-utils/cameraFixtures.js'
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { pictureSample, TIER_STREAM_PARAMETER_SETS, tierPicture, tierStreamFragment, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
@@ -24,6 +24,8 @@ import { TierHold, TierTable } from './TierTable.js'
 // A table of the fixture's tiers with a scripted delegate, and its video tier 1, which every row's members join.
 interface Rig {
   readonly delegate: ScriptedTierDelegate
+  // The name of the member behind each join, in the order the joins began.
+  readonly joins: string[]
   readonly table: TierTable
   readonly tier: Tier
 }
@@ -51,24 +53,29 @@ function rigged(): Rig {
 
   return {
     delegate,
+    joins: [],
     table,
     tier: table.videoTiers.get(1)!,
   }
 }
 
 // A member of the rig's tier: a leading one joins with no consumer for a recording, as the keeper does, and a view's joins with a frame consumer of the
-// picture, as a stream from away does.
-function member(rig: Rig, kind: 'leading' | 'view', signal?: AbortSignal): Member {
-  const { table, tier } = rig
-  const join = vi.fn((holder: TierHolder): TierHold => (kind === 'leading')
-    ? table.hold(tier, holder, 'recording')
-    : table.joinFrames(tier, 'video', holder, {
-        take: () => undefined,
-      }))
-  const failed = vi.fn<(wait: 'end' | 'start', error: unknown) => void>()
-  const leave = vi.fn<() => void>()
-  const lost = vi.fn<(loss: TierLoss) => void>()
-  const returned = vi.fn<() => void>()
+// picture, as a stream from away does. A member goes by its kind where a row gives it no name of its own.
+function member(rig: Rig, kind: 'leading' | 'view', { name = kind, signal }: { name?: string, signal?: AbortSignal } = {}): Member {
+  const { joins, table, tier } = rig
+  const join = mock.fn((holder: TierHolder): TierHold => {
+    joins.push(name)
+
+    return (kind === 'leading')
+      ? table.hold(tier, holder, 'recording')
+      : table.joinFrames(tier, 'video', holder, {
+          take: () => undefined,
+        })
+  })
+  const failed = mock.fn<(wait: 'end' | 'start', error: unknown) => void>()
+  const leave = mock.fn<() => void>()
+  const lost = mock.fn<(loss: TierLoss) => void>()
+  const returned = mock.fn<() => void>()
   const standing = new TierStandingJoin({
     asks: tier.asks,
     failed,
@@ -93,15 +100,16 @@ function member(rig: Rig, kind: 'leading' | 'view', signal?: AbortSignal): Membe
 }
 
 // Scripts the delegate's starts in order, the last script standing for every later start, and answers the moment of each start from this call, on the
-// faked clock. Each start registers a disposable bound to its stream, whose release a row reads as the demand's end.
+// faked clock. Each start adds its call to the delegate's list and registers a disposable bound to its stream, whose release a row reads as the demand's end.
 function startsScripted(delegate: ScriptedTierDelegate, ...scripts: StartScript[]): number[] {
   const moments: number[] = []
   const from = performance.now()
 
-  delegate.tierDemandStarted.mockImplementation(async (stream) => {
+  delegate.tierDemandStarted.mock.mockImplementation(async (stream) => {
     const script = scripts[Math.min(moments.length, scripts.length - 1)]
 
     moments.push(performance.now() - from)
+    delegate.calls.push({ name: 'start', stream })
     stream.use(disposableFor(delegate, stream))
 
     if (script === 'refuse') {
@@ -135,8 +143,8 @@ beforeEach(() => {
     fake: ['setTimeout', 'performance'],
   })
   fakeTimeoutSignals()
-  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  mock.method(console, 'warn', () => undefined)
+  mock.method(console, 'error', () => undefined)
 })
 
 afterEach(() => {
@@ -144,7 +152,7 @@ afterEach(() => {
     standing[Symbol.dispose]()
   }
 
-  vi.restoreAllMocks()
+  mock.reset()
   fakeTime.uninstall()
 })
 
@@ -157,7 +165,7 @@ describe('tierStandingJoin', () => {
       member(rig, 'view').standing.start()
       await fakeTime.advanceAsync(91000)
 
-      expect(starts).toEqual([
+      assert.deepEqual(starts, [
         0,
         1000,
         3000,
@@ -179,7 +187,11 @@ describe('tierStandingJoin', () => {
       second.standing.start()
       await fakeTime.advanceAsync(8000)
 
-      expect([starts, first.join.mock.calls.length, second.join.mock.calls.length]).toEqual([
+      assert.deepEqual([
+        starts,
+        first.join.mock.callCount(),
+        second.join.mock.callCount(),
+      ], [
         [0, 1000, 3000, 7000],
         4,
         4,
@@ -211,7 +223,7 @@ describe('tierStandingJoin', () => {
         stream.fail('The encoder stopped.')
         await fakeTime.advanceAsync(9000)
 
-        expect(starts).toEqual([0, 1000, 3000, 7000, next])
+        assert.deepEqual(starts, [0, 1000, 3000, 7000, next])
       })
     }
 
@@ -222,36 +234,36 @@ describe('tierStandingJoin', () => {
       member(rig, 'view').standing.start()
       await fakeTime.advanceAsync(16000)
 
-      expect(starts).toEqual([0, 1000, 3000, 7000, 8000])
+      assert.deepEqual(starts, [0, 1000, 3000, 7000, 8000])
     })
 
     it('runs the round for a member\'s first join on a free tier under an armed ask, the waiting member joined first and the new one beside it, one '
       + 'start in that turn and none at the old ask\'s moment', async () => {
       const rig = rigged()
       const starts = startsScripted(rig.delegate, 'refuse', 'pend')
-      const waiting = member(rig, 'view')
-      const fresh = member(rig, 'view')
+      const waiting = member(rig, 'view', { name: 'waiting' })
+      const fresh = member(rig, 'view', { name: 'fresh' })
 
       waiting.standing.start()
       await fakeTime.advanceAsync(500)
       fresh.standing.start()
 
       const inTurn = [
-        waiting.join.mock.calls.length,
-        fresh.join.mock.calls.length,
+        waiting.join.mock.callCount(),
+        fresh.join.mock.callCount(),
         [...starts],
-        waiting.join.mock.invocationCallOrder[1] < fresh.join.mock.invocationCallOrder[0],
+        [...rig.joins],
         rig.tier.asks.armed,
       ]
 
       await fakeTime.advanceAsync(1000)
 
-      expect([inTurn, starts]).toEqual([
+      assert.deepEqual([inTurn, starts], [
         [
           2,
           1,
           [0, 500],
-          true,
+          ['waiting', 'waiting', 'fresh'],
           false,
         ],
         [0, 500],
@@ -269,8 +281,6 @@ describe('tierStandingJoin', () => {
       fresh.standing.start()
 
       const inTurn = [
-        waiting.lost.mock.calls,
-        fresh.lost.mock.calls,
         rig.tier.asks.armed,
         waiting.standing.asking,
         fresh.standing.asking,
@@ -278,24 +288,22 @@ describe('tierStandingJoin', () => {
 
       await fakeTime.advanceAsync(2000)
 
-      expect([
+      assert.deepEqual([
+        callArguments(waiting.lost),
+        callArguments(fresh.lost),
         inTurn,
         starts,
-        waiting.join.mock.calls.length,
-        fresh.join.mock.calls.length,
-      ]).toEqual([
+        waiting.join.mock.callCount(),
+        fresh.join.mock.callCount(),
+      ], [
         [
-          [
-            ['refused'],
-            ['failed'],
-          ],
-          [
-            ['failed-at-join'],
-          ],
-          true,
-          true,
-          true,
+          ['refused'],
+          ['failed'],
         ],
+        [
+          ['failed-at-join'],
+        ],
+        [true, true, true],
         [0, 500, 2500],
         3,
         2,
@@ -313,7 +321,7 @@ describe('tierStandingJoin', () => {
       await fakeTime.advanceAsync(0)
 
       const other = rig.table.hold(rig.tier, {
-        tierFailed: vi.fn<() => void>(),
+        tierFailed: mock.fn<() => void>(),
       }, 'keepRunning')
 
       await fakeTime.advanceAsync(0)
@@ -323,14 +331,14 @@ describe('tierStandingJoin', () => {
 
       joining.standing.start()
 
-      expect([
-        waiting.join.mock.calls.length,
-        joining.join.mock.calls.length,
+      assert.deepEqual([
+        waiting.join.mock.callCount(),
+        joining.join.mock.callCount(),
         streamsOf(rig.delegate).length,
-        joining.lost.mock.calls,
-        joining.leave.mock.calls.length,
+        callArguments(joining.lost),
+        joining.leave.mock.callCount(),
         rig.tier.asks.armed,
-      ]).toEqual([1, 1, 2, [], 1, true])
+      ], [1, 1, 2, [], 1, true])
 
       other.release()
     })
@@ -343,14 +351,13 @@ describe('tierStandingJoin', () => {
 
       const [stream] = streamsOf(rig.delegate)
 
-      expect([
-        leading.join.mock.calls.length,
+      assert.deepEqual([
+        leading.join.mock.callCount(),
         streamsOf(rig.delegate).length,
         stream.reason,
         leading.standing.hold !== undefined,
         leading.standing.asking,
-      ])
-        .toEqual([1, 1, 'recording', true, false])
+      ], [1, 1, 'recording', true, false])
     })
 
     it('runs an armed ask\'s round at once at an immediate ask, its wait started over, and none at the old ask\'s moment', async () => {
@@ -362,7 +369,7 @@ describe('tierStandingJoin', () => {
       rig.tier.asks.askNow()
       await fakeTime.advanceAsync(1500)
 
-      expect(starts).toEqual([0, 1000, 1500, 2500])
+      assert.deepEqual(starts, [0, 1000, 1500, 2500])
     })
 
     it('starts the wait over at an immediate ask with no ask armed, joining nothing', async () => {
@@ -374,12 +381,12 @@ describe('tierStandingJoin', () => {
       await fakeTime.advanceAsync(3000)
       rig.tier.asks.askNow()
 
-      const joins = view.join.mock.calls.length
+      const joins = view.join.mock.callCount()
 
       streamsOf(rig.delegate).at(-1)!.fail('The encoder stopped.')
       await fakeTime.advanceAsync(4000)
 
-      expect([joins, starts]).toEqual([
+      assert.deepEqual([joins, starts], [
         3,
         [0, 1000, 3000, 4000],
       ])
@@ -398,7 +405,7 @@ describe('tierStandingJoin', () => {
       member(rig, 'view').standing.start()
       await fakeTime.advanceAsync(60000)
 
-      expect(starts).toEqual([
+      assert.deepEqual(starts, [
         0,
         1000,
         3000,
@@ -435,7 +442,7 @@ describe('tierStandingJoin', () => {
         member(rig, 'view').standing.start()
         await fakeTime.advanceAsync(next)
 
-        expect(starts.slice(6)).toEqual([31000 + free, 31000 + free + next])
+        assert.deepEqual(starts.slice(6), [31000 + free, 31000 + free + next])
       })
     }
 
@@ -456,7 +463,7 @@ describe('tierStandingJoin', () => {
       member(rig, 'view').standing.start()
       await fakeTime.advanceAsync(30000)
 
-      expect(starts).toEqual([
+      assert.deepEqual(starts, [
         0,
         1000,
         3000,
@@ -474,7 +481,7 @@ describe('tierStandingJoin', () => {
       pendingStart(rig.delegate)
 
       const other = rig.table.hold(rig.tier, {
-        tierFailed: vi.fn<() => void>(),
+        tierFailed: mock.fn<() => void>(),
       }, 'keepRunning')
 
       // One member's end leaves the others' ask armed: the other waiting member joins at its moment.
@@ -491,7 +498,10 @@ describe('tierStandingJoin', () => {
 
       await fakeTime.advanceAsync(1000)
 
-      const joined = [first.join.mock.calls.length, second.join.mock.calls.length]
+      const joined = [
+        first.join.mock.callCount(),
+        second.join.mock.callCount(),
+      ]
 
       // The last waiting member's end clears the ask while a member stands, and leaves the wait doubled.
       const holding = member(rig, 'view')
@@ -505,11 +515,11 @@ describe('tierStandingJoin', () => {
       holding.standing.lose()
       await fakeTime.advanceAsync(3999)
 
-      const beforeDoubled = holding.join.mock.calls.length
+      const beforeDoubled = holding.join.mock.callCount()
 
       await fakeTime.advanceAsync(1)
 
-      const atDoubled = holding.join.mock.calls.length
+      const atDoubled = holding.join.mock.callCount()
 
       // The last member's end keeps the wait: a member that enters at once and loses the tier is asked for after the wait doubled again.
       holding.standing[Symbol.dispose]()
@@ -520,19 +530,19 @@ describe('tierStandingJoin', () => {
       next.standing.lose()
       await fakeTime.advanceAsync(7999)
 
-      const beforeKept = next.join.mock.calls.length
+      const beforeKept = next.join.mock.callCount()
 
       await fakeTime.advanceAsync(1)
 
-      expect([
+      assert.deepEqual([
         othersAsk,
         joined,
         cleared,
         beforeDoubled,
         atDoubled,
         beforeKept,
-        next.join.mock.calls.length,
-      ]).toEqual([
+        next.join.mock.callCount(),
+      ], [
         true,
         [1, 2],
         false,
@@ -552,44 +562,47 @@ describe('tierStandingJoin', () => {
       const later = member(rig, 'view')
       const fresh: Member[] = []
 
-      rig.delegate.tierDemandStarted.mockImplementationOnce(async () => {
+      rig.delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
         throw new Error('The camera is busy.')
-      })
-      rig.delegate.tierDemandStarted.mockImplementationOnce(async () => {
+      }, rig.delegate.tierDemandStarted.mock.callCount())
+      rig.delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
         later.standing[Symbol.dispose]()
         fresh.push(member(rig, 'view'))
         fresh[0].standing.start()
-      })
+      }, rig.delegate.tierDemandStarted.mock.callCount() + 1)
       first.standing.start()
       later.standing.start()
       await fakeTime.advanceAsync(1000)
 
-      expect([
-        first.join.mock.calls.length,
-        later.join.mock.calls.length,
-        fresh[0].join.mock.calls.length,
+      assert.deepEqual([
+        first.join.mock.callCount(),
+        later.join.mock.callCount(),
+        fresh[0].join.mock.callCount(),
         streamsOf(rig.delegate).length,
-      ])
-        .toEqual([2, 1, 1, 2])
+      ], [2, 1, 1, 2])
     })
 
     it('arms an ask whose timer keeps no process alive', async () => {
-      fakeTime.uninstall()
-      vi.mocked(AbortSignal.timeout).mockRestore()
+      const standIn = AbortSignal.timeout as Mock<typeof AbortSignal.timeout>
 
-      const timeouts = vi.spyOn(globalThis, 'setTimeout')
+      fakeTime.uninstall()
+      standIn.mock.restore()
+
+      const timeouts = mock.method(globalThis, 'setTimeout')
       const rig = rigged()
 
-      rig.delegate.tierDemandStarted.mockRejectedValueOnce(new Error('The camera is busy.'))
+      rig.delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
+        throw new Error('The camera is busy.')
+      })
       member(rig, 'view').standing.start()
       await settle()
 
-      const ask = timeouts.mock.results[timeouts.mock.calls.findIndex(([, delay]) => delay === 1000)].value as ReturnType<typeof setTimeout>
+      const ask = timeouts.mock.calls[callArguments(timeouts).findIndex(([, delay]) => delay === 1000)].result as ReturnType<typeof setTimeout>
 
-      expect([
+      assert.deepEqual([
         rig.tier.asks.armed,
         ask.hasRef(),
-      ]).toEqual([true, false])
+      ], [true, false])
     })
   })
 
@@ -608,8 +621,11 @@ describe('tierStandingJoin', () => {
 
       const [first, second] = streamsOf(rig.delegate)
 
-      expect([first.reason, second.reason, leading.join.mock.invocationCallOrder[1] < view.join.mock.invocationCallOrder[1]])
-        .toEqual(['view', 'recording', true])
+      assert.deepEqual([first.reason, second.reason, rig.joins], [
+        'view',
+        'recording',
+        ['view', 'leading', 'leading', 'view'],
+      ])
     })
 
     it('joins a leading member first at an immediate ask though it entered after a view, the round\'s demand stating its reason', async () => {
@@ -627,8 +643,11 @@ describe('tierStandingJoin', () => {
 
       const [first, second] = streamsOf(rig.delegate)
 
-      expect([first.reason, second.reason, leading.join.mock.invocationCallOrder[1] < view.join.mock.invocationCallOrder[1]])
-        .toEqual(['view', 'recording', true])
+      assert.deepEqual([first.reason, second.reason, rig.joins], [
+        'view',
+        'recording',
+        ['view', 'leading', 'leading', 'view'],
+      ])
     })
 
     it('raises a round\'s demand for the first view that entered where no leading member waits, its reason the view\'s', async () => {
@@ -636,8 +655,8 @@ describe('tierStandingJoin', () => {
 
       startsScripted(rig.delegate, 'refuse', 'pend')
 
-      const first = member(rig, 'view')
-      const second = member(rig, 'view')
+      const first = member(rig, 'view', { name: 'first' })
+      const second = member(rig, 'view', { name: 'second' })
       const leading = member(rig, 'leading')
 
       first.standing.start()
@@ -647,8 +666,16 @@ describe('tierStandingJoin', () => {
       leading.standing[Symbol.dispose]()
       await fakeTime.advanceAsync(1000)
 
-      expect([streamsOf(rig.delegate)[1].reason, first.join.mock.invocationCallOrder[1] < second.join.mock.invocationCallOrder[1], leading.join.mock.calls.length])
-        .toEqual(['view', true, 1])
+      assert.deepEqual([streamsOf(rig.delegate)[1].reason, rig.joins], [
+        'view',
+        [
+          'first',
+          'second',
+          'leading',
+          'first',
+          'second',
+        ],
+      ])
     })
   })
 
@@ -682,31 +709,28 @@ describe('tierStandingJoin', () => {
 
       await fakeTime.advanceAsync(1000)
 
-      const end = rig.delegate.disposals.get(stream)!.mock.invocationCallOrder[0]
-
-      expect([
+      assert.deepEqual([
         inTurn,
         later,
-        end < rig.delegate.tierDemandStarted.mock.invocationCallOrder[1],
+        rig.delegate.calls.map(({ name }) => name),
         streamsOf(rig.delegate).length,
-        view.lost.mock.calls,
+        callArguments(view.lost),
+      ], [
+        [0, 1, undefined],
+        [1, 0],
+        ['start', 'end', 'start'],
+        2,
+        [
+          ['failed'],
+        ],
       ])
-        .toEqual([
-          [0, 1, undefined],
-          [1, 0],
-          true,
-          2,
-          [
-            ['failed'],
-          ],
-        ])
     })
 
     it('waits out a failed demand another holder keeps, its hold released at once, nothing told and a loss its owner makes meanwhile none, and joins '
       + 'again once that demand has left, doubling no wait', async () => {
       const rig = rigged()
       const other = rig.table.hold(rig.tier, {
-        tierFailed: vi.fn<() => void>(),
+        tierFailed: mock.fn<() => void>(),
       }, 'keepRunning')
 
       await fakeTime.advanceAsync(0)
@@ -721,8 +745,8 @@ describe('tierStandingJoin', () => {
       view.standing.lose()
 
       const waiting = [
-        view.join.mock.calls.length,
-        view.leave.mock.calls.length,
+        view.join.mock.callCount(),
+        view.leave.mock.callCount(),
         view.standing.hold,
         failed.statistics().consumers,
         rig.tier.asks.armed,
@@ -733,18 +757,18 @@ describe('tierStandingJoin', () => {
       await fakeTime.advanceAsync(0)
 
       const joined = [
-        view.join.mock.calls.length,
+        view.join.mock.callCount(),
         [...starts],
       ]
 
       await fakeTime.advanceAsync(1000)
 
-      expect([
+      assert.deepEqual([
         waiting,
         joined,
         starts,
-        view.lost.mock.calls,
-      ]).toEqual([
+        callArguments(view.lost),
+      ], [
         [1, 1, undefined, 1, false],
         [
           2,
@@ -770,21 +794,25 @@ describe('tierStandingJoin', () => {
       it(`joins nothing at the end of a failed demand it waited out once its owner's end began through ${end}`, async () => {
         const rig = rigged()
         const other = rig.table.hold(rig.tier, {
-          tierFailed: vi.fn<() => void>(),
+          tierFailed: mock.fn<() => void>(),
         }, 'keepRunning')
 
         await fakeTime.advanceAsync(0)
         streamsOf(rig.delegate)[0].fail('The encoder stopped.')
 
         const controller = new AbortController()
-        const view = member(rig, 'view', controller.signal)
+        const view = member(rig, 'view', { signal: controller.signal })
 
         view.standing.start()
         ends(controller, view.standing)
         other.release()
         await fakeTime.advanceAsync(5000)
 
-        expect([view.join.mock.calls.length, streamsOf(rig.delegate).length, view.leave.mock.calls.length]).toEqual([1, 1, 1])
+        assert.deepEqual([
+          view.join.mock.callCount(),
+          streamsOf(rig.delegate).length,
+          view.leave.mock.callCount(),
+        ], [1, 1, 1])
       })
     }
 
@@ -794,30 +822,29 @@ describe('tierStandingJoin', () => {
       const view = member(rig, 'view')
       const inStart: number[] = []
 
-      rig.delegate.tierDemandStarted.mockImplementationOnce(async (stream) => {
+      rig.delegate.tierDemandStarted.mock.mockImplementationOnce(async (stream) => {
         stream.fail('The encoder stopped.')
-        inStart.push(view.lost.mock.calls.length, view.leave.mock.calls.length)
+        inStart.push(view.lost.mock.callCount(), view.leave.mock.callCount())
       })
       view.standing.start()
 
       const [stream] = streamsOf(rig.delegate)
 
-      expect([
+      assert.deepEqual([
         inStart,
-        view.lost.mock.calls,
-        view.leave.mock.calls.length,
+        callArguments(view.lost),
+        view.leave.mock.callCount(),
         stream.statistics().consumers,
         view.standing.asking,
+      ], [
+        [0, 0],
+        [
+          ['failed'],
+        ],
+        1,
+        0,
+        true,
       ])
-        .toEqual([
-          [0, 0],
-          [
-            ['failed'],
-          ],
-          1,
-          0,
-          true,
-        ])
     })
 
     it('handles a loss its owner makes during the join once the join returns, as thrown, and none where no join stands', () => {
@@ -825,9 +852,9 @@ describe('tierStandingJoin', () => {
       const view = member(rig, 'view')
       const inStart: number[] = []
 
-      rig.delegate.tierDemandStarted.mockImplementationOnce(async () => {
+      rig.delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
         view.standing.lose()
-        inStart.push(view.lost.mock.calls.length)
+        inStart.push(view.lost.mock.callCount())
       })
       view.standing.start()
 
@@ -836,12 +863,12 @@ describe('tierStandingJoin', () => {
 
       view.standing.lose()
 
-      expect([
+      assert.deepEqual([
         inStart,
-        view.lost.mock.calls,
+        callArguments(view.lost),
         consumers,
         view.standing.asking,
-      ]).toEqual([
+      ], [
         [0],
         [
           ['thrown'],
@@ -865,7 +892,7 @@ describe('tierStandingJoin', () => {
       // Started at 33 seconds, a return, and then lost by its owner's own reading.
       await fakeTime.advanceAsync(2000)
 
-      const afterCut = view.returned.mock.calls.length
+      const afterCut = view.returned.mock.callCount()
 
       view.standing.lose()
 
@@ -877,14 +904,18 @@ describe('tierStandingJoin', () => {
       await fakeTime.advanceAsync(7000)
 
       const other = rig.table.hold(rig.tier, {
-        tierFailed: vi.fn<() => void>(),
+        tierFailed: mock.fn<() => void>(),
       }, 'keepRunning')
 
       streamsOf(rig.delegate).at(-1)!.fail('The encoder stopped.')
       other.release()
       await fakeTime.advanceAsync(1000)
 
-      expect([afterCut, view.returned.mock.calls.length, view.lost.mock.calls]).toEqual([
+      assert.deepEqual([
+        afterCut,
+        view.returned.mock.callCount(),
+        callArguments(view.lost),
+      ], [
         1,
         2,
         [
@@ -904,7 +935,10 @@ describe('tierStandingJoin', () => {
       view.standing.start()
       await fakeTime.advanceAsync(0)
 
-      expect([view.standing.hold !== undefined, view.returned.mock.calls.length]).toEqual([true, 0])
+      assert.deepEqual([
+        view.standing.hold !== undefined,
+        view.returned.mock.callCount(),
+      ], [true, 0])
     })
 
     it('hands a wait of its own that throws to its owner and nothing more, on a pending start and on a failed demand\'s end', async () => {
@@ -913,7 +947,7 @@ describe('tierStandingJoin', () => {
       const onEnd = new Error('The wait on the end failed.')
       const pending = pendingStart(rig.delegate)
 
-      vi.spyOn(TierHold.prototype, 'answer').mockImplementationOnce(() => {
+      mock.method(TierHold.prototype, 'answer').mock.mockImplementationOnce(() => {
         throw onStart
       })
 
@@ -926,12 +960,12 @@ describe('tierStandingJoin', () => {
       await fakeTime.advanceAsync(0)
 
       const other = rig.table.hold(rig.tier, {
-        tierFailed: vi.fn<() => void>(),
+        tierFailed: mock.fn<() => void>(),
       }, 'keepRunning')
 
       await fakeTime.advanceAsync(0)
       streamsOf(rig.delegate).at(-1)!.fail('The encoder stopped.')
-      vi.spyOn(TierHold.prototype, 'ended').mockImplementationOnce(() => {
+      mock.method(TierHold.prototype, 'ended').mock.mockImplementationOnce(() => {
         throw onEnd
       })
 
@@ -941,13 +975,13 @@ describe('tierStandingJoin', () => {
       await fakeTime.advanceAsync(5000)
       other.release()
 
-      expect([
-        starting.failed.mock.calls,
-        starting.lost.mock.calls,
-        ending.failed.mock.calls,
-        ending.lost.mock.calls,
+      assert.deepEqual([
+        callArguments(starting.failed),
+        callArguments(starting.lost),
+        callArguments(ending.failed),
+        callArguments(ending.lost),
         rig.tier.asks.armed,
-      ]).toEqual([
+      ], [
         [
           ['start', onStart],
         ],
@@ -966,7 +1000,7 @@ describe('tierStandingJoin', () => {
       const rig = rigged()
       const starts = startsScripted(rig.delegate, 'refuse')
       const controller = new AbortController()
-      const view = member(rig, 'view', controller.signal)
+      const view = member(rig, 'view', { signal: controller.signal })
 
       view.standing.start()
       await fakeTime.advanceAsync(0)
@@ -976,12 +1010,12 @@ describe('tierStandingJoin', () => {
       controller.abort()
       await fakeTime.advanceAsync(5000)
 
-      expect([
+      assert.deepEqual([
         armed,
         rig.tier.asks.armed,
         starts,
-        view.join.mock.calls.length,
-      ]).toEqual([
+        view.join.mock.callCount(),
+      ], [
         true,
         false,
         [0],
@@ -994,7 +1028,7 @@ describe('tierStandingJoin', () => {
       const rig = rigged()
       const pending = pendingStart(rig.delegate)
       const controller = new AbortController()
-      const view = member(rig, 'view', controller.signal)
+      const view = member(rig, 'view', { signal: controller.signal })
 
       view.standing.start()
       controller.abort()
@@ -1003,7 +1037,6 @@ describe('tierStandingJoin', () => {
 
       const [stream] = streamsOf(rig.delegate)
       const standing = [
-        view.lost.mock.calls,
         streamsOf(rig.delegate).length,
         view.standing.hold !== undefined,
         rig.tier.asks.armed,
@@ -1011,8 +1044,14 @@ describe('tierStandingJoin', () => {
 
       view.standing[Symbol.dispose]()
 
-      expect([standing, view.standing.hold, stream.statistics().consumers]).toEqual([
-        [[], 1, true, false],
+      assert.deepEqual([
+        callArguments(view.lost),
+        standing,
+        view.standing.hold,
+        stream.statistics().consumers,
+      ], [
+        [],
+        [1, true, false],
         undefined,
         0,
       ])
@@ -1021,12 +1060,16 @@ describe('tierStandingJoin', () => {
     it('joins nothing at a start after its owner\'s signal aborted', () => {
       const rig = rigged()
       const controller = new AbortController()
-      const view = member(rig, 'view', controller.signal)
+      const view = member(rig, 'view', { signal: controller.signal })
 
       controller.abort()
       view.standing.start()
 
-      expect([view.join.mock.calls.length, streamsOf(rig.delegate).length, rig.tier.asks.armed]).toEqual([0, 0, false])
+      assert.deepEqual([
+        view.join.mock.callCount(),
+        streamsOf(rig.delegate).length,
+        rig.tier.asks.armed,
+      ], [0, 0, false])
     })
 
     it('releases its standing hold at once at its disposal and leaves once, a second disposal doing nothing', async () => {
@@ -1044,32 +1087,32 @@ describe('tierStandingJoin', () => {
 
       view.standing[Symbol.dispose]()
 
-      expect([
+      assert.deepEqual([
         consumers,
-        view.leave.mock.calls.length,
-        view.lost.mock.calls,
+        view.leave.mock.callCount(),
+        callArguments(view.lost),
         view.standing.hold,
         rig.tier.asks.armed,
-      ]).toEqual([0, 1, [], undefined, false])
+      ], [0, 1, [], undefined, false])
     })
 
     it('releases as the join returns the hold of a join whose plugin code disposed it, telling no loss and asking nothing', () => {
       const rig = rigged()
       const view = member(rig, 'view')
 
-      rig.delegate.tierDemandStarted.mockImplementationOnce(async () => {
+      rig.delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
         view.standing[Symbol.dispose]()
       })
       view.standing.start()
 
       const [stream] = streamsOf(rig.delegate)
 
-      expect([
+      assert.deepEqual([
         stream.statistics().consumers,
-        view.leave.mock.calls.length,
-        view.lost.mock.calls,
+        view.leave.mock.callCount(),
+        callArguments(view.lost),
         rig.tier.asks.armed,
-      ]).toEqual([0, 1, [], false])
+      ], [0, 1, [], false])
     })
 
     it('asks for nothing after a loss when its owner\'s end begins as the owner hears of that loss', async () => {
@@ -1077,7 +1120,7 @@ describe('tierStandingJoin', () => {
       const starts = startsScripted(rig.delegate, 'run')
       const view = member(rig, 'view')
 
-      view.lost.mockImplementation(() => view.standing[Symbol.dispose]())
+      view.lost.mock.mockImplementation(() => view.standing[Symbol.dispose]())
       view.standing.start()
       await fakeTime.advanceAsync(0)
       streamsOf(rig.delegate)[0].fail('The encoder stopped.')
@@ -1086,12 +1129,12 @@ describe('tierStandingJoin', () => {
 
       await fakeTime.advanceAsync(5000)
 
-      expect([
+      assert.deepEqual([
         armed,
         starts,
-        view.join.mock.calls.length,
-        view.lost.mock.calls,
-      ]).toEqual([
+        view.join.mock.callCount(),
+        callArguments(view.lost),
+      ], [
         false,
         [0],
         1,

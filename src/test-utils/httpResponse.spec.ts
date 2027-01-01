@@ -1,7 +1,6 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { parseHTTPResponse } from './httpResponse.js'
 
@@ -79,7 +78,7 @@ const RESPONSES = [
 
 describe('parseHTTPResponse', () => {
   it('reads a response its Content-Length frames', () => {
-    expect(parseHTTPResponse(SIZED)).toEqual({
+    assert.deepEqual(parseHTTPResponse(SIZED), {
       length: SIZED.length,
       response: {
         statusCode: 400,
@@ -90,7 +89,7 @@ describe('parseHTTPResponse', () => {
   })
 
   it('reads a chunked response as Node frames it', () => {
-    expect(parseHTTPResponse(NODE_CHUNKED)).toEqual({
+    assert.deepEqual(parseHTTPResponse(NODE_CHUNKED), {
       length: NODE_CHUNKED.length,
       response: {
         statusCode: 200,
@@ -106,7 +105,7 @@ describe('parseHTTPResponse', () => {
   })
 
   it('reads a 204 as Node frames it, with no body', () => {
-    expect(parseHTTPResponse(NODE_NO_CONTENT)).toEqual({
+    assert.deepEqual(parseHTTPResponse(NODE_NO_CONTENT), {
       length: NODE_NO_CONTENT.length,
       response: {
         statusCode: 204,
@@ -125,13 +124,13 @@ describe('parseHTTPResponse', () => {
       const after = Buffer.from('Hello')
       const parsed = parseHTTPResponse(Buffer.concat([head, after]))
 
-      expect(parsed?.length).toBe(head.length)
-      expect(parsed?.response.body).toEqual(Buffer.alloc(0))
+      assert.equal(parsed?.length, head.length)
+      assert.deepEqual(parsed?.response.body, Buffer.alloc(0))
     })
   }
 
   it('reads a chunked body chunk by chunk, its framing field in any case, each extension ignored and the trailer section dropped', () => {
-    expect(parseHTTPResponse(SEVERAL_CHUNKS)).toEqual({
+    assert.deepEqual(parseHTTPResponse(SEVERAL_CHUNKS), {
       length: SEVERAL_CHUNKS.length,
       response: {
         statusCode: 200,
@@ -144,22 +143,22 @@ describe('parseHTTPResponse', () => {
   it('reads a chunked body over a Content-Length', () => {
     const parsed = parseHTTPResponse(message('HTTP/1.1 200 OK', 'Content-Length: 3', 'Transfer-Encoding: chunked', '', '5', 'Hello', '0', '', ''))
 
-    expect(parsed?.response.body).toEqual(Buffer.from('Hello'))
+    assert.deepEqual(parsed?.response.body, Buffer.from('Hello'))
   })
 
   it('keeps each header by its name as sent, the whitespace around its value dropped and a repeated name\'s last value winning', () => {
     const parsed = parseHTTPResponse(message('HTTP/1.1 200', 'X-Test:  first ', 'x-test:lower', 'X-Test: \tlast\t', 'Content-Length: 0', '', ''))
 
-    expect(parsed?.response.statusCode).toBe(200)
-    expect(parsed?.response.headers).toEqual({ 'X-Test': 'last', 'x-test': 'lower', 'Content-Length': '0' })
+    assert.equal(parsed?.response.statusCode, 200)
+    assert.deepEqual(parsed?.response.headers, { 'X-Test': 'last', 'x-test': 'lower', 'Content-Length': '0' })
   })
 
   for (const [name, response] of RESPONSES) {
     it(`reads undefined for every prefix of ${name} until its last byte`, () => {
       const prefixes = Array.from({ length: response.length }, (_, end) => parseHTTPResponse(response.subarray(0, end)))
 
-      expect(prefixes.findIndex(parsed => parsed !== undefined)).toBe(-1)
-      expect(parseHTTPResponse(response)?.length).toBe(response.length)
+      assert.equal(prefixes.findIndex(parsed => parsed !== undefined), -1)
+      assert.equal(parseHTTPResponse(response)?.length, response.length)
     })
   }
 
@@ -168,8 +167,8 @@ describe('parseHTTPResponse', () => {
       const received = Buffer.concat([response, EVENT])
       const parsed = parseHTTPResponse(received)
 
-      expect(parsed).toEqual(parseHTTPResponse(response))
-      expect(received.subarray(parsed?.length)).toEqual(EVENT)
+      assert.deepEqual(parsed, parseHTTPResponse(response))
+      assert.deepEqual(received.subarray(parsed?.length), EVENT)
     })
   }
 
@@ -191,8 +190,8 @@ describe('parseHTTPResponse', () => {
     it(`throws on ${name}`, () => {
       const data = Buffer.from(text, 'latin1')
 
-      expect(() => parseHTTPResponse(data)).toThrow(TypeError)
-      expect(() => parseHTTPResponse(data)).toThrow(`Failed to parse HTTP response: ${reason}.`)
+      assert.throws(() => parseHTTPResponse(data), TypeError)
+      assert.throws(() => parseHTTPResponse(data), (error: Error) => error.message.includes(`Failed to parse HTTP response: ${reason}.`))
     })
   }
 })

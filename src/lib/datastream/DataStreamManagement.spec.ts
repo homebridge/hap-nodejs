@@ -1,12 +1,12 @@
 import type { SetupWrite } from '../../test-utils/dataStreamClient.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import net from 'node:net'
-import { afterEach, describe, it } from 'node:test'
+import { afterEach, describe, it, mock } from 'node:test'
 
-import { expect, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import { DataStreamClient, FAKE_SERVER_PORT, FakeServer, setupAnswer, setupWrite, verifiedConnection } from '../../test-utils/dataStreamClient.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { Accessory } from '../Accessory.js'
@@ -33,7 +33,7 @@ function servedManagement(): { accessory: Accessory, management: DataStreamManag
 
 describe('DataStreamManagement', () => {
   afterEach(() => {
-    vi.restoreAllMocks()
+    mock.reset()
   })
 
   it('answers a write with its status, port and salt, and that answer to its writer\'s read alone, never to another reader, the value or the cache', async () => {
@@ -41,23 +41,23 @@ describe('DataStreamManagement', () => {
     const client = await DataStreamClient.connect(management)
     const characteristic = setupCharacteristic(management)
 
-    expect(client.setup.status).toBe(0)
-    expect(client.setup.port).toBe(FAKE_SERVER_PORT)
-    expect(client.setup.salt).toHaveLength(32)
-    expect(setupAnswer(await characteristic.handleGetRequest(client.hapConnection) as string)).toEqual(client.setup)
-    expect(await characteristic.handleGetRequest(verifiedConnection())).toBe('')
-    expect(await characteristic.handleGetRequest()).toBe('')
-    expect(characteristic.value).toBe('')
-    expect(Characteristic.serialize(characteristic).value).toBeNull()
-    expect(characteristic.props.transient).toBe(true)
-    expect(characteristic.props.sensitive).toBeUndefined()
+    assert.equal(client.setup.status, 0)
+    assert.equal(client.setup.port, FAKE_SERVER_PORT)
+    assert.equal(client.setup.salt?.length, 32)
+    assert.deepEqual(setupAnswer(await characteristic.handleGetRequest(client.hapConnection) as string), client.setup)
+    assert.equal(await characteristic.handleGetRequest(verifiedConnection()), '')
+    assert.equal(await characteristic.handleGetRequest(), '')
+    assert.equal(characteristic.value, '')
+    assert.equal(Characteristic.serialize(characteristic).value, null)
+    assert.equal(characteristic.props.transient, true)
+    assert.equal(characteristic.props.sensitive, undefined)
   })
 
   it('reads its Supported Data Stream Transport Configuration as its one transport, HomeKit Data Stream over TCP', () => {
     const management = new DataStreamManagement()
 
     // One Transfer Transport Configuration holding one Transport Type, 0, which is HomeKit Data Stream over TCP.
-    expect(management.getService().getCharacteristic(Characteristic.SupportedDataStreamTransportConfiguration).value).toBe('AQMBAQA=')
+    assert.equal(management.getService().getCharacteristic(Characteristic.SupportedDataStreamTransportConfiguration).value, 'AQMBAQA=')
   })
 
   for (const [what, overrides] of [
@@ -83,28 +83,31 @@ describe('DataStreamManagement', () => {
         ...overrides,
       })
 
-      await expect(setupCharacteristic(management).handleSetRequest(value, verifiedConnection())).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      await assert.rejects(
+        setupCharacteristic(management).handleSetRequest(value, verifiedConnection()),
+        (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST,
+      )
     })
   }
 
   it('refuses a write whose TLV is cut short as an invalid value, with no characteristic warning and no session prepared', async () => {
     const { accessory, management } = servedManagement()
     const characteristic = setupCharacteristic(management)
-    const warning = vi.fn()
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warning = mock.fn()
+    const warn = mock.method(console, 'warn', () => undefined)
 
     characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
 
     // A type and a declared length, and no value after them.
-    expect(await hubWrite(accessory, characteristic, Buffer.from([0x01, 0x05, 0x00]).toString('base64'))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-    expect(warning).not.toHaveBeenCalled()
-    expect(warn.mock.calls).toEqual([
+    assert.equal(await hubWrite(accessory, characteristic, Buffer.from([0x01, 0x05, 0x00]).toString('base64')), HAPStatus.INVALID_VALUE_IN_REQUEST)
+    assert.equal(warning.mock.callCount(), 0)
+    assert.deepEqual(callArguments(warn), [
       [
         unreadableWriteSentence(accessory.displayName, characteristic.displayName),
       ],
     ])
     // @ts-expect-error: private access
-    expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
+    assert.equal(management.dataStreamServer.preparedSessions.length, 0)
   })
 
   // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
@@ -125,19 +128,19 @@ describe('DataStreamManagement', () => {
     it(`refuses a write in base64 ${how} as an invalid value, with one warning and no session prepared`, async () => {
       const { accessory, management } = servedManagement()
       const characteristic = setupCharacteristic(management)
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const value = setupWrite({
         salt: crypto.randomBytes(32),
       })
 
-      expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect(warn.mock.calls).toEqual([
+      assert.equal(await hubWrite(accessory, characteristic, rewritten(value)), HAPStatus.INVALID_VALUE_IN_REQUEST)
+      assert.deepEqual(callArguments(warn), [
         [
           unreadableWriteSentence(accessory.displayName, characteristic.displayName),
         ],
       ])
       // @ts-expect-error: private access
-      expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
+      assert.equal(management.dataStreamServer.preparedSessions.length, 0)
 
       management.destroy()
     })
@@ -146,9 +149,9 @@ describe('DataStreamManagement', () => {
   it('refuses a write that comes from no HAP connection as an invalid value', async () => {
     const management = new DataStreamManagement()
 
-    await expect(setupCharacteristic(management).handleSetRequest(setupWrite({
+    await assert.rejects(setupCharacteristic(management).handleSetRequest(setupWrite({
       salt: crypto.randomBytes(32),
-    }))).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    })), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
   })
 
   it('leaves no read handler, no write listener and no answer at destroy, its writer\'s connection as it found it, and a second destroy throws nothing', async () => {
@@ -165,12 +168,12 @@ describe('DataStreamManagement', () => {
     client.closeSocket()
 
     // @ts-expect-error: private access
-    expect(characteristic.getHandler).toBeUndefined()
-    expect(characteristic.listenerCount(CharacteristicEventTypes.SET)).toBe(0)
-    expect(await characteristic.handleGetRequest(connection)).toBe('')
-    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners)
-    expect(connection.getMaxListeners()).toBe(maxListeners)
-    expect(() => management.destroy()).not.toThrow()
+    assert.equal(characteristic.getHandler, undefined)
+    assert.equal(characteristic.listenerCount(CharacteristicEventTypes.SET), 0)
+    assert.equal(await characteristic.handleGetRequest(connection), '')
+    assert.equal(connection.listenerCount(HAPConnectionEvent.CLOSED), listeners)
+    assert.equal(connection.getMaxListeners(), maxListeners)
+    assert.doesNotThrow(() => management.destroy())
   })
 
   it('answers a write a destroyed data stream server refuses as a communication failure', async () => {
@@ -179,15 +182,13 @@ describe('DataStreamManagement', () => {
     // @ts-expect-error: private access
     management.dataStreamServer.destroy()
 
-    await expect(setupCharacteristic(management).handleSetRequest(setupWrite({
+    await assert.rejects(setupCharacteristic(management).handleSetRequest(setupWrite({
       salt: crypto.randomBytes(32),
-    }), verifiedConnection()))
-      .rejects
-      .toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    }), verifiedConnection()), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
   })
 
   it('refuses a write still waiting for the TCP server at destroy as a communication failure, leaving its writer nothing to read', async () => {
-    vi.spyOn(net, 'createServer').mockImplementation(() => new FakeServer() as unknown as net.Server)
+    mock.method(net, 'createServer', () => new FakeServer() as unknown as net.Server)
 
     const management = new DataStreamManagement()
     const connection = verifiedConnection()
@@ -198,12 +199,12 @@ describe('DataStreamManagement', () => {
 
     // The fake server never reports listening, which leaves the write waiting for its port.
     // @ts-expect-error: private access
-    expect(management.dataStreamServer.pendingBinds).toHaveLength(1)
+    assert.equal(management.dataStreamServer.pendingBinds.length, 1)
 
     management.destroy()
 
-    await expect(writing).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-    expect(await characteristic.handleGetRequest(connection)).toBe('')
+    await assert.rejects(writing, (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    assert.equal(await characteristic.handleGetRequest(connection), '')
   })
 
   it('comes back transient with an empty value from a cache entry saved before it was transient, its value a write\'s answer with its salt', () => {
@@ -224,20 +225,22 @@ describe('DataStreamManagement', () => {
       },
     })
 
-    expect(restored.props.transient).toBe(true)
-    expect(restored.value).toBe('')
+    assert.equal(restored.props.transient, true)
+    assert.equal(restored.value, '')
   })
 
   it('should reject a setup write which is not a string as an invalid value', () => {
     const management = new DataStreamManagement()
-    const callback = vi.fn()
+    const callback = mock.fn()
 
     // @ts-expect-error: private access
     management.handleSetupDataStreamTransportWrite(5, callback, {})
 
-    expect(callback).toHaveBeenCalledExactlyOnceWith(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    assert.deepEqual(callArguments(callback), [
+      [HAPStatus.INVALID_VALUE_IN_REQUEST],
+    ])
     // @ts-expect-error: private access
-    expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
+    assert.equal(management.dataStreamServer.preparedSessions.length, 0)
 
     management.destroy()
   })
@@ -288,12 +291,12 @@ describe('DataStreamManagement', () => {
   ] as [string, string, Buffer, number][]) {
     it(`should answer a hub's setup write ${how} as an invalid value, with ${warned} and no session prepared`, async () => {
       const { accessory, management } = servedManagement()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
 
-      expect(await hubWrite(accessory, setupCharacteristic(management), write.toString('base64'))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect(warn).toHaveBeenCalledTimes(warnings)
+      assert.equal(await hubWrite(accessory, setupCharacteristic(management), write.toString('base64')), HAPStatus.INVALID_VALUE_IN_REQUEST)
+      assert.equal(warn.mock.callCount(), warnings)
       // @ts-expect-error: private access
-      expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
+      assert.equal(management.dataStreamServer.preparedSessions.length, 0)
 
       management.destroy()
     })

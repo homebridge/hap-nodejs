@@ -1,9 +1,8 @@
 import type { SupportedAudioStreamTiersPayload, SupportedVideoStreamTiersPayload } from './streamTiers.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import {
   CameraVideoQuality,
@@ -75,39 +74,39 @@ describe('stream tiers', () => {
   it('encodes and decodes supported video stream tiers', () => {
     const value = Buffer.from(SUPPORTED_VIDEO_STREAM_TIERS_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeSupportedVideoStreamTiers(SUPPORTED_VIDEO_STREAM_TIERS), 'base64').toString('hex')).toBe(SUPPORTED_VIDEO_STREAM_TIERS_HEX)
-    expect(decodeSupportedVideoStreamTiers(value)).toEqual(SUPPORTED_VIDEO_STREAM_TIERS)
+    assert.equal(Buffer.from(encodeSupportedVideoStreamTiers(SUPPORTED_VIDEO_STREAM_TIERS), 'base64').toString('hex'), SUPPORTED_VIDEO_STREAM_TIERS_HEX)
+    assert.deepEqual(decodeSupportedVideoStreamTiers(value), SUPPORTED_VIDEO_STREAM_TIERS)
   })
 
   it('encodes and decodes supported audio stream tiers', () => {
     const value = Buffer.from(SUPPORTED_AUDIO_STREAM_TIERS_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeSupportedAudioStreamTiers(SUPPORTED_AUDIO_STREAM_TIERS), 'base64').toString('hex')).toBe(SUPPORTED_AUDIO_STREAM_TIERS_HEX)
-    expect(decodeSupportedAudioStreamTiers(value)).toEqual(SUPPORTED_AUDIO_STREAM_TIERS)
+    assert.equal(Buffer.from(encodeSupportedAudioStreamTiers(SUPPORTED_AUDIO_STREAM_TIERS), 'base64').toString('hex'), SUPPORTED_AUDIO_STREAM_TIERS_HEX)
+    assert.deepEqual(decodeSupportedAudioStreamTiers(value), SUPPORTED_AUDIO_STREAM_TIERS)
   })
 
   it('ignores an unknown tag', () => {
     const value = Buffer.from(`${SUPPORTED_VIDEO_STREAM_TIERS_HEX}ff0100`, 'hex').toString('base64')
 
-    expect(decodeSupportedVideoStreamTiers(value)).toEqual(SUPPORTED_VIDEO_STREAM_TIERS)
+    assert.deepEqual(decodeSupportedVideoStreamTiers(value), SUPPORTED_VIDEO_STREAM_TIERS)
   })
 
   it('refuses a value without its codec, naming the field', () => {
     const value = Buffer.from(SUPPORTED_VIDEO_STREAM_TIERS_HEX.replace(/^010102/, ''), 'hex').toString('base64')
 
-    expect(() => decodeSupportedVideoStreamTiers(value)).toThrow('The Codec field is missing.')
+    assert.throws(() => decodeSupportedVideoStreamTiers(value), (error: Error) => error.message.includes('The Codec field is missing.'))
   })
 
   it('decodes a tier whose identifier is three bytes long', () => {
     const value = Buffer.from(THREE_BYTE_IDENTIFIER_STREAM_TIERS_HEX, 'hex').toString('base64')
 
-    expect(decodeSupportedVideoStreamTiers(value)).toEqual(SUPPORTED_VIDEO_STREAM_TIERS)
+    assert.deepEqual(decodeSupportedVideoStreamTiers(value), SUPPORTED_VIDEO_STREAM_TIERS)
   })
 
   it('refuses a tier identifier five bytes long, naming the field', () => {
     const value = Buffer.from(SUPPORTED_VIDEO_STREAM_TIERS_HEX.replace('031a010401000000', '031b01050100000000'), 'hex').toString('base64')
 
-    expect(() => decodeSupportedVideoStreamTiers(value)).toThrow(RangeError)
-    expect(() => decodeSupportedVideoStreamTiers(value)).toThrow('The Identifier field is 5 bytes long, but its format takes at most 4 bytes.')
+    assert.throws(() => decodeSupportedVideoStreamTiers(value), RangeError)
+    assert.throws(() => decodeSupportedVideoStreamTiers(value), { message: 'The Identifier field is 5 bytes long, but its format takes at most 4 bytes.' })
   })
 })
