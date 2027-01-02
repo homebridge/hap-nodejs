@@ -440,7 +440,7 @@ function parseTransitionUpdate(buffer: Buffer): TransitionUpdate {
     transitionCurve.push(previous)
   }
 
-  const adjustmentIID = tlv.readVariableUIntLE((curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_CHARACTERISTIC_IID] as Buffer))
+  const adjustmentIID = tlv.readVariableUIntLE(curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_CHARACTERISTIC_IID] as Buffer)
   const adjustmentMultiplierRange = tlv.decode(curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_MULTIPLIER_RANGE] as Buffer)
   // Each multiplier is read at four bytes, the width a read of the transition is answered with, which a value read at any greater width might not fit.
   const minAdjustmentMultiplier = tlv.padUIntLE(adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MINIMUM_ADJUSTMENT_MULTIPLIER], 4).readUInt32LE(0)
