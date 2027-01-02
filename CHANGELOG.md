@@ -4,6 +4,10 @@ All notable changes to `@homebridge/hap-nodejs` will be documented in this file.
 
 ## v2.4.1 (Pending Release)
 
+### ⚠️ Upgrade notes
+
+- Camera SSRCs now use the full 32-bit range. Plugins passing them to FFmpeg need 7.1.4+, 8.0.2+ or 8.1+ (ffmpeg-for-homebridge 3.0.0+).
+
 ### Changes
 
 - chore(deps): dependency updates
