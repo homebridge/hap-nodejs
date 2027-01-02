@@ -1669,10 +1669,12 @@ export class CameraController extends EventEmitter implements SerializableContro
       : this.tierTables.get(sensor)?.latestKeyframe()
   }
 
+  /**
+   * Returns a random 32-bit SSRC (0 to 4294967295).
+   * Passing it to FFmpeg's -ssrc requires FFmpeg 7.1.4+, 8.0.2+ or 8.1+.
+   */
   public static generateSynchronisationSource(): number {
-    const ssrc = crypto.randomBytes(4) // the first byte is set to zero below, so the range is 0 to 16777215
-    ssrc[0] = 0
-    return ssrc.readInt32BE(0)
+    return crypto.randomBytes(4).readUInt32BE(0)
   }
 
   /**
