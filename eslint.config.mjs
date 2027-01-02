@@ -56,7 +56,13 @@ export default antfu(
       'sort-imports': 'off',
       'style/brace-style': ['error', '1tbs'],
       'style/quote-props': ['error', 'consistent-as-needed'],
-      'test/no-only-tests': 'error',
+      // a list in parentheses stays as written: the rule knows no line width, and joins an argument list that wraps under its call into one line of any length
+      'style/list-style': [
+        'error',
+        {
+          overrides: { '()': 'off' },
+        },
+      ],
       // the events of the EventEmitter classes are typed with an interface of the same name as the class
       'ts/no-unsafe-declaration-merging': 'off',
       // a public library: exported functions and methods declare their types

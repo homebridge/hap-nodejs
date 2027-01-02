@@ -133,14 +133,14 @@ export class IngestError extends Error {
 }
 
 // What the client saw end a connection, a request or the session short of the answer it wanted, the input of the one CMAF error mapping.
-type Observation
-  = | { kind: 'canceled' }
-    | { code?: string, kind: 'connect' }
-    | { kind: 'connectTimeout' }
-    | { kind: 'credential' }
-    | { code?: string, kind: 'ended', rstCode?: number }
-    | { kind: 'responseTimeout' }
-    | { kind: 'status', status: number }
+type Observation =
+  | { kind: 'canceled' }
+  | { code?: string, kind: 'connect' }
+  | { kind: 'connectTimeout' }
+  | { kind: 'credential' }
+  | { code?: string, kind: 'ended', rstCode?: number }
+  | { kind: 'responseTimeout' }
+  | { kind: 'status', status: number }
 
 // The CMAF error of each answer the spec names a value for; any other status takes its class's value.
 const STATUS_ERRORS: ReadonlyMap<number, CMAFError> = new Map([
